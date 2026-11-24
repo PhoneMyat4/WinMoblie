@@ -3391,98 +3391,716 @@ export class FirestoreSyncService {
   }
 
   /**
-   * Manager action 2 (Accept / Force Commit): Approves a conflicted offline sale when the item already physically left the store,
-   * clamps cloud stock at >= 0, commits the sale to sales/{id}, and removes it from offlineSaleConflicts/{id}.
+   * Manager action 2 (Accept / Force Commit): Approves a conflicted offline sale when the item already physically left the store.
+   * Checks which side-effects were already committed vs missing, commits all remaining effects
+   * (product stock + imeiPairs, branch_inventory, device_units, cashDrawer + shift entry, creditSales, customers, preOrders)
+   * in a single atomic transaction, and logs any negative stock / IMEI shortages as explicit discrepancies
+   * in stockAdjustments and auditLogs instead of silently hiding them behind 0 clamping.
    */
-  public async forceAcceptOfflineSaleConflict(sale: Sale, resolvedBy: string): Promise<{ success: boolean; error?: string }> {
+  public async forceAcceptOfflineSaleConflict(
+    sale: Sale,
+    resolvedBy: string
+  ): Promise<{ success: boolean; error?: string; discrepancyCount?: number }> {
     try {
       const nowIso = new Date().toISOString();
       const saleLocId = sale.locationId || StorageService.getActiveLocationId();
-      const acceptedSale: Sale = {
+      const loc = StorageService.getLocations().find(l => l.id === saleLocId);
+      const locCode = ((loc?.code || saleLocId || 'MAIN').replace(/[^A-Za-z0-9]/g, '') || 'MAIN').toUpperCase();
+      const yyyymmdd = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Yangon' })
+        .format(new Date())
+        .replace(/-/g, '');
+
+      // Compute cash inflow tender for this sale (full cash, split cash portion, or credit cash down payment)
+      let cashAmt = 0;
+      if (sale.paymentMethod === 'cash') {
+        cashAmt = sale.amountPaid || sale.grandTotal || 0;
+      } else if (sale.paymentDetails?.cashAmount) {
+        cashAmt = sale.paymentDetails.cashAmount;
+      } else if (
+        sale.paymentMethod === 'credit' &&
+        sale.paymentDetails?.downPaymentMethod === 'cash' &&
+        sale.paymentDetails?.downPayment
+      ) {
+        cashAmt = sale.paymentDetails.downPayment;
+      }
+      const roundedCashAmt = Math.max(0, Math.round(Number(cashAmt) || 0));
+
+      const isCreditSale = Boolean(
+        sale.paymentMethod === 'credit' || sale.isCreditSale || sale.creditSaleId
+      );
+      const localLinkedCredit = StorageService.getCreditSales().find(
+        cs => (sale.creditSaleId && cs.id === sale.creditSaleId) || cs.saleId === sale.id
+      );
+      const creditId = localLinkedCredit?.id || sale.creditSaleId || (isCreditSale ? `credit-${sale.id}` : undefined);
+
+      const saleItems = Array.isArray(sale.items) ? sale.items : [];
+      const distinctProductIds = Array.from(new Set(saleItems.map(i => i.productId).filter(Boolean)));
+      const allSaleImeis = Array.from(
+        new Set(saleItems.flatMap(i => [i.imei, i.imei2].filter(Boolean) as string[]))
+      );
+
+      let committedDiscrepancyCount = 0;
+      let committedEffectsSummary: Record<string, boolean> = {};
+      let finalizedAcceptedSale: Sale = {
         ...sale,
+        locationId: saleLocId,
         syncState: 'synced',
         syncError: undefined,
       };
+      let committedCreditToSaveLocally: CreditSaleRecord | undefined;
+      let newlyCommittedCashTxEntry: any = null;
+      const committedProductsForLocal: Product[] = [];
 
       await runTransaction(db, async (tx) => {
+        // --- PHASE 1: ALL FIRESTORE READS FIRST ---
         const saleDocRef = doc(db, 'sales', sale.id);
         const existingSaleSnap = await tx.get(saleDocRef);
 
-        const distinctProductIds = Array.from(new Set((sale.items || []).map(i => i.productId)));
         const prodSnaps = new Map<string, any>();
+        const branchSnaps = new Map<string, any>();
+        const adjSnaps = new Map<string, any>();
         for (const pid of distinctProductIds) {
-          const pRef = doc(db, 'products', pid);
-          prodSnaps.set(pid, await tx.get(pRef));
+          prodSnaps.set(pid, await tx.get(doc(db, 'products', pid)));
+          branchSnaps.set(pid, await tx.get(doc(db, 'branch_inventory', `${pid}_${saleLocId}`)));
+          adjSnaps.set(pid, await tx.get(doc(db, 'stockAdjustments', `adj-conflict-${sale.id}-${pid}`)));
         }
 
-        if (!existingSaleSnap.exists()) {
-          for (const pid of distinctProductIds) {
-            const pSnap = prodSnaps.get(pid);
-            if (pSnap && pSnap.exists()) {
-              const liveProd = pSnap.data() as Product;
-              const qtySold = (sale.items || [])
-                .filter(i => i.productId === pid)
-                .reduce((s, i) => s + (Number(i.quantity) || 1), 0);
-              const soldImeis = new Set(
-                (sale.items || [])
-                  .filter(i => i.productId === pid)
-                  .flatMap(i => [i.imei, i.imei2].filter(Boolean) as string[])
-              );
-              const newStock = Math.max(0, Number(liveProd.stock || 0) - qtySold);
-              const nextImeis = Array.isArray(liveProd.imeiList)
-                ? liveProd.imeiList.filter(im => !soldImeis.has(im))
-                : undefined;
-              tx.update(doc(db, 'products', pid), sanitizeForFirestore({
-                stock: newStock,
-                ...(nextImeis !== undefined ? { imeiList: nextImeis } : {}),
-                updatedAt: nowIso,
-              }));
+        const deviceSnaps = new Map<string, any>();
+        for (const imei of allSaleImeis) {
+          deviceSnaps.set(imei, await tx.get(doc(db, 'device_units', imei)));
+        }
+
+        let creditRef: any = null;
+        let creditSnap: any = null;
+        if (creditId) {
+          creditRef = doc(db, 'creditSales', creditId);
+          creditSnap = await tx.get(creditRef);
+        }
+
+        let preOrderRef: any = null;
+        let preOrderSnap: any = null;
+        if (sale.preOrderId) {
+          preOrderRef = doc(db, 'preOrders', sale.preOrderId);
+          preOrderSnap = await tx.get(preOrderRef);
+        }
+
+        let custRef: any = null;
+        let custSnap: any = null;
+        if (sale.customerId) {
+          custRef = doc(db, 'customers', sale.customerId);
+          custSnap = await tx.get(custRef);
+        }
+
+        const localDrawer = StorageService.getCashDrawer();
+        const drawerRef = doc(db, 'cashDrawer', 'current');
+        const drawerSnap = roundedCashAmt > 0 ? await tx.get(drawerRef) : null;
+        const liveDrawer =
+          drawerSnap && drawerSnap.exists() ? (drawerSnap.data() as CashDrawerRecord) : undefined;
+        const activeShiftId = liveDrawer?.id || localDrawer.id || `shift-${yyyymmdd}`;
+        const txEntryId = `tx-sale-${sale.id}`;
+        const shiftEntryRef = doc(db, 'cashDrawerShifts', activeShiftId, 'entries', txEntryId);
+        const shiftEntrySnap = roundedCashAmt > 0 ? await tx.get(shiftEntryRef) : null;
+
+        // --- PHASE 2: INSPECT WHAT IS ALREADY COMMITTED VS MISSING ---
+        const existingSaleData: any = existingSaleSnap.exists() ? existingSaleSnap.data() : null;
+        const priorEffects: Record<string, boolean> = existingSaleData?.conflictAppliedEffects || {};
+        // If existingSaleSnap exists without conflictResolutionMode, it was committed via normal atomic checkout
+        const wasCommittedViaNormalCheckout = Boolean(
+          existingSaleData && !existingSaleData.conflictResolutionMode && existingSaleData.syncState === 'synced'
+        );
+
+        const needProductDeduction = !wasCommittedViaNormalCheckout && !priorEffects.products && !existingSaleSnap.exists();
+        const needBranchDeduction = !wasCommittedViaNormalCheckout && !priorEffects.branchInventory;
+        const needCustomerUpdate = Boolean(custRef && !wasCommittedViaNormalCheckout && !priorEffects.customer);
+        const needCreditWrite = Boolean(creditRef && !creditSnap?.exists() && !wasCommittedViaNormalCheckout && !priorEffects.credit);
+        const needPreOrderUpdate = Boolean(
+          preOrderRef &&
+            preOrderSnap?.exists() &&
+            preOrderSnap.data()?.status !== 'Completed' &&
+            !wasCommittedViaNormalCheckout &&
+            !priorEffects.preOrder
+        );
+
+        const existingDrawerTxs = Array.isArray(liveDrawer?.transactions) ? liveDrawer!.transactions : [];
+        const cashAlreadyBooked = Boolean(
+          wasCommittedViaNormalCheckout ||
+            priorEffects.cashDrawer ||
+            shiftEntrySnap?.exists() ||
+            existingDrawerTxs.some((t: any) => t.id === txEntryId)
+        );
+        const needCashDrawerWrite = roundedCashAmt > 0 && !cashAlreadyBooked;
+
+        // --- PHASE 3: DETECT DISCREPANCIES & PREPARE ALL MISSING WRITES ---
+        const discrepancies: Array<{
+          productId: string;
+          productName: string;
+          locationId: string;
+          soldQty: number;
+          availableCloudStock: number;
+          productShortageQty: number;
+          availableBranchStock: number;
+          branchShortageQty: number;
+          missingProductImeis: string[];
+          conflictingDeviceUnits: Array<{ imei: string; existingStatus: string; existingInvoiceId?: string }>;
+        }> = [];
+
+        const productUpdatesToWrite: Array<{ ref: any; payload: any; updatedProd: Product }> = [];
+        const branchUpdatesToWrite: Array<{ ref: any; payload: any }> = [];
+        const deviceUpdatesToWrite: Array<{ ref: any; payload: any }> = [];
+        const discrepancyAdjustmentsToWrite: Array<{ ref: any; payload: StockAdjustment & Record<string, any> }> = [];
+
+        for (const pid of distinctProductIds) {
+          const itemsOfProd = saleItems.filter(i => i.productId === pid);
+          const qtySold = itemsOfProd.reduce((s, i) => s + (Number(i.quantity) || 1), 0);
+          const usedImeis = itemsOfProd.map(i => i.imei).filter(Boolean) as string[];
+          const usedImei2s = itemsOfProd.map(i => i.imei2).filter(Boolean) as string[];
+          const soldImeisForProd = Array.from(new Set([...usedImeis, ...usedImei2s]));
+          const prodName = itemsOfProd[0]?.name || pid;
+
+          const pSnap = prodSnaps.get(pid);
+          const liveProd = pSnap?.exists() ? (pSnap.data() as Product) : undefined;
+          const bSnap = branchSnaps.get(pid);
+          const liveBranch = bSnap?.exists() ? (bSnap.data() as BranchInventory) : undefined;
+
+          const currentProdStock = liveProd ? Number(liveProd.stock || 0) : 0;
+          const productShortageQty = needProductDeduction
+            ? Math.max(0, qtySold - Math.max(0, currentProdStock))
+            : 0;
+
+          const currentBranchOnHand = liveBranch
+            ? Number(liveBranch.onHandStock ?? 0)
+            : liveProd
+              ? currentProdStock
+              : 0;
+          const branchShortageQty = needBranchDeduction
+            ? Math.max(0, qtySold - Math.max(0, currentBranchOnHand))
+            : 0;
+
+          // Check missing/already-sold IMEIs on product & device_units
+          const missingProductImeis: string[] = [];
+          const conflictingDeviceUnits: Array<{ imei: string; existingStatus: string; existingInvoiceId?: string }> = [];
+
+          if (liveProd) {
+            for (const imei of usedImeis) {
+              const hasImei =
+                liveProd.imeiList?.includes(imei) ||
+                liveProd.imeiPairs?.some(p => p.imei1 === imei);
+              if (!hasImei && needProductDeduction) {
+                missingProductImeis.push(imei);
+              }
+            }
+            for (const imei2 of usedImei2s) {
+              const hasImei2 =
+                liveProd.imeiList?.includes(imei2) ||
+                liveProd.imeiPairs?.some(p => p.imei2 === imei2);
+              if (!hasImei2 && needProductDeduction) {
+                missingProductImeis.push(imei2);
+              }
+            }
+          } else if (soldImeisForProd.length > 0 && needProductDeduction) {
+            missingProductImeis.push(...soldImeisForProd);
+          }
+
+          for (const imei of soldImeisForProd) {
+            const devSnap = deviceSnaps.get(imei);
+            const liveDev = devSnap?.exists() ? devSnap.data() : undefined;
+            const alreadyMarkedForThisSale = Boolean(
+              liveDev && liveDev.status === 'sold' && liveDev.soldInvoiceId === sale.id
+            );
+            if (!alreadyMarkedForThisSale && !wasCommittedViaNormalCheckout && !priorEffects.deviceUnits) {
+              let conflictPrevInvoice: string | undefined;
+              if (liveDev && liveDev.status && liveDev.status !== 'in_stock') {
+                conflictingDeviceUnits.push({
+                  imei,
+                  existingStatus: liveDev.status,
+                  existingInvoiceId: liveDev.soldInvoiceId || liveDev.activeTransferId || undefined,
+                });
+                if (liveDev.soldInvoiceId) {
+                  conflictPrevInvoice = liveDev.soldInvoiceId;
+                }
+              }
+              deviceUpdatesToWrite.push({
+                ref: doc(db, 'device_units', imei),
+                payload: sanitizeForFirestore({
+                  imei,
+                  productId: pid,
+                  currentLocationId: saleLocId,
+                  status: 'sold',
+                  soldInvoiceId: sale.id,
+                  soldAt: sale.date || nowIso,
+                  updatedAt: nowIso,
+                  ...(conflictPrevInvoice ? { conflictPreviousSoldInvoiceId: conflictPrevInvoice } : {}),
+                }),
+              });
             }
           }
 
-          tx.set(saleDocRef, sanitizeForFirestore({
-            ...acceptedSale,
-            locationId: saleLocId,
-            conflictResolvedBy: resolvedBy,
-            conflictResolvedAt: nowIso,
-            syncedAt: nowIso,
-          }));
+          if (
+            productShortageQty > 0 ||
+            branchShortageQty > 0 ||
+            !liveProd ||
+            missingProductImeis.length > 0 ||
+            conflictingDeviceUnits.length > 0
+          ) {
+            discrepancies.push({
+              productId: pid,
+              productName: liveProd?.name || prodName,
+              locationId: saleLocId,
+              soldQty: qtySold,
+              availableCloudStock: currentProdStock,
+              productShortageQty,
+              availableBranchStock: currentBranchOnHand,
+              branchShortageQty,
+              missingProductImeis,
+              conflictingDeviceUnits,
+            });
+
+            const existingAdjSnap = adjSnaps.get(pid);
+            if (existingAdjSnap && !existingAdjSnap.exists()) {
+              const discNotesParts: string[] = [
+                `Offline Sale Conflict Force-Accepted (#${sale.invoiceNumber}) by ${resolvedBy}.`,
+                `Sold ${qtySold} unit(s); cloud stock was ${currentProdStock} (shortage: ${productShortageQty}).`,
+              ];
+              if (branchShortageQty > 0) {
+                discNotesParts.push(
+                  `Branch (${saleLocId}) stock was ${currentBranchOnHand} (shortage: ${branchShortageQty}).`
+                );
+              }
+              if (missingProductImeis.length > 0) {
+                discNotesParts.push(`Missing/already-consumed IMEIs: ${missingProductImeis.join(', ')}.`);
+              }
+              if (conflictingDeviceUnits.length > 0) {
+                discNotesParts.push(
+                  `Device ledger conflicts: ${conflictingDeviceUnits
+                    .map(c => `${c.imei} was ${c.existingStatus}${c.existingInvoiceId ? ` (${c.existingInvoiceId})` : ''}`)
+                    .join('; ')}.`
+                );
+              }
+              discrepancyAdjustmentsToWrite.push({
+                ref: doc(db, 'stockAdjustments', `adj-conflict-${sale.id}-${pid}`),
+                payload: sanitizeForFirestore({
+                  id: `adj-conflict-${sale.id}-${pid}`,
+                  productId: pid,
+                  productName: liveProd?.name || prodName,
+                  type: 'reduce',
+                  quantityChange: -qtySold,
+                  previousStock: currentProdStock,
+                  newStock: Math.max(0, currentProdStock - qtySold),
+                  shortageQty: productShortageQty,
+                  branchShortageQty,
+                  locationId: saleLocId,
+                  reason: 'correction',
+                  reasonNotes: discNotesParts.join(' '),
+                  timestamp: nowIso,
+                  adjustedBy: resolvedBy,
+                  ...(soldImeisForProd.length > 0 ? { imeiList: soldImeisForProd } : {}),
+                }) as any,
+              });
+            }
+          }
+
+          if (needProductDeduction && liveProd) {
+            const newStock = Math.max(0, currentProdStock - qtySold);
+            const nextImeis = Array.isArray(liveProd.imeiList)
+              ? liveProd.imeiList.filter(im => !soldImeisForProd.includes(im))
+              : undefined;
+            const nextImeiPairs = Array.isArray(liveProd.imeiPairs)
+              ? liveProd.imeiPairs.filter(
+                  p => !usedImeis.includes(p.imei1) && (!p.imei2 || !usedImei2s.includes(p.imei2))
+                )
+              : undefined;
+
+            const updatedProd: Product = {
+              ...liveProd,
+              stock: newStock,
+              ...(nextImeis !== undefined ? { imeiList: nextImeis } : {}),
+              ...(nextImeiPairs !== undefined ? { imeiPairs: nextImeiPairs } : {}),
+              updatedAt: nowIso,
+            };
+            committedProductsForLocal.push(updatedProd);
+            productUpdatesToWrite.push({
+              ref: doc(db, 'products', pid),
+              updatedProd,
+              payload: sanitizeForFirestore({
+                stock: newStock,
+                ...(nextImeis !== undefined ? { imeiList: nextImeis } : {}),
+                ...(nextImeiPairs !== undefined ? { imeiPairs: nextImeiPairs } : {}),
+                updatedAt: nowIso,
+                lastModifiedAt: nowIso,
+              }),
+            });
+          }
+
+          if (needBranchDeduction) {
+            const currentReserved = liveBranch?.reservedStock ?? 0;
+            const newBranchOnHand = Math.max(0, currentBranchOnHand - qtySold);
+            const newBranchAvail = Math.max(0, newBranchOnHand - currentReserved);
+            branchUpdatesToWrite.push({
+              ref: doc(db, 'branch_inventory', `${pid}_${saleLocId}`),
+              payload: sanitizeForFirestore({
+                id: `${pid}_${saleLocId}`,
+                productId: pid,
+                locationId: saleLocId,
+                onHandStock: newBranchOnHand,
+                reservedStock: currentReserved,
+                availableStock: newBranchAvail,
+                minThreshold: liveBranch?.minThreshold || liveProd?.minStockAlert || 2,
+                localSellingPrice: liveBranch?.localSellingPrice || liveProd?.sellingPrice || 0,
+                updatedAt: nowIso,
+              }),
+            });
+          }
+        }
+
+        // --- PHASE 4: EXECUTE ALL ATOMIC WRITES ---
+        for (const pUpd of productUpdatesToWrite) {
+          tx.update(pUpd.ref, pUpd.payload);
+        }
+        for (const bUpd of branchUpdatesToWrite) {
+          tx.set(bUpd.ref, bUpd.payload, { merge: true });
+        }
+        for (const dUpd of deviceUpdatesToWrite) {
+          tx.set(dUpd.ref, dUpd.payload, { merge: true });
+        }
+        for (const adjUpd of discrepancyAdjustmentsToWrite) {
+          tx.set(adjUpd.ref, adjUpd.payload);
+        }
+
+        // Credit sale creation (if missing)
+        let resolvedCreditRecord: CreditSaleRecord | undefined = localLinkedCredit;
+        if (isCreditSale && creditId) {
+          if (!resolvedCreditRecord) {
+            const downPayment = Math.round(Number(sale.paymentDetails?.downPayment || 0));
+            const principalCredit = Math.max(0, Math.round(Number(sale.grandTotal || 0)) - downPayment);
+            const dueDate =
+              sale.paymentDetails?.dueDate ||
+              new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+            resolvedCreditRecord = {
+              id: creditId,
+              creditNumber: sale.creditSaleNumber || `CRD-${locCode}-${yyyymmdd}-${sale.id.slice(-4).toUpperCase()}`,
+              saleId: sale.id,
+              invoiceNumber: sale.invoiceNumber,
+              customerId: sale.customerId || '',
+              customerName: sale.customerName || 'Walk-in Credit Customer',
+              customerPhone: sale.customerPhone || '',
+              customerAddress: sale.customerAddress,
+              totalSaleAmount: Math.round(Number(sale.grandTotal || 0)),
+              downPayment,
+              downPaymentMethod: sale.paymentDetails?.downPaymentMethod || 'cash',
+              downPaymentDetails: {
+                transactionRef: sale.paymentDetails?.transactionRef,
+                accountName: sale.paymentDetails?.accountName,
+              },
+              principalCreditAmount: principalCredit,
+              interestRatePercent: 0,
+              interestAmount: 0,
+              totalPayable: principalCredit,
+              totalPaid: downPayment,
+              remainingBalance: principalCredit,
+              startDate: sale.date || nowIso,
+              dueDate,
+              termDays: sale.paymentDetails?.termDays || 30,
+              installmentCount: sale.paymentDetails?.installmentCount || 1,
+              installmentFrequency: 'monthly',
+              installments: [
+                {
+                  installmentNumber: 1,
+                  dueDate,
+                  amountDue: principalCredit,
+                  amountPaid: 0,
+                  status: 'pending',
+                },
+              ],
+              status: downPayment > 0 ? 'partially_paid' : 'active',
+              repayments: [],
+              guarantorName: sale.paymentDetails?.guarantorName,
+              guarantorPhone: sale.paymentDetails?.guarantorPhone,
+              guarantorNrc: sale.paymentDetails?.guarantorNrc,
+              itemsSummary: saleItems.map(i => `${i.quantity}x ${i.name}`).join(', '),
+              items: saleItems,
+              imeis: allSaleImeis,
+              createdBy: sale.soldBy || 'Cashier',
+              createdAt: sale.date || nowIso,
+              approvedBy: resolvedBy,
+              approvedAt: nowIso,
+              notes: sale.notes,
+            };
+          }
+          if (needCreditWrite && creditRef && resolvedCreditRecord) {
+            committedCreditToSaveLocally = resolvedCreditRecord;
+            tx.set(
+              creditRef,
+              sanitizeForFirestore({
+                ...resolvedCreditRecord,
+                conflictResolvedBy: resolvedBy,
+                conflictResolvedAt: nowIso,
+                syncedAt: nowIso,
+              })
+            );
+          }
+          finalizedAcceptedSale.creditSaleId = resolvedCreditRecord.id;
+          finalizedAcceptedSale.creditSaleNumber = resolvedCreditRecord.creditNumber;
+        }
+
+        // Pre-Order completion (if linked and still pending)
+        if (needPreOrderUpdate && preOrderRef) {
+          tx.update(
+            preOrderRef,
+            sanitizeForFirestore({
+              status: 'Completed',
+              fulfilledDate: nowIso,
+              fulfilledSaleId: sale.id,
+              fulfilledInvoiceNumber: sale.invoiceNumber,
+              fulfilledBy: sale.soldBy || 'Cashier',
+              updatedAt: nowIso,
+            })
+          );
+        }
+
+        // Customer totals & outstanding credit balance update (if not already applied)
+        if (needCustomerUpdate && custRef) {
+          const pointsDelta = (sale.pointsEarned || 0) - (sale.pointsRedeemed || 0);
+          const creditDelta = needCreditWrite && resolvedCreditRecord
+            ? Math.round(Number(resolvedCreditRecord.remainingBalance || 0))
+            : 0;
+          if (custSnap && custSnap.exists()) {
+            const liveCust = custSnap.data() as Customer;
+            const newLoyalty = Math.max(0, (liveCust.loyaltyPoints || 0) + pointsDelta);
+            const newCreditBal = Math.max(0, (liveCust.outstandingCreditBalance || 0) + creditDelta);
+            tx.update(custRef, {
+              totalSpent: increment(Math.round(Number(sale.grandTotal || 0))),
+              totalVisits: increment(1),
+              loyaltyPoints: newLoyalty,
+              ...(creditDelta > 0 ? { outstandingCreditBalance: newCreditBal } : {}),
+              updatedAt: nowIso,
+            });
+          } else {
+            tx.set(
+              custRef,
+              sanitizeForFirestore({
+                id: sale.customerId,
+                name: sale.customerName || 'Customer',
+                phone: sale.customerPhone || '',
+                address: sale.customerAddress || '',
+                totalSpent: Math.round(Number(sale.grandTotal || 0)),
+                totalVisits: 1,
+                loyaltyPoints: Math.max(0, pointsDelta),
+                ...(creditDelta > 0 ? { outstandingCreditBalance: creditDelta } : {}),
+                createdAt: nowIso.slice(0, 10),
+                updatedAt: nowIso,
+              }),
+              { merge: true }
+            );
+          }
+        }
+
+        // Cash drawer + immutable per-shift entry (if cash involved and not yet booked)
+        if (needCashDrawerWrite) {
+          const cashierId = sale.soldById || sale.soldBy || 'cashier';
+          const terminalId = StorageService.getTerminalId();
+          const txEntry = {
+            id: txEntryId,
+            timestamp: sale.date || nowIso,
+            type: 'in' as const,
+            entryType: 'sale' as const,
+            description: resolvedCreditRecord
+              ? `Credit Down Payment #${resolvedCreditRecord.creditNumber} (${sale.customerName}) [Accepted Conflict]`
+              : `POS Invoice #${sale.invoiceNumber} (${sale.customerName}) [Accepted Conflict]`,
+            amount: roundedCashAmt,
+            cashierId,
+            terminalId,
+          };
+          newlyCommittedCashTxEntry = txEntry;
+
+          tx.set(
+            shiftEntryRef,
+            sanitizeForFirestore({
+              ...txEntry,
+              shiftId: activeShiftId,
+              locationId: saleLocId,
+              updatedAt: nowIso,
+            })
+          );
+
+          if (liveDrawer) {
+            tx.update(drawerRef, {
+              cashSales: increment(roundedCashAmt),
+              expectedInDrawer: increment(roundedCashAmt),
+              totalCashIn: increment(roundedCashAmt),
+              transactions: arrayUnion(sanitizeForFirestore(txEntry)),
+              syncedAt: nowIso,
+            });
+          } else {
+            const openingFloat = Math.round(Number(localDrawer.openingFloat || localDrawer.openingBalance || 0));
+            tx.set(
+              drawerRef,
+              sanitizeForFirestore({
+                id: activeShiftId,
+                date: localDrawer.date || nowIso.slice(0, 10),
+                openedAt: localDrawer.openedAt || nowIso,
+                openedBy: localDrawer.openedBy || sale.soldBy || 'Cashier',
+                status: 'open',
+                openingFloat,
+                cashSales: roundedCashAmt,
+                cashInManual: [],
+                cashOutManual: [],
+                totalCashIn: roundedCashAmt,
+                totalCashOut: 0,
+                expectedInDrawer: openingFloat + roundedCashAmt,
+                transactions: [txEntry],
+                syncedAt: nowIso,
+              }),
+              { merge: true }
+            );
+          }
+        }
+
+        const mergedEffects: Record<string, boolean> = {
+          products: Boolean(priorEffects.products || wasCommittedViaNormalCheckout || !existingSaleSnap.exists()),
+          branchInventory: Boolean(priorEffects.branchInventory || wasCommittedViaNormalCheckout || needBranchDeduction),
+          deviceUnits: Boolean(priorEffects.deviceUnits || wasCommittedViaNormalCheckout || allSaleImeis.length > 0),
+          cashDrawer: Boolean(priorEffects.cashDrawer || wasCommittedViaNormalCheckout || cashAlreadyBooked || needCashDrawerWrite),
+          credit: Boolean(priorEffects.credit || wasCommittedViaNormalCheckout || (isCreditSale && (creditSnap?.exists() || needCreditWrite))),
+          customer: Boolean(priorEffects.customer || wasCommittedViaNormalCheckout || (sale.customerId && needCustomerUpdate)),
+          preOrder: Boolean(priorEffects.preOrder || wasCommittedViaNormalCheckout || (sale.preOrderId && (preOrderSnap?.data()?.status === 'Completed' || needPreOrderUpdate))),
+          complete: true,
+        };
+        committedEffectsSummary = {
+          newlyCommittedProducts: needProductDeduction,
+          newlyCommittedBranchInventory: needBranchDeduction,
+          newlyCommittedDeviceUnits: deviceUpdatesToWrite.length > 0,
+          newlyCommittedCashDrawer: needCashDrawerWrite,
+          newlyCommittedCredit: needCreditWrite,
+          newlyCommittedCustomer: needCustomerUpdate,
+          newlyCommittedPreOrder: needPreOrderUpdate,
+        };
+
+        const mergedDiscrepancies = [
+          ...(Array.isArray(existingSaleData?.conflictDiscrepancies) ? existingSaleData.conflictDiscrepancies : []),
+          ...discrepancies,
+        ];
+        committedDiscrepancyCount = mergedDiscrepancies.length;
+
+        const salePayload: any = sanitizeForFirestore({
+          ...finalizedAcceptedSale,
+          locationId: saleLocId,
+          conflictResolutionMode: existingSaleData?.conflictResolutionMode || 'force_accepted',
+          conflictResolvedBy: existingSaleData?.conflictResolvedBy || resolvedBy,
+          conflictResolvedAt: existingSaleData?.conflictResolvedAt || nowIso,
+          hasStockDiscrepancy: mergedDiscrepancies.length > 0,
+          conflictDiscrepancies: mergedDiscrepancies,
+          conflictAppliedEffects: mergedEffects,
+          syncedAt: nowIso,
+        });
+
+        if (!existingSaleSnap.exists()) {
+          tx.set(saleDocRef, salePayload);
+        } else {
+          tx.set(saleDocRef, salePayload, { merge: true });
         }
 
         tx.delete(doc(db, 'offlineSaleConflicts', sale.id));
 
+        const totalShortageUnits = discrepancies.reduce(
+          (sum, d) => sum + d.productShortageQty + d.branchShortageQty,
+          0
+        );
         const auditId = `audit-conflict-accept-${sale.id}-${Date.now()}`;
-        tx.set(doc(db, 'auditLogs', auditId), sanitizeForFirestore({
-          id: auditId,
-          timestamp: nowIso,
-          staffId: resolvedBy,
-          staffName: resolvedBy,
-          staffRole: 'Manager',
-          actionType: 'OFFLINE_SALE_CONFLICT_ACCEPTED',
-          category: 'sales',
-          severity: 'warning',
-          summary: `Accepted offline conflicted sale #${sale.invoiceNumber} (${Math.round(sale.grandTotal).toLocaleString()} Ks)`,
-          details: {
-            targetId: sale.id,
-            invoiceNumber: sale.invoiceNumber,
-            previousConflictReason: sale.syncError || '',
-          },
-        }));
+        tx.set(
+          doc(db, 'auditLogs', auditId),
+          sanitizeForFirestore({
+            id: auditId,
+            timestamp: nowIso,
+            staffId: resolvedBy,
+            staffName: resolvedBy,
+            staffRole: 'Manager',
+            actionType: 'OFFLINE_SALE_CONFLICT_ACCEPTED',
+            category: 'sales',
+            severity: 'warning',
+            summary:
+              discrepancies.length > 0
+                ? `Force-accepted offline sale #${sale.invoiceNumber} (${Math.round(sale.grandTotal).toLocaleString()} Ks) with ${discrepancies.length} stock/IMEI discrepancy record(s)`
+                : `Accepted offline conflicted sale #${sale.invoiceNumber} (${Math.round(sale.grandTotal).toLocaleString()} Ks)`,
+            details: {
+              targetId: sale.id,
+              invoiceNumber: sale.invoiceNumber,
+              paymentMethod: sale.paymentMethod,
+              amount: Math.round(sale.grandTotal || 0),
+              variance: totalShortageUnits > 0 ? -totalShortageUnits : 0,
+              notes:
+                discrepancies.length > 0
+                  ? `Stock/IMEI discrepancies recorded explicitly (not hidden): ${discrepancies
+                      .map(
+                        d =>
+                          `${d.productName} (sold=${d.soldQty}, cloud=${d.availableCloudStock}, short=${d.productShortageQty}, branchShort=${d.branchShortageQty})`
+                      )
+                      .join('; ')}`
+                  : 'All stock, branch, IMEI, tender, and customer effects verified.',
+              metadata: {
+                previousConflictReason: sale.syncError || '',
+                priorAppliedEffects: priorEffects,
+                newlyCommittedEffects: committedEffectsSummary,
+                discrepancies,
+                totalShortageUnits,
+              },
+            },
+          })
+        );
       });
+
+      // Mirror committed cloud updates locally without triggering redundant pushes
+      if (committedProductsForLocal.length > 0) {
+        const localProds = StorageService.getProducts();
+        for (const up of committedProductsForLocal) {
+          const pIdx = localProds.findIndex(p => p.id === up.id);
+          if (pIdx >= 0) {
+            localProds[pIdx] = up;
+          }
+        }
+        StorageService.saveProducts(localProds, false);
+      }
+
+      if (committedEffectsSummary.newlyCommittedBranchInventory) {
+        for (const pid of distinctProductIds) {
+          const qtySold = saleItems
+            .filter(i => i.productId === pid)
+            .reduce((s, i) => s + (Number(i.quantity) || 1), 0);
+          try {
+            StorageService.updateBranchStock(pid, saleLocId, -qtySold, 0, false);
+          } catch {}
+        }
+      }
+
+      if (committedCreditToSaveLocally) {
+        StorageService.saveCreditSale(committedCreditToSaveLocally, false);
+      }
+
+      if (newlyCommittedCashTxEntry) {
+        try {
+          StorageService.recordCashTransaction(
+            'sale_cash',
+            roundedCashAmt,
+            newlyCommittedCashTxEntry.description,
+            false,
+            newlyCommittedCashTxEntry.id
+          );
+        } catch {}
+      }
 
       const allLocal = StorageService.getSales();
       const idx = allLocal.findIndex(x => x.id === sale.id);
       if (idx >= 0) {
-        allLocal[idx] = acceptedSale;
+        allLocal[idx] = finalizedAcceptedSale;
       } else {
-        allLocal.unshift(acceptedSale);
+        allLocal.unshift(finalizedAcceptedSale);
       }
       StorageService.saveSales(allLocal, false);
       StorageService.saveOfflineSaleConflicts(
         StorageService.getOfflineSaleConflicts().filter(c => c.id !== sale.id)
       );
 
-      return { success: true };
+      this.updateStatus({ lastSyncedAt: new Date(), error: null });
+      return { success: true, discrepancyCount: committedDiscrepancyCount };
     } catch (err: any) {
       return { success: false, error: err?.message || 'Failed to accept offline sale conflict.' };
     }

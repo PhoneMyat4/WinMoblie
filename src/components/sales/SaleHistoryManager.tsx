@@ -140,7 +140,10 @@ export const SaleHistoryManager: React.FC<SaleHistoryManagerProps> = ({
       const resolver = currentUser?.name || settings.currentStaffName || 'Manager';
       const res = await firestoreSync.forceAcceptOfflineSaleConflict(conflictSale, resolver);
       if (res.success) {
-        showToast(`Invoice #${conflictSale.invoiceNumber} force-accepted and recorded in cloud sales!`, 'success');
+        const discMsg = res.discrepancyCount && res.discrepancyCount > 0
+          ? ` (${res.discrepancyCount} stock/IMEI discrepancy record logged for audit)`
+          : '';
+        showToast(`Invoice #${conflictSale.invoiceNumber} accepted with all ledgers synced${discMsg}.`, 'success');
         setConflictRefreshTick(t => t + 1);
       } else {
         showToast(res.error || 'Failed to accept sale conflict.', 'error');
@@ -534,7 +537,7 @@ export const SaleHistoryManager: React.FC<SaleHistoryManagerProps> = ({
                             disabled={isBusy}
                             onClick={() => handleAcceptConflict(conflictSale)}
                             className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold cursor-pointer shadow-2xs"
-                            title="Force accept sale into cloud ledger and clamp stock to 0"
+                            title="Accept sale into cloud ledger (syncing branch, IMEI, cash drawer, credit, customer) and log any stock/IMEI discrepancies"
                           >
                             Accept Sale
                           </button>
