@@ -47,6 +47,7 @@ import {
 } from '../../types';
 import { formatCurrency as rawFormatCurrency, getCategoryLabel } from '../../utils/formatters';
 import { useFinancialPrivacy, PrivacyToggleButton } from '../../utils/useFinancialPrivacy';
+import { resolveSaleItemUnitCost } from '../../utils/reportUtils';
 import { 
   AnnualFinancialData, 
   MonthlyFinancialSummary, 
@@ -146,7 +147,7 @@ export const AnnualProfitManager: React.FC<AnnualProfitManagerProps> = ({
       if (s.status === 'completed') {
         gross += s.grandTotal || 0;
         s.items?.forEach((it) => {
-          const unitCost = it.costPrice !== undefined ? it.costPrice : (productCostMap.get(it.productId) || 0);
+          const unitCost = resolveSaleItemUnitCost(it, productCostMap.get(it.productId) || 0);
           cogs += (it.quantity || 1) * unitCost;
         });
       }
@@ -222,7 +223,7 @@ export const AnnualProfitManager: React.FC<AnnualProfitManagerProps> = ({
         totalUnitsSold += qty;
         monthlyStats[saleMonth].unitsSold += qty;
 
-        const unitCost = item.costPrice !== undefined ? item.costPrice : (productCostMap.get(item.productId) || 0);
+        const unitCost = resolveSaleItemUnitCost(item, productCostMap.get(item.productId) || 0);
         const itemCogs = qty * unitCost;
         const itemRevenue = item.finalPrice !== undefined ? item.finalPrice : (item.unitPrice * qty);
         const itemProfit = itemRevenue - itemCogs;

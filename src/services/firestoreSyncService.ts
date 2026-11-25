@@ -38,6 +38,8 @@ import {
   Product, 
   Sale, 
   PurchaseRecord, 
+  PurchaseItem,
+  ImeiPair,
   Customer, 
   ExpenseRecord, 
   ExpenseCategoryItem,
@@ -70,6 +72,8 @@ import {
   CapitalCashTransfer,
   FocDistributionRecord
 } from '../types';
+import { findExactVariantMatch, normalizeVariantText } from '../utils/variantUtils';
+import { canonicalCategory } from '../data/categoryTaxonomy';
 
 export const PENDING_AUDIT_LOGS_KEY = 'pending_audit_logs';
 
@@ -1887,7 +1891,16 @@ export class FirestoreSyncService {
             let totalLineDiscounts = 0;
             finalizedSale.items = finalizedSale.items.map(line => {
               const matchedDoc = productDocs.find(p => p.id === line.productId);
-              const liveCost = Math.round(Number(matchedDoc?.data?.costPrice ?? line.costPrice ?? 0));
+              const rawLiveCost = Number(matchedDoc?.data?.costPrice ?? line.costPrice ?? 0);
+              const liveCost = Number.isFinite(rawLiveCost) && rawLiveCost >= 0 ? Math.round(rawLiveCost) : 0;
+              const hasRecordedLineCost =
+                typeof line.costPrice === 'number' && Number.isFinite(line.costPrice) && line.costPrice >= 0;
+              // On offline replay, preserve the historical cost snapshot captured at the time of sale (including 0 Ks bonus stock).
+              // On live online checkout, use authoritative Firestore catalog cost so stale clients cannot misstate COGS.
+              const committedCost = isReplay && hasRecordedLineCost ? Math.round(line.costPrice) : liveCost;
+              const resolvedFocType = isReplay
+                ? (line.focType ?? matchedDoc?.data?.focType)
+                : (matchedDoc?.data?.focType ?? line.focType);
               const liveSelling = Math.round(Number(matchedDoc?.data?.sellingPrice ?? line.unitPrice ?? 0));
               const qty = Math.max(1, Number(line.quantity) || 1);
               const unitPrice = line.isFoc ? 0 : Math.round(Number(line.unitPrice) || 0);
@@ -1916,9 +1929,9 @@ export class FirestoreSyncService {
                 if (lineDiscount > 0 && !canGiveDiscount) {
                   throw new Error(`Discount Denied: Role "${staffRole}" is not authorized to grant line discounts.`);
                 }
-                if (liveCost > 0 && (unitPrice < liveCost || lineFinal < liveCost * qty) && !isPrivilegedRole) {
+                if (committedCost > 0 && (unitPrice < committedCost || lineFinal < committedCost * qty) && !isPrivilegedRole) {
                   throw new Error(
-                    `Below-Cost Protection: "${line.name}" cannot be sold below unit cost (${liveCost.toLocaleString()} Ks) without Owner/Manager authorization.`
+                    `Below-Cost Protection: "${line.name}" cannot be sold below unit cost (${committedCost.toLocaleString()} Ks) without Owner/Manager authorization.`
                   );
                 }
               }
@@ -1927,7 +1940,8 @@ export class FirestoreSyncService {
               totalLineDiscounts += lineDiscount;
               return {
                 ...line,
-                costPrice: liveCost,
+                costPrice: committedCost,
+                ...(resolvedFocType ? { focType: resolvedFocType } : {}),
                 unitPrice,
                 discount: lineDiscount,
                 finalPrice: lineFinal,
@@ -2848,272 +2862,2415 @@ export class FirestoreSyncService {
   }
 
   // ==========================================
-  // ATOMIC STOCK TRANSFERS (3-WAY HANDSHAKE)
+  // ATOMIC STOCK TRANSFERS (CLOUD-FIRST 3-WAY HANDSHAKE STATE MACHINE)
   // ==========================================
 
   /**
-   * Executes atomic Transfer Request:
-   * Increments origin location reservedStock and records transfer in requested status.
+   * Executes Cloud-First atomic Transfer Request:
+   * - Enforces idempotency on transfer.id (retrying the same sticky ID never double-reserves stock)
+   * - Groups duplicate productId rows before reading origin branch_inventory + product fallback
+   * - Blocks request if origin branch lacks available stock (never skips validation on missing branch doc)
+   * - Atomically increments origin reservedStock, creates stock_transfers/{id}, writes auditLogs
+   * - Mirrors committed state to localStorage with triggerSync = false
    */
-  public async executeAtomicTransferRequest(transfer: StockTransfer): Promise<{ success: boolean; error?: string }> {
-    if (!FirebaseAuthService.isAuthenticated() || typeof navigator === 'undefined' || !navigator.onLine) {
-      return { success: true };
+  public async executeAtomicTransferRequest(
+    transfer: StockTransfer
+  ): Promise<{ success: boolean; error?: string; transfer?: StockTransfer }> {
+    if (!FirebaseAuthService.isAuthenticated()) {
+      return {
+        success: false,
+        error: 'Cloud authentication is required to create a stock transfer request. Please sign in and try again.',
+      };
+    }
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return {
+        success: false,
+        error: 'Internet connection is required to reserve branch stock in Cloud. Please reconnect and try again.',
+      };
+    }
+    if (!transfer?.id) {
+      return { success: false, error: 'Invalid transfer ID.' };
+    }
+    if (!transfer.fromLocationId || !transfer.toLocationId || transfer.fromLocationId === transfer.toLocationId) {
+      return { success: false, error: 'Origin and Destination locations must be different.' };
+    }
+    if (!Array.isArray(transfer.items) || transfer.items.length === 0) {
+      return { success: false, error: 'Please add at least one product to transfer.' };
     }
 
-    try {
-      await runTransaction(db, async (transaction) => {
-        // Read origin branch inventory documents for all items
-        const branchRefs: Array<{ ref: any; item: any; currentData?: BranchInventory }> = [];
+    // Group items by productId so duplicate lines never overwrite each other
+    const groupedMap = new Map<string, { productId: string; productName: string; totalRequestedQty: number }>();
+    for (const item of transfer.items) {
+      const qty = Math.floor(Number(item.requestedQty) || 0);
+      if (!item.productId || qty <= 0) {
+        return { success: false, error: `Invalid requested quantity for "${item.productName || item.productId}".` };
+      }
+      const existing = groupedMap.get(item.productId);
+      if (existing) {
+        existing.totalRequestedQty += qty;
+      } else {
+        groupedMap.set(item.productId, {
+          productId: item.productId,
+          productName: item.productName || item.productId,
+          totalRequestedQty: qty,
+        });
+      }
+    }
+    const groups = Array.from(groupedMap.values());
+    const locations = StorageService.getLocations();
+    const primaryLocId = locations.find(l => l.isDefault)?.id || locations[0]?.id || 'loc_main_default';
+    const nowIso = new Date().toISOString();
 
-        for (const item of transfer.items) {
-          const bRef = doc(db, 'branch_inventory', `${item.productId}_${transfer.fromLocationId}`);
-          const snap = await transaction.get(bRef);
-          branchRefs.push({
-            ref: bRef,
-            item,
-            currentData: snap.exists() ? (snap.data() as BranchInventory) : undefined,
-          });
+    try {
+      const committedBranches: BranchInventory[] = [];
+      let committedTransfer: StockTransfer = {
+        ...transfer,
+        status: 'requested',
+        totalRequestedQty: groups.reduce((s, g) => s + g.totalRequestedQty, 0),
+        totalDispatchedQty: 0,
+        totalReceivedQty: 0,
+        updatedAt: nowIso,
+      };
+      let wasAlreadyCreated = false;
+
+      await runTransaction(db, async (transaction) => {
+        // PHASE 1: ALL READS FIRST
+        const trfRef = doc(db, 'stock_transfers', transfer.id);
+        const trfSnap = await transaction.get(trfRef);
+
+        if (trfSnap.exists()) {
+          wasAlreadyCreated = true;
+          committedTransfer = trfSnap.data() as StockTransfer;
+          return;
         }
 
-        // Concurrency check: Ensure origin branch has enough available stock
-        for (const b of branchRefs) {
-          if (b.currentData) {
-            const avail = b.currentData.availableStock ?? b.currentData.onHandStock ?? 0;
-            if (avail < b.item.requestedQty) {
+        const readRows: Array<{
+          group: { productId: string; productName: string; totalRequestedQty: number };
+          branchRef: any;
+          branchSnap: any;
+          prodSnap: any;
+        }> = [];
+
+        for (const group of groups) {
+          const branchRef = doc(db, 'branch_inventory', `${group.productId}_${transfer.fromLocationId}`);
+          const prodRef = doc(db, 'products', group.productId);
+          const [branchSnap, prodSnap] = await Promise.all([
+            transaction.get(branchRef),
+            transaction.get(prodRef),
+          ]);
+          readRows.push({ group, branchRef, branchSnap, prodSnap });
+        }
+
+        // PHASE 2: VALIDATE LIVE ORIGIN AVAILABILITY
+        committedBranches.length = 0;
+        const branchWrites: Array<{ ref: any; payload: BranchInventory }> = [];
+
+        for (const { group, branchRef, branchSnap, prodSnap } of readRows) {
+          const bData = branchSnap.exists() ? (branchSnap.data() as BranchInventory) : undefined;
+          const pData = prodSnap.exists() ? (prodSnap.data() as Product) : undefined;
+
+          // Only fall back to legacy global product.stock if origin is the default/primary store and has no branch_inventory doc yet
+          const currentOnHand = bData
+            ? Number(bData.onHandStock) || 0
+            : transfer.fromLocationId === primaryLocId && pData
+              ? Number(pData.stock) || 0
+              : 0;
+          const currentReserved = bData ? Number(bData.reservedStock) || 0 : 0;
+          const currentAvail = Math.max(0, currentOnHand - currentReserved);
+
+          if (currentAvail < group.totalRequestedQty) {
+            throw new Error(
+              `Transfer Request Conflict: "${group.productName}" only has ${currentAvail} available unit(s) at ${transfer.fromLocationName} (requested ${group.totalRequestedQty}).`
+            );
+          }
+
+          const newReserved = currentReserved + group.totalRequestedQty;
+          const nextBranch: BranchInventory = {
+            id: `${group.productId}_${transfer.fromLocationId}`,
+            productId: group.productId,
+            locationId: transfer.fromLocationId,
+            onHandStock: currentOnHand,
+            reservedStock: newReserved,
+            availableStock: Math.max(0, currentOnHand - newReserved),
+            minThreshold: bData?.minThreshold ?? pData?.minStockAlert ?? 2,
+            localSellingPrice: bData?.localSellingPrice ?? pData?.sellingPrice,
+            updatedAt: nowIso,
+          };
+
+          branchWrites.push({ ref: branchRef, payload: nextBranch });
+          committedBranches.push(nextBranch);
+        }
+
+        // PHASE 3: ALL WRITES
+        for (const bw of branchWrites) {
+          transaction.set(bw.ref, sanitizeForFirestore(bw.payload), { merge: true });
+        }
+
+        transaction.set(
+          trfRef,
+          sanitizeForFirestore({
+            ...committedTransfer,
+            syncedAt: nowIso,
+          })
+        );
+
+        const auditId = `audit-trf-req-${transfer.id}-${Date.now()}`;
+        transaction.set(
+          doc(db, 'auditLogs', auditId),
+          sanitizeForFirestore({
+            id: auditId,
+            timestamp: nowIso,
+            staffId: transfer.requestedBy?.staffId || 'staff',
+            staffName: transfer.requestedBy?.name || 'Authorized Staff',
+            staffRole: 'Inventory Manager',
+            actionType: 'STOCK_TRANSFER_REQUESTED',
+            category: 'inventory',
+            severity: 'info',
+            summary: `Atomically requested transfer ${committedTransfer.transferNumber} (${committedTransfer.totalRequestedQty} units: ${committedTransfer.fromLocationName} → ${committedTransfer.toLocationName})`,
+            details: {
+              targetId: committedTransfer.id,
+              targetName: committedTransfer.transferNumber,
+              quantityChange: committedTransfer.totalRequestedQty,
+            },
+            syncedAt: nowIso,
+          })
+        );
+      });
+
+      // PHASE 4: MIRROR COMMITTED CLOUD STATE LOCALLY (triggerSync = false)
+      if (!wasAlreadyCreated) {
+        for (const b of committedBranches) {
+          StorageService.saveBranchInventory(b, false);
+        }
+      }
+      StorageService.saveStockTransfer(committedTransfer, false);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('mobileshop_data_updated', {
+            detail: { key: STORAGE_KEYS.STOCK_TRANSFERS, timestamp: Date.now() },
+          })
+        );
+      }
+
+      this.updateStatus({ lastSyncedAt: new Date(), error: null });
+      return { success: true, transfer: committedTransfer };
+    } catch (err: any) {
+      console.error('[FirestoreSync] executeAtomicTransferRequest error:', err);
+      return { success: false, error: err?.message || 'Failed to create stock transfer request in Cloud.' };
+    }
+  }
+
+  /**
+   * Executes Cloud-First atomic Transfer Approval:
+   * Verifies live Cloud status is 'requested' before transitioning to 'approved'.
+   */
+  public async executeAtomicTransferApprove(
+    transferId: string,
+    staff: { staffId: string; name: string }
+  ): Promise<{ success: boolean; error?: string; transfer?: StockTransfer }> {
+    if (!FirebaseAuthService.isAuthenticated()) {
+      return {
+        success: false,
+        error: 'Cloud authentication is required to approve stock transfers.',
+      };
+    }
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return {
+        success: false,
+        error: 'Internet connection is required to approve stock transfers in Cloud.',
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    try {
+      let committedTransfer: StockTransfer | undefined;
+
+      await runTransaction(db, async (transaction) => {
+        const trfRef = doc(db, 'stock_transfers', transferId);
+        const trfSnap = await transaction.get(trfRef);
+        if (!trfSnap.exists()) {
+          throw new Error('Transfer record not found in Cloud.');
+        }
+
+        const live = trfSnap.data() as StockTransfer;
+        if (live.status !== 'requested') {
+          throw new Error(
+            `Cannot approve ${live.transferNumber}: current Cloud status is "${live.status}" (must be "requested").`
+          );
+        }
+
+        const updated: StockTransfer = {
+          ...live,
+          status: 'approved',
+          approvedBy: { ...staff, date: nowIso },
+          updatedAt: nowIso,
+        };
+        committedTransfer = updated;
+
+        transaction.set(
+          trfRef,
+          sanitizeForFirestore({
+            ...updated,
+            syncedAt: nowIso,
+          }),
+          { merge: true }
+        );
+
+        const auditId = `audit-trf-app-${transferId}-${Date.now()}`;
+        transaction.set(
+          doc(db, 'auditLogs', auditId),
+          sanitizeForFirestore({
+            id: auditId,
+            timestamp: nowIso,
+            staffId: staff.staffId || 'staff',
+            staffName: staff.name || 'Store Manager',
+            staffRole: 'Inventory Manager',
+            actionType: 'STOCK_TRANSFER_APPROVED',
+            category: 'inventory',
+            severity: 'info',
+            summary: `Approved transfer ${updated.transferNumber} (${updated.fromLocationName} → ${updated.toLocationName})`,
+            details: {
+              targetId: updated.id,
+              targetName: updated.transferNumber,
+            },
+            syncedAt: nowIso,
+          })
+        );
+      });
+
+      if (committedTransfer) {
+        StorageService.saveStockTransfer(committedTransfer, false);
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('mobileshop_data_updated', {
+              detail: { key: STORAGE_KEYS.STOCK_TRANSFERS, timestamp: Date.now() },
+            })
+          );
+        }
+      }
+
+      this.updateStatus({ lastSyncedAt: new Date(), error: null });
+      return { success: true, transfer: committedTransfer };
+    } catch (err: any) {
+      console.error('[FirestoreSync] executeAtomicTransferApprove error:', err);
+      return { success: false, error: err?.message || 'Failed to approve transfer in Cloud.' };
+    }
+  }
+
+  /**
+   * Executes Cloud-First atomic Transfer Dispatch:
+   * - Reads live stock_transfers/{id} first and requires status in ('requested', 'approved')
+   * - Uses liveTransfer as source of truth for locations & requestedQty; enforces 0 <= dispatchedQty <= requestedQty and totalDispatchedQty > 0
+   * - Verifies origin onHandStock >= groupedDispatchedQty and validates every IMEI in device_units (not sold/in_transit/quarantined, matching product & origin location)
+   * - Atomically decrements origin onHandStock, releases reservedStock, marks device_units 'in_transit', updates transfer to 'dispatched', writes auditLogs
+   */
+  public async executeAtomicTransferDispatch(
+    transferId: string,
+    staff: { staffId: string; name: string },
+    dispatchDetails: Array<{ productId: string; dispatchedQty: number; imeiList?: string[] }>
+  ): Promise<{ success: boolean; error?: string; transfer?: StockTransfer }> {
+    if (!FirebaseAuthService.isAuthenticated()) {
+      return {
+        success: false,
+        error: 'Cloud authentication is required to dispatch stock transfers.',
+      };
+    }
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return {
+        success: false,
+        error: 'Internet connection is required to dispatch goods and lock in-transit stock in Cloud.',
+      };
+    }
+
+    const locations = StorageService.getLocations();
+    const primaryLocId = locations.find(l => l.isDefault)?.id || locations[0]?.id || 'loc_main_default';
+    const nowIso = new Date().toISOString();
+
+    try {
+      const committedBranches: BranchInventory[] = [];
+      let committedTransfer: StockTransfer | undefined;
+
+      await runTransaction(db, async (transaction) => {
+        // PHASE 1: ALL READS FIRST
+        const trfRef = doc(db, 'stock_transfers', transferId);
+        const trfSnap = await transaction.get(trfRef);
+        if (!trfSnap.exists()) {
+          throw new Error('Transfer record not found in Cloud.');
+        }
+
+        const liveTransfer = trfSnap.data() as StockTransfer;
+        if (liveTransfer.status !== 'requested' && liveTransfer.status !== 'approved') {
+          throw new Error(
+            `Cannot dispatch ${liveTransfer.transferNumber}: current Cloud status is "${liveTransfer.status}". Duplicate or out-of-order dispatch blocked.`
+          );
+        }
+
+        // Build authoritative dispatched items validated against liveTransfer.items
+        const seenImeis = new Set<string>();
+        const updatedItems = liveTransfer.items.map(liveItem => {
+          const match = dispatchDetails.find(d => d.productId === liveItem.productId);
+          const requestedQty = Math.max(0, Number(liveItem.requestedQty) || 0);
+          const rawDispatched = match !== undefined ? Math.floor(Number(match.dispatchedQty) || 0) : requestedQty;
+          if (rawDispatched < 0 || rawDispatched > requestedQty) {
+            throw new Error(
+              `Invalid dispatched quantity (${rawDispatched}) for "${liveItem.productName}". Must be between 0 and requested quantity (${requestedQty}).`
+            );
+          }
+
+          const cleanImeis = Array.from(
+            new Set((match?.imeiList || []).map(im => String(im || '').trim()).filter(Boolean))
+          );
+          if (cleanImeis.length > 0 && cleanImeis.length !== rawDispatched) {
+            throw new Error(
+              `IMEI count (${cleanImeis.length}) must match dispatched quantity (${rawDispatched}) for "${liveItem.productName}".`
+            );
+          }
+          for (const imei of cleanImeis) {
+            if (seenImeis.has(imei)) {
+              throw new Error(`Duplicate IMEI "${imei}" selected across items in transfer ${liveTransfer.transferNumber}.`);
+            }
+            seenImeis.add(imei);
+          }
+
+          return {
+            ...liveItem,
+            dispatchedQty: rawDispatched,
+            imeiList: cleanImeis,
+          };
+        });
+
+        const totalDispatchedQty = updatedItems.reduce((s, i) => s + i.dispatchedQty, 0);
+        if (totalDispatchedQty <= 0) {
+          throw new Error(
+            'Total dispatched quantity must be at least 1 unit. Use "Reject" if no items can be dispatched.'
+          );
+        }
+
+        // Group by productId for atomic branch_inventory reads/writes
+        const groupedMap = new Map<
+          string,
+          { productId: string; productName: string; totalRequestedQty: number; totalDispatchedQty: number; imeis: string[] }
+        >();
+        for (const item of updatedItems) {
+          const existing = groupedMap.get(item.productId);
+          if (existing) {
+            existing.totalRequestedQty += item.requestedQty;
+            existing.totalDispatchedQty += item.dispatchedQty;
+            existing.imeis.push(...(item.imeiList || []));
+          } else {
+            groupedMap.set(item.productId, {
+              productId: item.productId,
+              productName: item.productName,
+              totalRequestedQty: item.requestedQty,
+              totalDispatchedQty: item.dispatchedQty,
+              imeis: [...(item.imeiList || [])],
+            });
+          }
+        }
+        const groups = Array.from(groupedMap.values());
+
+        const branchReads: Array<{
+          group: { productId: string; productName: string; totalRequestedQty: number; totalDispatchedQty: number; imeis: string[] };
+          branchRef: any;
+          branchSnap: any;
+          prodSnap: any;
+        }> = [];
+        for (const group of groups) {
+          const branchRef = doc(db, 'branch_inventory', `${group.productId}_${liveTransfer.fromLocationId}`);
+          const prodRef = doc(db, 'products', group.productId);
+          const [branchSnap, prodSnap] = await Promise.all([
+            transaction.get(branchRef),
+            transaction.get(prodRef),
+          ]);
+          branchReads.push({ group, branchRef, branchSnap, prodSnap });
+        }
+
+        const deviceReads = new Map<string, { ref: any; snap: any; productId: string }>();
+        for (const group of groups) {
+          for (const imei of group.imeis) {
+            const devRef = doc(db, 'device_units', imei);
+            const devSnap = await transaction.get(devRef);
+            deviceReads.set(imei, { ref: devRef, snap: devSnap, productId: group.productId });
+          }
+        }
+
+        // PHASE 2: VALIDATE LIVE ORIGIN STOCK & IMEI OWNERSHIP
+        for (const [imei, { snap, productId }] of deviceReads.entries()) {
+          if (snap.exists()) {
+            const u = snap.data() as any;
+            const status = String(u?.status || '');
+            if (status === 'sold' || status === 'in_transit' || status === 'quarantined') {
               throw new Error(
-                `Transfer Request Conflict: "${b.item.productName}" only has ${avail} available units at ${transfer.fromLocationName}.`
+                `Cannot dispatch IMEI "${imei}": current Cloud status is "${status}".`
+              );
+            }
+            if (u?.productId && u.productId !== productId) {
+              throw new Error(
+                `Cannot dispatch IMEI "${imei}": it belongs to a different product in Cloud inventory.`
+              );
+            }
+            const unitLoc = u?.currentLocationId || u?.locationId;
+            if (unitLoc && unitLoc !== liveTransfer.fromLocationId) {
+              throw new Error(
+                `Cannot dispatch IMEI "${imei}" from ${liveTransfer.fromLocationName}: it is currently located at another branch (${u?.locationName || unitLoc}).`
               );
             }
           }
         }
 
-        // Apply reservations
-        for (const b of branchRefs) {
-          const currentOnHand = b.currentData?.onHandStock ?? 0;
-          const currentReserved = b.currentData?.reservedStock ?? 0;
-          const newReserved = currentReserved + b.item.requestedQty;
-          const newAvail = Math.max(0, currentOnHand - newReserved);
+        committedBranches.length = 0;
+        const branchWrites: Array<{ ref: any; payload: BranchInventory }> = [];
 
-          transaction.set(b.ref, sanitizeForFirestore({
-            id: `${b.item.productId}_${transfer.fromLocationId}`,
-            productId: b.item.productId,
-            locationId: transfer.fromLocationId,
-            onHandStock: currentOnHand,
+        for (const { group, branchRef, branchSnap, prodSnap } of branchReads) {
+          const bData = branchSnap.exists() ? (branchSnap.data() as BranchInventory) : undefined;
+          const pData = prodSnap.exists() ? (prodSnap.data() as Product) : undefined;
+
+          const currentOnHand = bData
+            ? Number(bData.onHandStock) || 0
+            : liveTransfer.fromLocationId === primaryLocId && pData
+              ? Number(pData.stock) || 0
+              : 0;
+          const currentReserved = bData ? Number(bData.reservedStock) || 0 : 0;
+
+          if (currentOnHand < group.totalDispatchedQty) {
+            throw new Error(
+              `Dispatch Conflict: "${group.productName}" only has ${currentOnHand} on-hand unit(s) at ${liveTransfer.fromLocationName}, cannot dispatch ${group.totalDispatchedQty}.`
+            );
+          }
+
+          const newOnHand = currentOnHand - group.totalDispatchedQty;
+          const newReserved = Math.max(0, currentReserved - group.totalRequestedQty);
+          const nextBranch: BranchInventory = {
+            id: `${group.productId}_${liveTransfer.fromLocationId}`,
+            productId: group.productId,
+            locationId: liveTransfer.fromLocationId,
+            onHandStock: newOnHand,
             reservedStock: newReserved,
-            availableStock: newAvail,
-            updatedAt: new Date().toISOString(),
-          }), { merge: true });
+            availableStock: Math.max(0, newOnHand - newReserved),
+            minThreshold: bData?.minThreshold ?? pData?.minStockAlert ?? 2,
+            localSellingPrice: bData?.localSellingPrice ?? pData?.sellingPrice,
+            updatedAt: nowIso,
+          };
+
+          branchWrites.push({ ref: branchRef, payload: nextBranch });
+          committedBranches.push(nextBranch);
         }
 
-        // Write transfer record
-        const trfRef = doc(db, 'stock_transfers', transfer.id);
-        transaction.set(trfRef, sanitizeForFirestore(transfer));
+        const updatedTransfer: StockTransfer = {
+          ...liveTransfer,
+          status: 'dispatched',
+          items: updatedItems,
+          totalDispatchedQty,
+          dispatchedBy: { ...staff, date: nowIso },
+          dispatchedAt: nowIso,
+          updatedAt: nowIso,
+        };
+        committedTransfer = updatedTransfer;
+
+        // PHASE 3: ALL WRITES
+        for (const bw of branchWrites) {
+          transaction.set(bw.ref, sanitizeForFirestore(bw.payload), { merge: true });
+        }
+
+        for (const [imei, { ref, productId }] of deviceReads.entries()) {
+          transaction.set(
+            ref,
+            sanitizeForFirestore({
+              imei,
+              productId,
+              currentLocationId: liveTransfer.fromLocationId,
+              locationId: liveTransfer.fromLocationId,
+              locationName: liveTransfer.fromLocationName,
+              status: 'in_transit',
+              activeTransferId: liveTransfer.id,
+              updatedAt: nowIso,
+            }),
+            { merge: true }
+          );
+        }
+
+        transaction.set(
+          trfRef,
+          sanitizeForFirestore({
+            ...updatedTransfer,
+            syncedAt: nowIso,
+          }),
+          { merge: true }
+        );
+
+        const auditId = `audit-trf-disp-${transferId}-${Date.now()}`;
+        transaction.set(
+          doc(db, 'auditLogs', auditId),
+          sanitizeForFirestore({
+            id: auditId,
+            timestamp: nowIso,
+            staffId: staff.staffId || 'staff',
+            staffName: staff.name || 'Warehouse Dispatcher',
+            staffRole: 'Inventory Manager',
+            actionType: 'STOCK_TRANSFER_DISPATCHED',
+            category: 'inventory',
+            severity: 'info',
+            summary: `Atomically dispatched transfer ${updatedTransfer.transferNumber} (${totalDispatchedQty} unit(s) from ${updatedTransfer.fromLocationName} → ${updatedTransfer.toLocationName})`,
+            details: {
+              targetId: updatedTransfer.id,
+              targetName: updatedTransfer.transferNumber,
+              quantityChange: -totalDispatchedQty,
+            },
+            syncedAt: nowIso,
+          })
+        );
       });
 
+      // PHASE 4: MIRROR COMMITTED STATE LOCALLY (triggerSync = false)
+      for (const b of committedBranches) {
+        StorageService.saveBranchInventory(b, false);
+      }
+      if (committedTransfer) {
+        StorageService.saveStockTransfer(committedTransfer, false);
+      }
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('mobileshop_data_updated', {
+            detail: { key: STORAGE_KEYS.STOCK_TRANSFERS, timestamp: Date.now() },
+          })
+        );
+      }
+
       this.updateStatus({ lastSyncedAt: new Date(), error: null });
-      return { success: true };
+      return { success: true, transfer: committedTransfer };
     } catch (err: any) {
-      console.error('[FirestoreSync] executeAtomicTransferRequest error:', err);
-      return { success: false, error: err.message };
+      console.error('[FirestoreSync] executeAtomicTransferDispatch error:', err);
+      return { success: false, error: err?.message || 'Failed to dispatch stock transfer in Cloud.' };
     }
   }
 
   /**
-   * Executes atomic Transfer Dispatch:
-   * Decrements origin onHandStock, releases reservedStock, sets serial devices to 'in_transit'.
-   * All transaction.get() reads are executed before any transaction.set() writes.
+   * Executes Cloud-First atomic Transfer Receive:
+   * - Reads live stock_transfers/{id} first and REQUIRES live status === 'dispatched' (strictly blocks duplicate receive!)
+   * - Validates receivedQty (0 <= receivedQty <= liveItem.dispatchedQty) and verifiedImeis strictly as a subset of dispatched imeiList
+   * - Increments destination branch_inventory onHandStock & relocates verified device_units to 'in_stock' at destination
+   * - For any transit discrepancy: atomically decrements Cloud products/{id}.stock via FieldValue.increment(-discQty),
+   *   increments quarantinedStock, quarantines missing IMEIs & device_units, and creates ALL DamageLog records inside the same transaction
+   * - Mirrors committed state locally with triggerSync = false
    */
-  public async executeAtomicTransferDispatch(transfer: StockTransfer): Promise<{ success: boolean; error?: string }> {
-    if (!FirebaseAuthService.isAuthenticated() || typeof navigator === 'undefined' || !navigator.onLine) {
-      return { success: true };
+  public async executeAtomicTransferReceive(
+    transferId: string,
+    staff: { staffId: string; name: string },
+    receivedDetails: Array<{ productId: string; receivedQty: number; verifiedImeis?: string[] }>,
+    discrepancyReason?: string
+  ): Promise<{ success: boolean; error?: string; transfer?: StockTransfer; damageLogsCreated?: DamageLog[] }> {
+    if (!FirebaseAuthService.isAuthenticated()) {
+      return {
+        success: false,
+        error: 'Cloud authentication is required to receive stock transfers.',
+      };
+    }
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return {
+        success: false,
+        error: 'Internet connection is required to receive goods and credit destination branch stock in Cloud.',
+      };
     }
 
+    const nowIso = new Date().toISOString();
+
     try {
+      const committedBranches: BranchInventory[] = [];
+      const committedProducts: Product[] = [];
+      const committedDamageLogs: DamageLog[] = [];
+      let committedTransfer: StockTransfer | undefined;
+
       await runTransaction(db, async (transaction) => {
-        // 1. ALL READS FIRST (Firestore transaction requirement for multi-item transfers)
-        const branchReads: Array<{ ref: any; item: any; current?: BranchInventory }> = [];
-        for (const item of transfer.items) {
-          const bRef = doc(db, 'branch_inventory', `${item.productId}_${transfer.fromLocationId}`);
+        // PHASE 1: ALL READS FIRST
+        const trfRef = doc(db, 'stock_transfers', transferId);
+        const trfSnap = await transaction.get(trfRef);
+        if (!trfSnap.exists()) {
+          throw new Error('Transfer record not found in Cloud.');
+        }
+
+        const liveTransfer = trfSnap.data() as StockTransfer;
+        if (liveTransfer.status === 'received') {
+          throw new Error(
+            `Transfer ${liveTransfer.transferNumber} has already been received in Cloud. Duplicate receipt blocked.`
+          );
+        }
+        if (liveTransfer.status !== 'dispatched') {
+          throw new Error(
+            `Cannot receive ${liveTransfer.transferNumber}: current Cloud status is "${liveTransfer.status}" (must be "dispatched").`
+          );
+        }
+
+        // Validate received quantities and verified IMEIs strictly against liveTransfer.items
+        const updatedItems = liveTransfer.items.map(liveItem => {
+          const dispatchedQty = Math.max(0, Number(liveItem.dispatchedQty) || 0);
+          const match = receivedDetails.find(r => r.productId === liveItem.productId);
+          const rawReceived = match !== undefined ? Math.floor(Number(match.receivedQty)) : dispatchedQty;
+          if (Number.isNaN(rawReceived) || rawReceived < 0 || rawReceived > dispatchedQty) {
+            throw new Error(
+              `Invalid received quantity (${rawReceived}) for "${liveItem.productName}". Must be between 0 and dispatched quantity (${dispatchedQty}).`
+            );
+          }
+
+          const dispatchedImeis = Array.from(
+            new Set((liveItem.imeiList || []).map(im => String(im || '').trim()).filter(Boolean))
+          );
+          let receivedImeiList: string[] = [];
+          if (dispatchedImeis.length > 0) {
+            const dispatchedSet = new Set(dispatchedImeis);
+            if (match?.verifiedImeis !== undefined) {
+              const cleaned = Array.from(
+                new Set(match.verifiedImeis.map(im => String(im || '').trim()).filter(im => dispatchedSet.has(im)))
+              );
+              if (cleaned.length !== rawReceived) {
+                throw new Error(
+                  `Verified IMEI count (${cleaned.length}) must match actual received count (${rawReceived}) for "${liveItem.productName}".`
+                );
+              }
+              receivedImeiList = cleaned;
+            } else {
+              receivedImeiList = dispatchedImeis.slice(0, rawReceived);
+            }
+          }
+
+          const discrepancyQty = Math.max(0, dispatchedQty - rawReceived);
+          return {
+            ...liveItem,
+            receivedQty: rawReceived,
+            receivedImeiList,
+            discrepancyQty,
+          };
+        });
+
+        // Group by productId for atomic reads/writes
+        const groupedMap = new Map<
+          string,
+          {
+            productId: string;
+            productName: string;
+            brand: string;
+            sku: string;
+            totalReceivedQty: number;
+            totalDiscrepancyQty: number;
+            receivedImeis: string[];
+            missingImeis: string[];
+          }
+        >();
+
+        for (const item of updatedItems) {
+          const dispatchedImeis = (item.imeiList || []).map(im => String(im || '').trim()).filter(Boolean);
+          const receivedSet = new Set(item.receivedImeiList || []);
+          const missingImeis = dispatchedImeis.filter(im => !receivedSet.has(im));
+
+          const existing = groupedMap.get(item.productId);
+          if (existing) {
+            existing.totalReceivedQty += item.receivedQty;
+            existing.totalDiscrepancyQty += item.discrepancyQty || 0;
+            existing.receivedImeis.push(...(item.receivedImeiList || []));
+            existing.missingImeis.push(...missingImeis);
+          } else {
+            groupedMap.set(item.productId, {
+              productId: item.productId,
+              productName: item.productName,
+              brand: item.brand,
+              sku: item.sku,
+              totalReceivedQty: item.receivedQty,
+              totalDiscrepancyQty: item.discrepancyQty || 0,
+              receivedImeis: [...(item.receivedImeiList || [])],
+              missingImeis,
+            });
+          }
+        }
+        const groups = Array.from(groupedMap.values());
+
+        const readRows: Array<{
+          group: {
+            productId: string;
+            productName: string;
+            brand: string;
+            sku: string;
+            totalReceivedQty: number;
+            totalDiscrepancyQty: number;
+            receivedImeis: string[];
+            missingImeis: string[];
+          };
+          branchRef: any;
+          branchSnap: any;
+          prodRef: any;
+          prodSnap: any;
+        }> = [];
+
+        for (const group of groups) {
+          const branchRef = doc(db, 'branch_inventory', `${group.productId}_${liveTransfer.toLocationId}`);
+          const prodRef = doc(db, 'products', group.productId);
+          const [branchSnap, prodSnap] = await Promise.all([
+            transaction.get(branchRef),
+            transaction.get(prodRef),
+          ]);
+          readRows.push({ group, branchRef, branchSnap, prodRef, prodSnap });
+        }
+
+        // PHASE 2: COMPUTE ALL WRITES (Clear buffers in case of transaction retry)
+        committedBranches.length = 0;
+        committedProducts.length = 0;
+        committedDamageLogs.length = 0;
+
+        const branchWrites: Array<{ ref: any; payload: BranchInventory }> = [];
+        const productQuarantineWrites: Array<{
+          prodRef: any;
+          deductStockQty: number;
+          payload: Record<string, any>;
+        }> = [];
+
+        for (const { group, branchRef, branchSnap, prodRef, prodSnap } of readRows) {
+          const bData = branchSnap.exists() ? (branchSnap.data() as BranchInventory) : undefined;
+          const pData = prodSnap.exists() ? (prodSnap.data() as Product) : undefined;
+
+          const currentOnHand = bData ? Number(bData.onHandStock) || 0 : 0;
+          const currentReserved = bData ? Number(bData.reservedStock) || 0 : 0;
+          const newOnHand = currentOnHand + group.totalReceivedQty;
+
+          const nextBranch: BranchInventory = {
+            id: `${group.productId}_${liveTransfer.toLocationId}`,
+            productId: group.productId,
+            locationId: liveTransfer.toLocationId,
+            onHandStock: newOnHand,
+            reservedStock: currentReserved,
+            availableStock: Math.max(0, newOnHand - currentReserved),
+            minThreshold: bData?.minThreshold ?? pData?.minStockAlert ?? 2,
+            localSellingPrice: bData?.localSellingPrice ?? pData?.sellingPrice,
+            updatedAt: nowIso,
+          };
+          branchWrites.push({ ref: branchRef, payload: nextBranch });
+          committedBranches.push(nextBranch);
+
+          if (group.totalDiscrepancyQty > 0) {
+            const discQty = group.totalDiscrepancyQty;
+            if (pData) {
+              const liveStock = Number(pData.stock) || 0;
+              const deductStockQty = Math.min(liveStock, discQty);
+              const nextQuarantinedStock = (Number(pData.quarantinedStock) || 0) + discQty;
+              const missingSet = new Set(group.missingImeis);
+              const nextImeiList = (pData.imeiList || []).filter(im => !missingSet.has(String(im).trim()));
+              const qImeiSet = new Set<string>(pData.quarantinedImeis || []);
+              group.missingImeis.forEach(im => qImeiSet.add(im));
+              const nextQuarantinedImeis = Array.from(qImeiSet);
+              const nextImeiPairs = Array.isArray(pData.imeiPairs)
+                ? pData.imeiPairs.map(pair =>
+                    missingSet.has(String(pair?.imei1 || '').trim()) ||
+                    (pair?.imei2 && missingSet.has(String(pair.imei2).trim()))
+                      ? { ...pair, status: 'Quarantined' as const }
+                      : pair
+                  )
+                : pData.imeiPairs;
+
+              const qPayload: Record<string, any> = {
+                quarantinedStock: nextQuarantinedStock,
+                imeiList: nextImeiList,
+                quarantinedImeis: nextQuarantinedImeis,
+                ...(nextImeiPairs !== undefined ? { imeiPairs: nextImeiPairs } : {}),
+                updatedAt: nowIso,
+                syncedAt: nowIso,
+              };
+
+              productQuarantineWrites.push({
+                prodRef,
+                deductStockQty,
+                payload: qPayload,
+              });
+
+              committedProducts.push({
+                ...pData,
+                ...qPayload,
+                stock: Math.max(0, liveStock - deductStockQty),
+              });
+            }
+
+            const damageId = `dmg_trf_${liveTransfer.id}_${group.productId}_${Date.now()}`;
+            const dmgLog: DamageLog = {
+              id: damageId,
+              logNumber: `DMG-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`,
+              productId: group.productId,
+              productName: pData?.name || group.productName || 'Device Transit Discrepancy',
+              brand: pData?.brand || group.brand || 'Brand',
+              category: pData?.category || 'accessories_gadgets',
+              sku: pData?.sku || group.sku || 'SKU',
+              barcode: pData?.barcode || 'BARCODE',
+              serialOrImei: group.missingImeis[0],
+              costImpact: (pData?.costPrice || 0) * discQty,
+              originalSellingPrice: (pData?.sellingPrice || 0) * discQty,
+              quarantinedQuantity: discQty,
+              locationId: liveTransfer.toLocationId,
+              locationName: liveTransfer.toLocationName,
+              transferId: liveTransfer.id,
+              status: 'Quarantined',
+              phase: 'assessment',
+              reportedAt: nowIso,
+              reportedBy: staff.name,
+              damageReason: 'Customer return',
+              quarantineNotes: `Transit shrinkage: ${discQty} unit(s) missing on receipt for ${liveTransfer.transferNumber}. Note: ${discrepancyReason || 'Discrepancy reported on delivery arrival'}`,
+            };
+            committedDamageLogs.push(dmgLog);
+          }
+        }
+
+        const totalReceivedQty = updatedItems.reduce((s, i) => s + i.receivedQty, 0);
+        const updatedTransfer: StockTransfer = {
+          ...liveTransfer,
+          status: 'received',
+          items: updatedItems,
+          totalReceivedQty,
+          receivedBy: { ...staff, date: nowIso },
+          receivedAt: nowIso,
+          discrepancyReason: discrepancyReason || undefined,
+          damageLogId: committedDamageLogs[0]?.id || undefined,
+          updatedAt: nowIso,
+        };
+        committedTransfer = updatedTransfer;
+
+        // PHASE 3: ALL WRITES
+        for (const bw of branchWrites) {
+          transaction.set(bw.ref, sanitizeForFirestore(bw.payload), { merge: true });
+        }
+
+        for (const pq of productQuarantineWrites) {
+          // Attach FieldValue.increment OUTSIDE sanitizeForFirestore to preserve its sentinel prototype
+          transaction.update(pq.prodRef, {
+            ...sanitizeForFirestore(pq.payload),
+            ...(pq.deductStockQty > 0 ? { stock: increment(-pq.deductStockQty) } : {}),
+          });
+        }
+
+        for (const group of groups) {
+          for (const imei of group.receivedImeis) {
+            const devRef = doc(db, 'device_units', imei);
+            transaction.set(
+              devRef,
+              sanitizeForFirestore({
+                imei,
+                productId: group.productId,
+                currentLocationId: liveTransfer.toLocationId,
+                locationId: liveTransfer.toLocationId,
+                locationName: liveTransfer.toLocationName,
+                status: 'in_stock',
+                activeTransferId: null,
+                lastReceivedAt: nowIso,
+                updatedAt: nowIso,
+              }),
+              { merge: true }
+            );
+          }
+
+          for (const missingImei of group.missingImeis) {
+            const devRef = doc(db, 'device_units', missingImei);
+            transaction.set(
+              devRef,
+              sanitizeForFirestore({
+                imei: missingImei,
+                productId: group.productId,
+                currentLocationId: liveTransfer.toLocationId,
+                locationId: liveTransfer.toLocationId,
+                locationName: liveTransfer.toLocationName,
+                status: 'quarantined',
+                activeTransferId: null,
+                updatedAt: nowIso,
+              }),
+              { merge: true }
+            );
+          }
+        }
+
+        for (const dmg of committedDamageLogs) {
+          transaction.set(doc(db, 'damageLogs', dmg.id), sanitizeForFirestore(dmg));
+        }
+
+        transaction.set(
+          trfRef,
+          sanitizeForFirestore({
+            ...updatedTransfer,
+            syncedAt: nowIso,
+          }),
+          { merge: true }
+        );
+
+        const auditId = `audit-trf-recv-${transferId}-${Date.now()}`;
+        transaction.set(
+          doc(db, 'auditLogs', auditId),
+          sanitizeForFirestore({
+            id: auditId,
+            timestamp: nowIso,
+            staffId: staff.staffId || 'staff',
+            staffName: staff.name || 'Branch Receiver',
+            staffRole: 'Inventory Manager',
+            actionType: 'STOCK_TRANSFER_RECEIVED',
+            category: 'inventory',
+            severity: committedDamageLogs.length > 0 ? 'warning' : 'success',
+            summary: `Atomically received transfer ${updatedTransfer.transferNumber} (${totalReceivedQty} unit(s) into ${updatedTransfer.toLocationName}${
+              committedDamageLogs.length > 0 ? `, ${committedDamageLogs.length} transit discrepancy log(s)` : ''
+            })`,
+            details: {
+              targetId: updatedTransfer.id,
+              targetName: updatedTransfer.transferNumber,
+              quantityChange: totalReceivedQty,
+            },
+            syncedAt: nowIso,
+          })
+        );
+      });
+
+      // PHASE 4: MIRROR COMMITTED STATE LOCALLY (triggerSync = false)
+      for (const b of committedBranches) {
+        StorageService.saveBranchInventory(b, false);
+      }
+      if (committedProducts.length > 0) {
+        const localProds = [...StorageService.getProducts()];
+        for (const cp of committedProducts) {
+          const idx = localProds.findIndex(p => p.id === cp.id);
+          if (idx >= 0) localProds[idx] = cp;
+        }
+        StorageService.saveProducts(localProds, false);
+      }
+      if (committedDamageLogs.length > 0) {
+        const localDamageLogs = StorageService.getDamageLogs();
+        StorageService.saveDamageLogs([...committedDamageLogs, ...localDamageLogs], false);
+      }
+      if (committedTransfer) {
+        StorageService.saveStockTransfer(committedTransfer, false);
+      }
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('mobileshop_data_updated', {
+            detail: { key: STORAGE_KEYS.STOCK_TRANSFERS, timestamp: Date.now() },
+          })
+        );
+      }
+
+      this.updateStatus({ lastSyncedAt: new Date(), error: null });
+      return { success: true, transfer: committedTransfer, damageLogsCreated: committedDamageLogs };
+    } catch (err: any) {
+      console.error('[FirestoreSync] executeAtomicTransferReceive error:', err);
+      return { success: false, error: err?.message || 'Failed to receive stock transfer in Cloud.' };
+    }
+  }
+
+  /**
+   * Executes Cloud-First atomic Transfer Rejection:
+   * - Reads live stock_transfers/{id} first and REQUIRES live status in ('requested', 'approved')
+   * - Blocks double-reject and blocks rejecting already dispatched/received transfers
+   * - Releases origin reservedStock using authoritative liveTransfer.items (grouped by productId)
+   */
+  public async executeAtomicTransferReject(
+    transferId: string,
+    staff: { staffId: string; name: string },
+    reason: string
+  ): Promise<{ success: boolean; error?: string; transfer?: StockTransfer }> {
+    if (!FirebaseAuthService.isAuthenticated()) {
+      return {
+        success: false,
+        error: 'Cloud authentication is required to reject stock transfers.',
+      };
+    }
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return {
+        success: false,
+        error: 'Internet connection is required to reject a transfer and release reserved stock in Cloud.',
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+
+    try {
+      const committedBranches: BranchInventory[] = [];
+      let committedTransfer: StockTransfer | undefined;
+
+      await runTransaction(db, async (transaction) => {
+        // PHASE 1: ALL READS FIRST
+        const trfRef = doc(db, 'stock_transfers', transferId);
+        const trfSnap = await transaction.get(trfRef);
+        if (!trfSnap.exists()) {
+          throw new Error('Transfer record not found in Cloud.');
+        }
+
+        const liveTransfer = trfSnap.data() as StockTransfer;
+        if (liveTransfer.status !== 'requested' && liveTransfer.status !== 'approved') {
+          throw new Error(
+            `Cannot reject ${liveTransfer.transferNumber}: current Cloud status is "${liveTransfer.status}". Only "requested" or "approved" transfers can be rejected.`
+          );
+        }
+
+        // Group authoritative liveTransfer.items by productId
+        const groupedMap = new Map<string, { productId: string; totalRequestedQty: number }>();
+        for (const item of liveTransfer.items) {
+          const qty = Math.max(0, Number(item.requestedQty) || 0);
+          if (!item.productId || qty <= 0) continue;
+          const existing = groupedMap.get(item.productId);
+          if (existing) {
+            existing.totalRequestedQty += qty;
+          } else {
+            groupedMap.set(item.productId, { productId: item.productId, totalRequestedQty: qty });
+          }
+        }
+        const groups = Array.from(groupedMap.values());
+
+        const branchReads: Array<{
+          group: { productId: string; totalRequestedQty: number };
+          ref: any;
+          current?: BranchInventory;
+        }> = [];
+        for (const group of groups) {
+          const bRef = doc(db, 'branch_inventory', `${group.productId}_${liveTransfer.fromLocationId}`);
           const snap = await transaction.get(bRef);
           branchReads.push({
+            group,
             ref: bRef,
-            item,
             current: snap.exists() ? (snap.data() as BranchInventory) : undefined,
           });
         }
 
-        // 2. ALL WRITES AFTER READS COMPLETE
-        const nowIso = new Date().toISOString();
-        for (const { ref: bRef, item, current } of branchReads) {
-          const currentOnHand = current?.onHandStock ?? item.dispatchedQty;
-          const currentReserved = current?.reservedStock ?? item.requestedQty;
-          const newOnHand = Math.max(0, currentOnHand - item.dispatchedQty);
-          const newReserved = Math.max(0, currentReserved - item.requestedQty);
+        // PHASE 2 & 3: ALL WRITES
+        committedBranches.length = 0;
+        for (const { group, ref: bRef, current } of branchReads) {
+          if (current) {
+            const currOnHand = Number(current.onHandStock) || 0;
+            const newReserved = Math.max(0, (Number(current.reservedStock) || 0) - group.totalRequestedQty);
+            const nextBranch: BranchInventory = {
+              ...current,
+              id: `${group.productId}_${liveTransfer.fromLocationId}`,
+              productId: group.productId,
+              locationId: liveTransfer.fromLocationId,
+              onHandStock: currOnHand,
+              reservedStock: newReserved,
+              availableStock: Math.max(0, currOnHand - newReserved),
+              updatedAt: nowIso,
+            };
+            transaction.update(bRef, {
+              reservedStock: newReserved,
+              availableStock: nextBranch.availableStock,
+              updatedAt: nowIso,
+            });
+            committedBranches.push(nextBranch);
+          }
+        }
 
-          transaction.set(bRef, sanitizeForFirestore({
-            id: `${item.productId}_${transfer.fromLocationId}`,
-            productId: item.productId,
-            locationId: transfer.fromLocationId,
-            onHandStock: newOnHand,
-            reservedStock: newReserved,
-            availableStock: Math.max(0, newOnHand - newReserved),
-            updatedAt: nowIso,
-          }), { merge: true });
+        const updatedTransfer: StockTransfer = {
+          ...liveTransfer,
+          status: 'rejected',
+          rejectedBy: { ...staff, date: nowIso },
+          rejectionReason: reason || 'Transfer request declined by manager',
+          updatedAt: nowIso,
+        };
+        committedTransfer = updatedTransfer;
 
-          // Update serialized IMEIs to 'in_transit'
-          if (item.imeiList && item.imeiList.length > 0) {
-            for (const imei of item.imeiList) {
-              const devRef = doc(db, 'device_units', imei);
-              transaction.set(devRef, sanitizeForFirestore({
-                imei,
-                productId: item.productId,
-                currentLocationId: transfer.fromLocationId,
-                status: 'in_transit',
-                activeTransferId: transfer.id,
-                updatedAt: nowIso,
-              }), { merge: true });
+        transaction.set(
+          trfRef,
+          sanitizeForFirestore({
+            ...updatedTransfer,
+            syncedAt: nowIso,
+          }),
+          { merge: true }
+        );
+
+        const auditId = `audit-trf-rej-${transferId}-${Date.now()}`;
+        transaction.set(
+          doc(db, 'auditLogs', auditId),
+          sanitizeForFirestore({
+            id: auditId,
+            timestamp: nowIso,
+            staffId: staff.staffId || 'staff',
+            staffName: staff.name || 'Store Manager',
+            staffRole: 'Inventory Manager',
+            actionType: 'STOCK_TRANSFER_REJECTED',
+            category: 'inventory',
+            severity: 'warning',
+            summary: `Rejected transfer ${updatedTransfer.transferNumber} and released reserved stock at ${updatedTransfer.fromLocationName}`,
+            details: {
+              targetId: updatedTransfer.id,
+              targetName: updatedTransfer.transferNumber,
+              reason: updatedTransfer.rejectionReason,
+            },
+            syncedAt: nowIso,
+          })
+        );
+      });
+
+      // PHASE 4: MIRROR COMMITTED STATE LOCALLY (triggerSync = false)
+      for (const b of committedBranches) {
+        StorageService.saveBranchInventory(b, false);
+      }
+      if (committedTransfer) {
+        StorageService.saveStockTransfer(committedTransfer, false);
+      }
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('mobileshop_data_updated', {
+            detail: { key: STORAGE_KEYS.STOCK_TRANSFERS, timestamp: Date.now() },
+          })
+        );
+      }
+
+      this.updateStatus({ lastSyncedAt: new Date(), error: null });
+      return { success: true, transfer: committedTransfer };
+    } catch (err: any) {
+      console.error('[FirestoreSync] executeAtomicTransferReject error:', err);
+      return { success: false, error: err?.message || 'Failed to reject stock transfer in Cloud.' };
+    }
+  }
+
+  /**
+   * Cloud-First Atomic Purchase Order Receiving (Stage 3).
+   * Atomically updates products (stock via FieldValue.increment + merged IMEIs + cost/selling prices),
+   * branch_inventory, device_units, priceChanges, preOrders, purchases (inventoryUpdated: true), and auditLogs
+   * in a single Firestore runTransaction. Mirrors committed state to localStorage with triggerSync = false
+   * so syncProduct() never strips stock/IMEIs and onSnapshot never overwrites stock back down.
+   */
+  public async executeAtomicPurchaseReceive(
+    purchaseId: string,
+    data: {
+      deliveryCharges: number;
+      receivedBy: string;
+      receivingNotes?: string;
+      receivedDate?: string;
+      updatedItems?: PurchaseItem[];
+    }
+  ): Promise<{ success: boolean; error?: string; finalizedPurchase?: PurchaseRecord }> {
+    if (!FirebaseAuthService.isAuthenticated()) {
+      return {
+        success: false,
+        error: 'Cloud authentication is required to receive goods and update inventory. Please sign in and try again.',
+      };
+    }
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return {
+        success: false,
+        error: 'Internet connection is required to receive goods and sync stock to Cloud. Please reconnect and try again.',
+      };
+    }
+
+    const existingPurchases = StorageService.getPurchases();
+    const rawTarget = existingPurchases.find(p => p.id === purchaseId);
+    if (!rawTarget) {
+      return { success: false, error: 'Purchase order not found.' };
+    }
+
+    const nowIso = new Date().toISOString();
+    const receivingLocId = (rawTarget as any).locationId || StorageService.getActiveLocationId();
+    const receivingLocName =
+      StorageService.getLocations().find(l => l.id === receivingLocId)?.name || 'Main Store';
+
+    // Clone purchase so local state is never mutated before cloud transaction commits
+    const workingPurchase: PurchaseRecord = JSON.parse(JSON.stringify(rawTarget));
+    if (data.updatedItems && data.updatedItems.length > 0) {
+      workingPurchase.items = JSON.parse(JSON.stringify(data.updatedItems));
+      workingPurchase.subtotal = workingPurchase.items.reduce((acc, item) => acc + (Number(item.totalCost) || 0), 0);
+    }
+
+    workingPurchase.status = 'received';
+    workingPurchase.deliveryCharges = Number(data.deliveryCharges || 0);
+    workingPurchase.shippingFee = workingPurchase.deliveryCharges;
+    workingPurchase.grandTotal =
+      (Number(workingPurchase.subtotal) || 0) +
+      (Number(workingPurchase.otherCosts) || 0) +
+      workingPurchase.deliveryCharges;
+    workingPurchase.totalLandedCost = workingPurchase.grandTotal;
+    workingPurchase.receivedBy = data.receivedBy;
+    workingPurchase.receivedAt = data.receivedDate || nowIso;
+    workingPurchase.receivingNotes = data.receivingNotes;
+    (workingPurchase as any).locationId = receivingLocId;
+
+    const supplierGoodsTotal = Math.round(
+      (Number(workingPurchase.subtotal) || 0) + (Number(workingPurchase.otherCosts) || 0)
+    );
+    if (workingPurchase.isFullyPaid && (!workingPurchase.amountPaid || workingPurchase.amountPaid < supplierGoodsTotal)) {
+      workingPurchase.amountPaid = supplierGoodsTotal;
+    }
+    workingPurchase.balanceDue = Math.max(0, supplierGoodsTotal - Math.round(Number(workingPurchase.amountPaid) || 0));
+    workingPurchase.paymentStatus =
+      workingPurchase.balanceDue <= 0
+        ? 'paid'
+        : (Number(workingPurchase.amountPaid) || 0) > 0
+          ? 'partial'
+          : 'unpaid';
+
+    // Resolve each PurchaseItem to a canonical productId and group duplicate-product lines
+    // (e.g. paid line + supplier bonus FOC line for the same variant in one PO)
+    const localProducts = StorageService.getProducts();
+    const virtualNewProducts: Product[] = [];
+
+    const resolveMatchingLocalProduct = (item: PurchaseItem): Product | undefined => {
+      const searchPool = [...localProducts, ...virtualNewProducts];
+      if (item.productId && !item.productId.startsWith('prod-draft-')) {
+        const byId = searchPool.find(p => p.id === item.productId);
+        if (byId) return byId;
+      }
+      const exact = findExactVariantMatch(searchPool, item);
+      if (exact) return exact;
+
+      const cleanBrand = normalizeVariantText(item.brand);
+      const cleanName = normalizeVariantText(item.name);
+      const cleanCat = canonicalCategory(item.category);
+      const itemChild = normalizeVariantText(item.childCategory || item.variant);
+      return searchPool.find(p => {
+        if (canonicalCategory(p.category) !== cleanCat) return false;
+        if (cleanBrand && normalizeVariantText(p.brand) !== cleanBrand) return false;
+        const pChild = normalizeVariantText(p.childCategory || p.variant);
+        if (itemChild !== pChild) return false;
+        const pName = normalizeVariantText(p.name);
+        const pModel = p.model ? normalizeVariantText(p.model) : '';
+        return (
+          pName === cleanName ||
+          pModel === cleanName ||
+          (cleanBrand && pName === `${cleanBrand} ${cleanName}`.trim())
+        );
+      });
+    };
+
+    interface ReceiveProductGroup {
+      productId: string;
+      localTemplate?: Product;
+      items: PurchaseItem[];
+      totalQty: number;
+      incomingImeiPairs: ImeiPair[];
+      incomingImeiList: string[];
+      imeiPairMap: Map<string, ImeiPair>;
+    }
+
+    const groupsMap = new Map<string, ReceiveProductGroup>();
+    const seenImeisInPo = new Set<string>();
+    const preOrderAllocations = new Map<
+      string,
+      {
+        preOrderId: string;
+        productId: string;
+        productName: string;
+        allocatedImei?: string;
+        allocatedImei2?: string;
+        allocatedBarcode?: string;
+        allocatedSku?: string;
+        allocatedCostPrice: number;
+      }
+    >();
+
+    for (let idx = 0; idx < workingPurchase.items.length; idx++) {
+      const item = workingPurchase.items[idx];
+      item.landedUnitCost = item.unitCost;
+      const qty = Math.max(0, Number(item.quantity) || 0);
+      if (qty <= 0) continue;
+
+      let matched = resolveMatchingLocalProduct(item);
+      let resolvedId: string;
+
+      if (matched) {
+        resolvedId = matched.id;
+        item.productId = resolvedId;
+      } else {
+        resolvedId =
+          item.productId &&
+          !item.productId.startsWith('prod-draft-') &&
+          !localProducts.some(p => p.id === item.productId) &&
+          !virtualNewProducts.some(p => p.id === item.productId)
+            ? item.productId
+            : `prod-${Date.now()}-${idx}-${Math.random().toString(36).substring(2, 6)}`;
+        item.productId = resolvedId;
+
+        const templateProd: Product = {
+          id: resolvedId,
+          name: item.name,
+          brand: item.brand,
+          model: item.name,
+          category: item.category,
+          subCategory: item.subCategory,
+          childCategory: item.childCategory || item.variant,
+          variant: item.variant || item.childCategory,
+          condition: item.condition || 'brand_new',
+          sku: item.sku || `SKU-${Date.now().toString().slice(-6)}-${idx}`,
+          barcode: item.barcode || `${Math.floor(100000000000 + Math.random() * 900000000000)}`,
+          costPrice: item.unitCost,
+          sellingPrice: item.sellingPrice,
+          stock: 0,
+          minStockAlert: item.minStockAlert !== undefined ? item.minStockAlert : 0,
+          warrantyMonths: item.warrantyMonths !== undefined ? item.warrantyMonths : 12,
+          description: item.description || '',
+          ram: item.ram,
+          rom: item.rom,
+          storage: item.storage,
+          color: item.color,
+          batteryHealth: item.batteryHealth,
+          imeiPairs: [],
+          dualImei: item.dualImei ?? true,
+          imeiList: [],
+          supplierId: workingPurchase.supplierId,
+          supplierName: workingPurchase.supplierName,
+          lastRestockedAt: workingPurchase.date,
+          isGiftItem: item.isGiftItem || item.isFoc,
+          focType: item.focType,
+        };
+        virtualNewProducts.push(templateProd);
+        matched = templateProd;
+      }
+
+      let group = groupsMap.get(resolvedId);
+      if (!group) {
+        group = {
+          productId: resolvedId,
+          localTemplate: matched,
+          items: [],
+          totalQty: 0,
+          incomingImeiPairs: [],
+          incomingImeiList: [],
+          imeiPairMap: new Map<string, ImeiPair>(),
+        };
+        groupsMap.set(resolvedId, group);
+      }
+
+      group.items.push(item);
+      group.totalQty += qty;
+
+      // Collect and validate IMEIs for duplicates inside the same PO
+      const itemImeis = new Set<string>();
+      if (Array.isArray(item.imeiPairs)) {
+        for (const pair of item.imeiPairs) {
+          const clean1 = String(pair?.imei1 || '').trim();
+          const clean2 = pair?.imei2 ? String(pair.imei2).trim() : undefined;
+          if (!clean1) continue;
+          if (seenImeisInPo.has(clean1)) {
+            return {
+              success: false,
+              error: `Duplicate IMEI "${clean1}" found inside PO #${workingPurchase.purchaseOrderNumber}. Each IMEI must be unique.`,
+            };
+          }
+          seenImeisInPo.add(clean1);
+          itemImeis.add(clean1);
+          const cleanPair: ImeiPair = { ...pair, imei1: clean1, imei2: clean2 };
+          group.incomingImeiPairs.push(cleanPair);
+          group.imeiPairMap.set(clean1, cleanPair);
+
+          if (pair.allocatedPreOrderId) {
+            preOrderAllocations.set(pair.allocatedPreOrderId, {
+              preOrderId: pair.allocatedPreOrderId,
+              productId: resolvedId,
+              productName: matched?.name || item.name,
+              allocatedImei: clean1,
+              allocatedImei2: clean2,
+              allocatedBarcode: matched?.barcode || item.barcode,
+              allocatedSku: matched?.sku || item.sku,
+              allocatedCostPrice: item.unitCost,
+            });
+          }
+        }
+      }
+
+      if (Array.isArray(item.imeiList)) {
+        for (const rawIm of item.imeiList) {
+          const cleanIm = String(rawIm || '').trim();
+          if (!cleanIm) continue;
+          // If already captured via imeiPairs for this same item, don't double-flag
+          if (itemImeis.has(cleanIm)) continue;
+          if (seenImeisInPo.has(cleanIm)) {
+            return {
+              success: false,
+              error: `Duplicate IMEI "${cleanIm}" found inside PO #${workingPurchase.purchaseOrderNumber}. Each IMEI must be unique.`,
+            };
+          }
+          seenImeisInPo.add(cleanIm);
+          itemImeis.add(cleanIm);
+        }
+      }
+
+      itemImeis.forEach(im => group!.incomingImeiList.push(im));
+
+      if (item.allocatedPreOrderId && !preOrderAllocations.has(item.allocatedPreOrderId)) {
+        const firstImei = item.imeiPairs?.[0]?.imei1 || item.imeiList?.[0];
+        const secondImei = item.imeiPairs?.[0]?.imei2;
+        preOrderAllocations.set(item.allocatedPreOrderId, {
+          preOrderId: item.allocatedPreOrderId,
+          productId: resolvedId,
+          productName: matched?.name || item.name,
+          allocatedImei: firstImei ? String(firstImei).trim() : undefined,
+          allocatedImei2: secondImei ? String(secondImei).trim() : undefined,
+          allocatedBarcode: matched?.barcode || item.barcode,
+          allocatedSku: matched?.sku || item.sku,
+          allocatedCostPrice: item.unitCost,
+        });
+      }
+    }
+
+    const groups = Array.from(groupsMap.values());
+    const allIncomingImeis = Array.from(seenImeisInPo);
+    const totalUnits = groups.reduce((s, g) => s + g.totalQty, 0);
+
+    // Guard against Firestore's 500-operation per transaction limit
+    const estimatedWrites = groups.length * 2 + allIncomingImeis.length + preOrderAllocations.size + groups.length + 2;
+    if (estimatedWrites > 480) {
+      return {
+        success: false,
+        error: `This shipment requires ${estimatedWrites} atomic cloud operations (Firestore limit is 500). Please split very large serialized shipments into smaller purchase orders.`,
+      };
+    }
+
+    try {
+      interface CommittedProductState {
+        productId: string;
+        existedInCloud: boolean;
+        committedProduct: Product;
+        committedBranch: BranchInventory;
+      }
+
+      const committedProducts: CommittedProductState[] = [];
+      const committedPriceChanges: PriceChangeRecord[] = [];
+      const committedPreOrders: PreOrder[] = [];
+      let alreadyProcessed = false;
+
+      await runTransaction(db, async (transaction) => {
+        // ============================================================
+        // PHASE 1: ALL READS FIRST (Firestore Transaction Requirement)
+        // ============================================================
+        const purchaseRef = doc(db, 'purchases', workingPurchase.id);
+        const purchaseSnap = await transaction.get(purchaseRef);
+
+        const groupReads = new Map<
+          string,
+          {
+            prodRef: any;
+            prodSnap: any;
+            branchRef: any;
+            branchSnap: any;
+          }
+        >();
+        for (const group of groups) {
+          const prodRef = doc(db, 'products', group.productId);
+          const branchRef = doc(db, 'branch_inventory', `${group.productId}_${receivingLocId}`);
+          const [prodSnap, branchSnap] = await Promise.all([
+            transaction.get(prodRef),
+            transaction.get(branchRef),
+          ]);
+          groupReads.set(group.productId, { prodRef, prodSnap, branchRef, branchSnap });
+        }
+
+        const deviceUnitReads = new Map<string, { ref: any; snap: any }>();
+        for (const imei of allIncomingImeis) {
+          const unitRef = doc(db, 'device_units', imei);
+          const unitSnap = await transaction.get(unitRef);
+          deviceUnitReads.set(imei, { ref: unitRef, snap: unitSnap });
+        }
+
+        const preOrderReads = new Map<string, { ref: any; snap: any }>();
+        for (const preOrderId of preOrderAllocations.keys()) {
+          const poRef = doc(db, 'preOrders', preOrderId);
+          const poSnap = await transaction.get(poRef);
+          preOrderReads.set(preOrderId, { ref: poRef, snap: poSnap });
+        }
+
+        // ============================================================
+        // PHASE 2: IDEMPOTENCY & VALIDATION CHECKS
+        // ============================================================
+        if (purchaseSnap.exists() && purchaseSnap.data()?.inventoryUpdated === true) {
+          alreadyProcessed = true;
+          return;
+        }
+
+        // Reject duplicate / already-in-stock / already-sold IMEIs in cloud device_units
+        for (const imei of allIncomingImeis) {
+          const unitRead = deviceUnitReads.get(imei);
+          if (unitRead?.snap.exists()) {
+            const unitData = unitRead.snap.data() as any;
+            const status = String(unitData?.status || '');
+            if (status === 'in_stock' || status === 'sold' || status === 'in_transit') {
+              throw new Error(
+                `IMEI "${imei}" already exists in Cloud inventory (status: ${status}${
+                  unitData?.productName ? `, product: ${unitData.productName}` : ''
+                }). Duplicate or previously sold IMEIs cannot be received again.`
+              );
             }
           }
         }
 
-        // Update transfer doc to dispatched
-        const trfRef = doc(db, 'stock_transfers', transfer.id);
-        transaction.set(trfRef, sanitizeForFirestore(transfer));
-      });
+        // Clear transient buffers in case Firestore retries the transaction on contention
+        committedProducts.length = 0;
+        committedPriceChanges.length = 0;
+        committedPreOrders.length = 0;
 
-      this.updateStatus({ lastSyncedAt: new Date(), error: null });
-      return { success: true };
-    } catch (err: any) {
-      console.error('[FirestoreSync] executeAtomicTransferDispatch error:', err);
-      return { success: false, error: err.message };
-    }
-  }
+        const productWrites: Array<{
+          prodRef: any;
+          existedInCloud: boolean;
+          updatePayload?: Record<string, any>;
+          incrementQty?: number;
+          newProductPayload?: Product;
+          branchRef: any;
+          branchPayload: BranchInventory;
+        }> = [];
 
-  /**
-   * Executes atomic Transfer Receive:
-   * Increments destination onHandStock, updates serial devices to 'in_stock' at destination,
-   * and auto-writes DamageLog if any discrepancy is detected.
-   * All transaction.get() reads are executed before any transaction.set() writes.
-   */
-  public async executeAtomicTransferReceive(
-    transfer: StockTransfer,
-    damageLog?: DamageLog
-  ): Promise<{ success: boolean; error?: string }> {
-    if (!FirebaseAuthService.isAuthenticated() || typeof navigator === 'undefined' || !navigator.onLine) {
-      return { success: true };
-    }
+        for (const group of groups) {
+          const read = groupReads.get(group.productId)!;
+          const existedInCloud = read.prodSnap.exists();
+          const liveProd = existedInCloud ? (read.prodSnap.data() as Product) : undefined;
 
-    try {
-      await runTransaction(db, async (transaction) => {
-        // 1. ALL READS FIRST (Firestore transaction requirement for multi-item transfers)
-        const branchReads: Array<{ ref: any; item: any; current?: BranchInventory }> = [];
-        for (const item of transfer.items) {
-          const bRef = doc(db, 'branch_inventory', `${item.productId}_${transfer.toLocationId}`);
-          const snap = await transaction.get(bRef);
-          branchReads.push({
-            ref: bRef,
-            item,
-            current: snap.exists() ? (snap.data() as BranchInventory) : undefined,
-          });
-        }
+          if (liveProd) {
+            // Check incoming IMEIs against live cloud product's active IMEIs
+            const liveImeiSet = new Set<string>([
+              ...(Array.isArray(liveProd.imeiList) ? liveProd.imeiList.map(s => String(s).trim()) : []),
+              ...(Array.isArray(liveProd.imeiPairs)
+                ? liveProd.imeiPairs.map(p => String(p?.imei1 || '').trim()).filter(Boolean)
+                : []),
+            ]);
+            for (const im of group.incomingImeiList) {
+              if (liveImeiSet.has(im)) {
+                throw new Error(
+                  `IMEI "${im}" is already registered on "${liveProd.name}" in Cloud inventory. Duplicate intake blocked.`
+                );
+              }
+            }
 
-        // 2. ALL WRITES AFTER READS COMPLETE
-        const nowIso = new Date().toISOString();
-        for (const { ref: bRef, item, current } of branchReads) {
-          const currentOnHand = current?.onHandStock ?? 0;
-          const currentReserved = current?.reservedStock ?? 0;
-          const newOnHand = currentOnHand + item.receivedQty;
+            const baseCloudStock = Number(liveProd.stock) || 0;
+            let runningStock = baseCloudStock;
+            let runningCost = Number(liveProd.costPrice) || 0;
+            let runningSelling = Number(liveProd.sellingPrice) || 0;
 
-          transaction.set(bRef, sanitizeForFirestore({
-            id: `${item.productId}_${transfer.toLocationId}`,
-            productId: item.productId,
-            locationId: transfer.toLocationId,
-            onHandStock: newOnHand,
-            reservedStock: currentReserved,
-            availableStock: Math.max(0, newOnHand - currentReserved),
-            updatedAt: nowIso,
-          }), { merge: true });
-
-          // Relocate verified IMEIs to destination
-          const imeisToRelocate = item.receivedImeiList || item.imeiList || [];
-          for (const imei of imeisToRelocate) {
-            const devRef = doc(db, 'device_units', imei);
-            transaction.set(devRef, sanitizeForFirestore({
-              imei,
-              productId: item.productId,
-              currentLocationId: transfer.toLocationId,
-              status: 'in_stock',
-              activeTransferId: null,
-              lastReceivedAt: nowIso,
-            }), { merge: true });
-          }
-        }
-
-        // Update transfer doc
-        const trfRef = doc(db, 'stock_transfers', transfer.id);
-        transaction.set(trfRef, sanitizeForFirestore(transfer));
-
-        // Auto-create DamageLog in transaction if transit discrepancy occurred
-        if (damageLog?.id) {
-          const dmgRef = doc(db, 'damageLogs', damageLog.id);
-          transaction.set(dmgRef, sanitizeForFirestore(damageLog));
-        }
-      });
-
-      this.updateStatus({ lastSyncedAt: new Date(), error: null });
-      return { success: true };
-    } catch (err: any) {
-      console.error('[FirestoreSync] executeAtomicTransferReceive error:', err);
-      return { success: false, error: err.message };
-    }
-  }
-
-  /**
-   * Executes atomic Transfer Rejection:
-   * Releases origin branch reservedStock.
-   * All transaction.get() reads are executed before any transaction.update/set() writes.
-   */
-  public async executeAtomicTransferReject(transfer: StockTransfer): Promise<{ success: boolean; error?: string }> {
-    if (!FirebaseAuthService.isAuthenticated() || typeof navigator === 'undefined' || !navigator.onLine) {
-      return { success: true };
-    }
-
-    try {
-      await runTransaction(db, async (transaction) => {
-        // 1. ALL READS FIRST (Firestore transaction requirement for multi-item transfers)
-        const branchReads: Array<{ ref: any; item: any; current?: BranchInventory }> = [];
-        for (const item of transfer.items) {
-          const bRef = doc(db, 'branch_inventory', `${item.productId}_${transfer.fromLocationId}`);
-          const snap = await transaction.get(bRef);
-          branchReads.push({
-            ref: bRef,
-            item,
-            current: snap.exists() ? (snap.data() as BranchInventory) : undefined,
-          });
-        }
-
-        // 2. ALL WRITES AFTER READS COMPLETE
-        const nowIso = new Date().toISOString();
-        for (const { ref: bRef, item, current } of branchReads) {
-          if (current) {
-            const newReserved = Math.max(0, (current.reservedStock || 0) - item.requestedQty);
-            transaction.update(bRef, {
-              reservedStock: newReserved,
-              availableStock: Math.max(0, (current.onHandStock || 0) - newReserved),
+            const catalogPatches: Record<string, any> = {
+              lastRestockedAt: workingPurchase.date,
               updatedAt: nowIso,
+              syncedAt: nowIso,
+              archived: false,
+            };
+
+            for (const item of group.items) {
+              const oldCost = runningCost;
+              const oldSelling = runningSelling;
+              const itemQty = Math.max(0, Number(item.quantity) || 0);
+
+              if (item.isFoc && (item.focType === 'supplier_bonus' || item.unitCost === 0)) {
+                if (runningStock > 0 && oldCost > 0) {
+                  runningCost = Math.round((runningStock * oldCost + itemQty * 0) / (runningStock + itemQty));
+                }
+              } else if (item.unitCost > 0) {
+                runningCost = item.unitCost;
+              }
+
+              if (item.sellingPrice > 0) {
+                runningSelling = item.sellingPrice;
+              }
+              runningStock += itemQty;
+
+              if (item.subCategory) catalogPatches.subCategory = item.subCategory;
+              if (item.childCategory || item.variant) {
+                catalogPatches.childCategory = item.childCategory || item.variant;
+                catalogPatches.variant = item.variant || item.childCategory;
+              }
+              if (item.condition) catalogPatches.condition = item.condition;
+              if (item.ram && (!liveProd.ram || liveProd.ram === '-')) catalogPatches.ram = item.ram;
+              if (item.rom && !liveProd.rom) catalogPatches.rom = item.rom;
+              if (item.color && !liveProd.color) catalogPatches.color = item.color;
+              if (item.warrantyMonths !== undefined) catalogPatches.warrantyMonths = item.warrantyMonths;
+              if (item.description) catalogPatches.description = item.description;
+              if (item.minStockAlert !== undefined) catalogPatches.minStockAlert = item.minStockAlert;
+
+              if (
+                (item.sellingPrice > 0 && item.sellingPrice !== oldSelling) ||
+                (item.unitCost > 0 && item.unitCost !== oldCost)
+              ) {
+                const newSelling = item.sellingPrice > 0 ? item.sellingPrice : oldSelling;
+                const newCost = item.unitCost > 0 ? item.unitCost : oldCost;
+                const priceDelta = newSelling - oldSelling;
+                const pctChange = oldSelling > 0 ? Number(((priceDelta / oldSelling) * 100).toFixed(1)) : 0;
+                const oldMargin =
+                  oldSelling > 0 ? Number((((oldSelling - oldCost) / oldSelling) * 100).toFixed(1)) : 0;
+                const newMargin =
+                  newSelling > 0 ? Number((((newSelling - newCost) / newSelling) * 100).toFixed(1)) : 0;
+
+                committedPriceChanges.push({
+                  id: `pc-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+                  productId: liveProd.id,
+                  productName: liveProd.name,
+                  timestamp: nowIso,
+                  oldSellingPrice: oldSelling,
+                  newSellingPrice: newSelling,
+                  oldCostPrice: oldCost,
+                  newCostPrice: newCost,
+                  priceDelta,
+                  percentageChange: pctChange,
+                  oldMarginPercent: oldMargin,
+                  newMarginPercent: newMargin,
+                  reason: 'supplier_cost_change',
+                  reasonNotes: `Price revised from Purchase Invoice #${workingPurchase.purchaseOrderNumber}`,
+                  changedBy: workingPurchase.receivedBy || workingPurchase.createdBy || 'Authorized Staff',
+                  effectiveDate: nowIso.split('T')[0],
+                });
+              }
+            }
+
+            // Merge IMEIs safely onto live cloud arrays
+            const existingPairs = Array.isArray(liveProd.imeiPairs) ? liveProd.imeiPairs : [];
+            const existingImei1Set = new Set(existingPairs.map(p => String(p?.imei1 || '').trim()));
+            const mergedPairs = [
+              ...existingPairs,
+              ...group.incomingImeiPairs.filter(p => !existingImei1Set.has(p.imei1)),
+            ];
+
+            const mergedListSet = new Set<string>(
+              Array.isArray(liveProd.imeiList) ? liveProd.imeiList.map(s => String(s).trim()).filter(Boolean) : []
+            );
+            group.incomingImeiList.forEach(im => mergedListSet.add(im));
+            const mergedList = Array.from(mergedListSet);
+
+            const updatePayload: Record<string, any> = {
+              ...catalogPatches,
+              costPrice: runningCost,
+              sellingPrice: runningSelling,
+              imeiPairs: mergedPairs,
+              imeiList: mergedList,
+            };
+
+            const branchData = read.branchSnap.exists() ? (read.branchSnap.data() as BranchInventory) : undefined;
+            const currOnHand = Number(branchData?.onHandStock) || 0;
+            const currReserved = Number(branchData?.reservedStock) || 0;
+            const nextOnHand = currOnHand + group.totalQty;
+            const branchPayload: BranchInventory = {
+              id: `${group.productId}_${receivingLocId}`,
+              productId: group.productId,
+              locationId: receivingLocId,
+              onHandStock: nextOnHand,
+              reservedStock: currReserved,
+              availableStock: Math.max(0, nextOnHand - currReserved),
+              minThreshold: branchData?.minThreshold ?? liveProd.minStockAlert ?? 0,
+              localSellingPrice: branchData?.localSellingPrice,
+              updatedAt: nowIso,
+            };
+
+            productWrites.push({
+              prodRef: read.prodRef,
+              existedInCloud: true,
+              updatePayload,
+              incrementQty: group.totalQty,
+              branchRef: read.branchRef,
+              branchPayload,
+            });
+
+            committedProducts.push({
+              productId: group.productId,
+              existedInCloud: true,
+              committedProduct: {
+                ...liveProd,
+                ...updatePayload,
+                stock: baseCloudStock + group.totalQty,
+              },
+              committedBranch: branchPayload,
+            });
+          } else {
+            // Brand-new product creation in Cloud
+            const firstItem = group.items[0];
+            let runningStock = 0;
+            let runningCost = Number(firstItem.unitCost) || 0;
+            let runningSelling = Number(firstItem.sellingPrice) || 0;
+
+            for (const item of group.items) {
+              const itemQty = Math.max(0, Number(item.quantity) || 0);
+              if (item.isFoc && (item.focType === 'supplier_bonus' || item.unitCost === 0)) {
+                if (runningStock > 0 && runningCost > 0) {
+                  runningCost = Math.round((runningStock * runningCost) / (runningStock + itemQty));
+                }
+              } else if (item.unitCost > 0) {
+                runningCost = item.unitCost;
+              }
+              if (item.sellingPrice > 0) {
+                runningSelling = item.sellingPrice;
+              }
+              runningStock += itemQty;
+            }
+
+            const baseTemplate = group.localTemplate;
+            const newProduct: Product = {
+              id: group.productId,
+              name: baseTemplate?.name || firstItem.name,
+              brand: baseTemplate?.brand || firstItem.brand,
+              model: baseTemplate?.model || firstItem.name,
+              category: baseTemplate?.category || firstItem.category,
+              subCategory: firstItem.subCategory || baseTemplate?.subCategory,
+              childCategory: firstItem.childCategory || firstItem.variant || baseTemplate?.childCategory,
+              variant: firstItem.variant || firstItem.childCategory || baseTemplate?.variant,
+              condition: firstItem.condition || baseTemplate?.condition || 'brand_new',
+              sku: firstItem.sku || baseTemplate?.sku || `SKU-${Date.now().toString().slice(-6)}`,
+              barcode:
+                firstItem.barcode ||
+                baseTemplate?.barcode ||
+                `${Math.floor(100000000000 + Math.random() * 900000000000)}`,
+              costPrice: runningCost,
+              sellingPrice: runningSelling,
+              stock: group.totalQty,
+              minStockAlert:
+                firstItem.minStockAlert !== undefined
+                  ? firstItem.minStockAlert
+                  : baseTemplate?.minStockAlert ?? 0,
+              warrantyMonths:
+                firstItem.warrantyMonths !== undefined
+                  ? firstItem.warrantyMonths
+                  : baseTemplate?.warrantyMonths ?? 12,
+              description: firstItem.description || baseTemplate?.description || '',
+              ram: firstItem.ram || baseTemplate?.ram,
+              rom: firstItem.rom || baseTemplate?.rom,
+              storage: firstItem.storage || baseTemplate?.storage,
+              color: firstItem.color || baseTemplate?.color,
+              batteryHealth: firstItem.batteryHealth || baseTemplate?.batteryHealth,
+              imeiPairs: group.incomingImeiPairs,
+              dualImei: firstItem.dualImei ?? baseTemplate?.dualImei ?? true,
+              imeiList: group.incomingImeiList,
+              supplierId: workingPurchase.supplierId,
+              supplierName: workingPurchase.supplierName,
+              lastRestockedAt: workingPurchase.date,
+              isGiftItem: firstItem.isGiftItem || firstItem.isFoc,
+              focType: firstItem.focType,
+            };
+
+            const branchData = read.branchSnap.exists() ? (read.branchSnap.data() as BranchInventory) : undefined;
+            const currOnHand = Number(branchData?.onHandStock) || 0;
+            const currReserved = Number(branchData?.reservedStock) || 0;
+            const nextOnHand = currOnHand + group.totalQty;
+            const branchPayload: BranchInventory = {
+              id: `${group.productId}_${receivingLocId}`,
+              productId: group.productId,
+              locationId: receivingLocId,
+              onHandStock: nextOnHand,
+              reservedStock: currReserved,
+              availableStock: Math.max(0, nextOnHand - currReserved),
+              minThreshold: branchData?.minThreshold ?? newProduct.minStockAlert ?? 0,
+              localSellingPrice: branchData?.localSellingPrice,
+              updatedAt: nowIso,
+            };
+
+            productWrites.push({
+              prodRef: read.prodRef,
+              existedInCloud: false,
+              newProductPayload: newProduct,
+              branchRef: read.branchRef,
+              branchPayload,
+            });
+
+            committedProducts.push({
+              productId: group.productId,
+              existedInCloud: false,
+              committedProduct: newProduct,
+              committedBranch: branchPayload,
             });
           }
         }
 
-        const trfRef = doc(db, 'stock_transfers', transfer.id);
-        transaction.set(trfRef, sanitizeForFirestore(transfer));
+        // ============================================================
+        // PHASE 3: ALL WRITES (AFTER EVERY READ & CHECK SUCCEEDED)
+        // ============================================================
+        for (const pw of productWrites) {
+          if (pw.existedInCloud && pw.updatePayload) {
+            // Attach FieldValue.increment OUTSIDE sanitizeForFirestore so its sentinel prototype is preserved
+            transaction.update(pw.prodRef, {
+              ...sanitizeForFirestore(pw.updatePayload),
+              stock: increment(pw.incrementQty || 0),
+            });
+          } else if (pw.newProductPayload) {
+            transaction.set(
+              pw.prodRef,
+              sanitizeForFirestore({
+                ...pw.newProductPayload,
+                archived: false,
+                updatedAt: nowIso,
+                syncedAt: nowIso,
+              })
+            );
+          }
+
+          transaction.set(pw.branchRef, sanitizeForFirestore(pw.branchPayload), { merge: true });
+        }
+
+        // Write price change history entries
+        for (const pc of committedPriceChanges) {
+          transaction.set(doc(db, 'priceChanges', pc.id), sanitizeForFirestore(pc));
+        }
+
+        // Write serialized device_units documents
+        for (const group of groups) {
+          const committed = committedProducts.find(c => c.productId === group.productId)?.committedProduct;
+          for (const imei of group.incomingImeiList) {
+            const unitRead = deviceUnitReads.get(imei);
+            if (!unitRead) continue;
+            const pair = group.imeiPairMap.get(imei);
+            transaction.set(
+              unitRead.ref,
+              sanitizeForFirestore({
+                imei,
+                imei2: pair?.imei2 || null,
+                productId: group.productId,
+                productName: committed?.name || group.items[0]?.name || '',
+                brand: committed?.brand || group.items[0]?.brand || '',
+                category: committed?.category || group.items[0]?.category || '',
+                currentLocationId: receivingLocId,
+                locationId: receivingLocId,
+                locationName: receivingLocName,
+                status: 'in_stock',
+                purchaseId: workingPurchase.id,
+                purchaseOrderNumber: workingPurchase.purchaseOrderNumber,
+                receivedAt: workingPurchase.receivedAt,
+                updatedAt: nowIso,
+              }),
+              { merge: true }
+            );
+          }
+        }
+
+        // Update allocated Pre-Orders (Late-Linking Stage 2)
+        for (const [preOrderId, alloc] of preOrderAllocations.entries()) {
+          const poRead = preOrderReads.get(preOrderId);
+          if (poRead?.snap.exists()) {
+            const existingOrder = poRead.snap.data() as PreOrder;
+            const updatedOrder: PreOrder = {
+              ...existingOrder,
+              status: 'Stock Arrived',
+              productId: alloc.productId,
+              productName: alloc.productName,
+              allocatedImei: alloc.allocatedImei || existingOrder.allocatedImei,
+              allocatedImei2: alloc.allocatedImei2 || existingOrder.allocatedImei2,
+              allocatedBarcode: alloc.allocatedBarcode,
+              allocatedSku: alloc.allocatedSku,
+              allocatedCostPrice: alloc.allocatedCostPrice,
+              allocatedPurchaseOrderId: workingPurchase.id,
+              allocatedPurchaseOrderNumber: workingPurchase.purchaseOrderNumber,
+              allocatedAt: workingPurchase.receivedAt || nowIso,
+              allocatedBy: workingPurchase.receivedBy || 'Storekeeper',
+            };
+            transaction.set(
+              poRead.ref,
+              sanitizeForFirestore({ ...updatedOrder, updatedAt: nowIso }),
+              { merge: true }
+            );
+            committedPreOrders.push(updatedOrder);
+          }
+        }
+
+        // Mark purchase received + inventoryUpdated: true atomically
+        workingPurchase.inventoryUpdated = true;
+        transaction.set(
+          purchaseRef,
+          sanitizeForFirestore({
+            ...workingPurchase,
+            status: 'received',
+            inventoryUpdated: true,
+            locationId: receivingLocId,
+            syncedAt: nowIso,
+          }),
+          { merge: true }
+        );
+
+        // Append immutable audit log
+        const auditId = `audit-po-receive-${workingPurchase.id}-${Date.now()}`;
+        transaction.set(
+          doc(db, 'auditLogs', auditId),
+          sanitizeForFirestore({
+            id: auditId,
+            timestamp: nowIso,
+            staffId: workingPurchase.receivedBy || 'staff',
+            staffName: workingPurchase.receivedBy || 'Authorized Staff',
+            staffRole: 'Inventory Manager',
+            actionType: 'PURCHASE_RECEIVED',
+            category: 'purchases',
+            severity: 'success',
+            summary: `Atomically received PO #${workingPurchase.purchaseOrderNumber} (${totalUnits} units) into ${receivingLocName}`,
+            details: {
+              targetId: workingPurchase.id,
+              targetName: workingPurchase.purchaseOrderNumber,
+              supplierName: workingPurchase.supplierName,
+              invoiceNumber: workingPurchase.purchaseOrderNumber,
+              amount: workingPurchase.grandTotal,
+              quantityChange: totalUnits,
+              locationId: receivingLocId,
+            },
+            syncedAt: nowIso,
+          })
+        );
       });
 
+      // ============================================================
+      // PHASE 4: MIRROR COMMITTED CLOUD STATE LOCALLY (triggerSync = false)
+      // ============================================================
+      if (!alreadyProcessed) {
+        // 1. Products
+        const updatedLocalProducts = [...StorageService.getProducts()];
+        for (const cp of committedProducts) {
+          const idx = updatedLocalProducts.findIndex(p => p.id === cp.productId);
+          if (idx >= 0) {
+            updatedLocalProducts[idx] = cp.committedProduct;
+          } else {
+            updatedLocalProducts.unshift(cp.committedProduct);
+          }
+        }
+        StorageService.saveProducts(updatedLocalProducts, false);
+
+        // 2. Branch Inventory
+        for (const cp of committedProducts) {
+          StorageService.saveBranchInventory(cp.committedBranch, false);
+        }
+
+        // 3. Price Changes
+        if (committedPriceChanges.length > 0) {
+          const localPriceChanges = StorageService.getPriceChanges();
+          const mergedPriceChanges = [...committedPriceChanges, ...localPriceChanges].slice(0, 1000);
+          StorageService.savePriceChanges(mergedPriceChanges, false);
+        }
+
+        // 4. Pre-Orders
+        if (committedPreOrders.length > 0) {
+          const localPreOrders = StorageService.getPreOrders();
+          for (const cpo of committedPreOrders) {
+            const idx = localPreOrders.findIndex(o => o.id === cpo.id);
+            if (idx >= 0) {
+              localPreOrders[idx] = cpo;
+            }
+          }
+          StorageService.savePreOrders(localPreOrders, false);
+        }
+
+        // 5. Purchases (triggerSync = false; savePurchases dispatches mobileshop_data_updated)
+        const updatedPurchases = StorageService.getPurchases();
+        const poIdx = updatedPurchases.findIndex(p => p.id === workingPurchase.id);
+        if (poIdx >= 0) {
+          updatedPurchases[poIdx] = workingPurchase;
+        } else {
+          updatedPurchases.unshift(workingPurchase);
+        }
+        StorageService.savePurchases(updatedPurchases, false);
+
+        // 6. Sync delivery charge to Shop Expenses (Transport & Stock Delivery)
+        StorageService.syncPurchaseDeliveryExpense(workingPurchase);
+
+        // Notify React listeners immediately for products/branch inventory updates
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('mobileshop_data_updated', {
+              detail: { key: STORAGE_KEYS.PRODUCTS, timestamp: Date.now() },
+            })
+          );
+        }
+      }
+
       this.updateStatus({ lastSyncedAt: new Date(), error: null });
-      return { success: true };
+      return { success: true, finalizedPurchase: workingPurchase };
     } catch (err: any) {
-      console.error('[FirestoreSync] executeAtomicTransferReject error:', err);
-      return { success: false, error: err.message };
+      console.error('[FirestoreSync] executeAtomicPurchaseReceive error:', err);
+      return {
+        success: false,
+        error: err?.message || 'Failed to commit purchase receipt to Cloud Firestore.',
+      };
+    }
+  }
+
+  /**
+   * Cloud-First Atomic Purchase Rollback (reverting a Received PO back to Confirmed / Pending / Draft).
+   * Verifies live cloud stock & device_units status first (blocking rollback if any unit/IMEI was already sold or transferred),
+   * then atomically decrements products (FieldValue.increment(-qty)) & branch_inventory, removes PO IMEIs,
+   * marks device_units rolled_back, updates purchases/{id}, and writes an audit log.
+   */
+  public async executeAtomicPurchaseRollback(
+    purchaseId: string,
+    targetStatus: 'draft' | 'pending_approval' | 'confirmed',
+    staffName: string
+  ): Promise<{ success: boolean; error?: string; updatedPurchase?: PurchaseRecord }> {
+    if (!FirebaseAuthService.isAuthenticated()) {
+      return {
+        success: false,
+        error: 'Cloud authentication is required to revert a received purchase order.',
+      };
+    }
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return {
+        success: false,
+        error: 'Internet connection is required to rollback received stock in Cloud.',
+      };
+    }
+
+    const existingPurchases = StorageService.getPurchases();
+    const localTarget = existingPurchases.find(p => p.id === purchaseId);
+    if (!localTarget) {
+      return { success: false, error: 'Purchase order not found.' };
+    }
+
+    const nowIso = new Date().toISOString();
+    const receivingLocId = (localTarget as any).locationId || StorageService.getActiveLocationId();
+    const localProducts = StorageService.getProducts();
+
+    const resolveRollbackProductId = (item: PurchaseItem): string | undefined => {
+      if (item.productId && !item.productId.startsWith('prod-draft-')) {
+        return item.productId;
+      }
+      const exact = findExactVariantMatch(localProducts, item);
+      if (exact) return exact.id;
+
+      const cleanBrand = normalizeVariantText(item.brand);
+      const cleanName = normalizeVariantText(item.name);
+      const cleanCat = canonicalCategory(item.category);
+      const itemChild = normalizeVariantText(item.childCategory || item.variant);
+      const matched = localProducts.find(p => {
+        if (canonicalCategory(p.category) !== cleanCat) return false;
+        if (cleanBrand && normalizeVariantText(p.brand) !== cleanBrand) return false;
+        const pChild = normalizeVariantText(p.childCategory || p.variant);
+        if (itemChild !== pChild) return false;
+        const pName = normalizeVariantText(p.name);
+        const pModel = p.model ? normalizeVariantText(p.model) : '';
+        return (
+          pName === cleanName ||
+          pModel === cleanName ||
+          (cleanBrand && pName === `${cleanBrand} ${cleanName}`.trim())
+        );
+      });
+      return matched?.id;
+    };
+
+    interface RollbackGroup {
+      productId: string;
+      totalQty: number;
+      imeis: Set<string>;
+      itemNames: string[];
+    }
+
+    const rollbackGroupsMap = new Map<string, RollbackGroup>();
+    const allPoImeis = new Set<string>();
+
+    for (const item of localTarget.items || []) {
+      const pid = resolveRollbackProductId(item);
+      const qty = Math.max(0, Number(item.quantity) || 0);
+      if (!pid || qty <= 0) continue;
+
+      let group = rollbackGroupsMap.get(pid);
+      if (!group) {
+        group = { productId: pid, totalQty: 0, imeis: new Set<string>(), itemNames: [] };
+        rollbackGroupsMap.set(pid, group);
+      }
+      group.totalQty += qty;
+      group.itemNames.push(item.name);
+
+      if (Array.isArray(item.imeiList)) {
+        item.imeiList.forEach(im => {
+          const clean = String(im || '').trim();
+          if (clean) {
+            group!.imeis.add(clean);
+            allPoImeis.add(clean);
+          }
+        });
+      }
+      if (Array.isArray(item.imeiPairs)) {
+        item.imeiPairs.forEach(pair => {
+          const clean = String(pair?.imei1 || '').trim();
+          if (clean) {
+            group!.imeis.add(clean);
+            allPoImeis.add(clean);
+          }
+        });
+      }
+    }
+
+    const rollbackGroups = Array.from(rollbackGroupsMap.values());
+    const allImeiList = Array.from(allPoImeis);
+
+    try {
+      const committedProducts: Array<{ product: Product; branch?: BranchInventory }> = [];
+      let finalizedRevertedPurchase: PurchaseRecord | undefined;
+      let prevCashPaidToReverse = 0;
+
+      await runTransaction(db, async (transaction) => {
+        // ============================================================
+        // PHASE 1: ALL READS FIRST
+        // ============================================================
+        const purchaseRef = doc(db, 'purchases', purchaseId);
+        const purchaseSnap = await transaction.get(purchaseRef);
+
+        const cloudPurchase: PurchaseRecord = purchaseSnap.exists()
+          ? (purchaseSnap.data() as PurchaseRecord)
+          : JSON.parse(JSON.stringify(localTarget));
+
+        const effectiveLocId = (cloudPurchase as any).locationId || receivingLocId;
+
+        const groupReads = new Map<
+          string,
+          { prodRef: any; prodSnap: any; branchRef: any; branchSnap: any }
+        >();
+        for (const group of rollbackGroups) {
+          const prodRef = doc(db, 'products', group.productId);
+          const branchRef = doc(db, 'branch_inventory', `${group.productId}_${effectiveLocId}`);
+          const [prodSnap, branchSnap] = await Promise.all([
+            transaction.get(prodRef),
+            transaction.get(branchRef),
+          ]);
+          groupReads.set(group.productId, { prodRef, prodSnap, branchRef, branchSnap });
+        }
+
+        const unitReads = new Map<string, { ref: any; snap: any }>();
+        for (const imei of allImeiList) {
+          const uRef = doc(db, 'device_units', imei);
+          const uSnap = await transaction.get(uRef);
+          unitReads.set(imei, { ref: uRef, snap: uSnap });
+        }
+
+        // ============================================================
+        // PHASE 2: VALIDATIONS (BLOCK IF ANY UNIT OR IMEI WAS SOLD)
+        // ============================================================
+        committedProducts.length = 0;
+        const shouldRollbackInventory =
+          cloudPurchase.status === 'received' && cloudPurchase.inventoryUpdated === true;
+
+        const productRollbacks: Array<{
+          prodRef: any;
+          decrementQty: number;
+          nextImeiList: string[];
+          nextImeiPairs: ImeiPair[];
+          branchRef: any;
+          nextBranch?: BranchInventory;
+        }> = [];
+
+        if (shouldRollbackInventory) {
+          // Verify every serialized device_unit is still in_stock (not sold or in_transit)
+          for (const imei of allImeiList) {
+            const uRead = unitReads.get(imei);
+            if (uRead?.snap.exists()) {
+              const uData = uRead.snap.data() as any;
+              if (uData?.status === 'sold' || uData?.status === 'in_transit') {
+                throw new Error(
+                  `Cannot rollback PO #${cloudPurchase.purchaseOrderNumber}: IMEI "${imei}" has already been ${uData.status} in Cloud inventory.`
+                );
+              }
+            }
+          }
+
+          for (const group of rollbackGroups) {
+            const read = groupReads.get(group.productId)!;
+            if (!read.prodSnap.exists()) {
+              throw new Error(
+                `Cannot rollback PO #${cloudPurchase.purchaseOrderNumber}: Product "${group.itemNames[0] || group.productId}" no longer exists in Cloud.`
+              );
+            }
+
+            const liveProd = read.prodSnap.data() as Product;
+            const liveStock = Number(liveProd.stock) || 0;
+            if (liveStock < group.totalQty) {
+              throw new Error(
+                `Cannot rollback PO #${cloudPurchase.purchaseOrderNumber}: "${liveProd.name}" only has ${liveStock} unit(s) in Cloud stock, but PO added ${group.totalQty}. Some units were already sold.`
+              );
+            }
+
+            const liveImeiList = Array.isArray(liveProd.imeiList) ? liveProd.imeiList : [];
+            const liveImeiPairs = Array.isArray(liveProd.imeiPairs) ? liveProd.imeiPairs : [];
+            const liveImeiSet = new Set<string>([
+              ...liveImeiList.map(s => String(s).trim()),
+              ...liveImeiPairs.map(p => String(p?.imei1 || '').trim()).filter(Boolean),
+            ]);
+
+            for (const imei of group.imeis) {
+              if (!liveImeiSet.has(imei)) {
+                throw new Error(
+                  `Cannot rollback PO #${cloudPurchase.purchaseOrderNumber}: IMEI "${imei}" for "${liveProd.name}" is no longer in Cloud stock (already sold or transferred).`
+                );
+              }
+            }
+
+            const nextImeiList = liveImeiList.filter(im => !group.imeis.has(String(im).trim()));
+            const nextImeiPairs = liveImeiPairs.filter(
+              pair => !group.imeis.has(String(pair?.imei1 || '').trim())
+            );
+
+            let nextBranch: BranchInventory | undefined;
+            if (read.branchSnap.exists()) {
+              const bData = read.branchSnap.data() as BranchInventory;
+              const currOnHand = Number(bData.onHandStock) || 0;
+              const currReserved = Number(bData.reservedStock) || 0;
+              const nextOnHand = Math.max(0, currOnHand - group.totalQty);
+              nextBranch = {
+                ...bData,
+                id: `${group.productId}_${effectiveLocId}`,
+                productId: group.productId,
+                locationId: effectiveLocId,
+                onHandStock: nextOnHand,
+                reservedStock: currReserved,
+                availableStock: Math.max(0, nextOnHand - currReserved),
+                updatedAt: nowIso,
+              };
+            }
+
+            productRollbacks.push({
+              prodRef: read.prodRef,
+              decrementQty: group.totalQty,
+              nextImeiList,
+              nextImeiPairs,
+              branchRef: read.branchRef,
+              nextBranch,
+            });
+
+            committedProducts.push({
+              product: {
+                ...liveProd,
+                stock: liveStock - group.totalQty,
+                imeiList: nextImeiList,
+                imeiPairs: nextImeiPairs,
+                updatedAt: nowIso,
+              },
+              branch: nextBranch,
+            });
+          }
+        }
+
+        // Prepare updated purchase document according to targetStatus
+        const reverted: PurchaseRecord = JSON.parse(JSON.stringify(cloudPurchase));
+        if (
+          targetStatus === 'draft' &&
+          cloudPurchase.paymentMethod === 'cash' &&
+          cloudPurchase.status !== 'draft' &&
+          cloudPurchase.status !== 'cancelled'
+        ) {
+          prevCashPaidToReverse = Math.round(Number(cloudPurchase.amountPaid) || 0);
+        } else {
+          prevCashPaidToReverse = 0;
+        }
+
+        reverted.status = targetStatus;
+        reverted.receivedAt = undefined;
+        reverted.receivedBy = undefined;
+        reverted.receivingNotes = undefined;
+        reverted.inventoryUpdated = false;
+
+        if (targetStatus === 'pending_approval' || targetStatus === 'draft') {
+          reverted.confirmedAt = undefined;
+          reverted.confirmedBy = undefined;
+          reverted.confirmedByRole = undefined;
+          reverted.paymentProofUrl = undefined;
+          reverted.paymentProofFileName = undefined;
+        }
+        if (targetStatus === 'draft') {
+          reverted.submittedForApprovalAt = undefined;
+          reverted.submittedBy = undefined;
+          reverted.paymentStatus = 'unpaid';
+          reverted.amountPaid = 0;
+          reverted.balanceDue = reverted.grandTotal;
+        }
+
+        finalizedRevertedPurchase = reverted;
+
+        // ============================================================
+        // PHASE 3: ALL WRITES
+        // ============================================================
+        if (shouldRollbackInventory) {
+          for (const pr of productRollbacks) {
+            transaction.update(pr.prodRef, {
+              ...sanitizeForFirestore({
+                imeiList: pr.nextImeiList,
+                imeiPairs: pr.nextImeiPairs,
+                updatedAt: nowIso,
+                syncedAt: nowIso,
+              }),
+              stock: increment(-pr.decrementQty),
+            });
+
+            if (pr.nextBranch) {
+              transaction.set(pr.branchRef, sanitizeForFirestore(pr.nextBranch), { merge: true });
+            }
+          }
+
+          for (const imei of allImeiList) {
+            const uRead = unitReads.get(imei);
+            if (uRead?.snap.exists()) {
+              transaction.set(
+                uRead.ref,
+                sanitizeForFirestore({
+                  status: 'rolled_back',
+                  rolledBackAt: nowIso,
+                  rolledBackBy: staffName || 'Authorized Staff',
+                  rolledBackPurchaseId: purchaseId,
+                  updatedAt: nowIso,
+                }),
+                { merge: true }
+              );
+            }
+          }
+        }
+
+        transaction.set(
+          purchaseRef,
+          sanitizeForFirestore({
+            ...reverted,
+            syncedAt: nowIso,
+          }),
+          { merge: true }
+        );
+
+        const totalRolledQty = rollbackGroups.reduce((s, g) => s + g.totalQty, 0);
+        const auditId = `audit-po-revert-${purchaseId}-${Date.now()}`;
+        transaction.set(
+          doc(db, 'auditLogs', auditId),
+          sanitizeForFirestore({
+            id: auditId,
+            timestamp: nowIso,
+            staffId: staffName || 'staff',
+            staffName: staffName || 'Authorized Staff',
+            staffRole: 'Inventory Manager',
+            actionType: 'PURCHASE_REVERTED',
+            category: 'purchases',
+            severity: 'warning',
+            summary: `Atomically reverted PO #${reverted.purchaseOrderNumber} to ${targetStatus}${
+              shouldRollbackInventory ? ` (rolled back ${totalRolledQty} unit(s) from Cloud inventory)` : ''
+            }`,
+            details: {
+              targetId: purchaseId,
+              targetName: reverted.purchaseOrderNumber,
+              quantityChange: shouldRollbackInventory ? -totalRolledQty : 0,
+              newValue: targetStatus,
+            },
+            syncedAt: nowIso,
+          })
+        );
+      });
+
+      // ============================================================
+      // PHASE 4: MIRROR ROLLBACK LOCALLY (triggerSync = false)
+      // ============================================================
+      if (committedProducts.length > 0) {
+        const updatedLocalProducts = [...StorageService.getProducts()];
+        for (const cp of committedProducts) {
+          const idx = updatedLocalProducts.findIndex(p => p.id === cp.product.id);
+          if (idx >= 0) {
+            updatedLocalProducts[idx] = cp.product;
+          }
+          if (cp.branch) {
+            StorageService.saveBranchInventory(cp.branch, false);
+          }
+        }
+        StorageService.saveProducts(updatedLocalProducts, false);
+      }
+
+      if (finalizedRevertedPurchase) {
+        const updatedPurchases = StorageService.getPurchases();
+        const poIdx = updatedPurchases.findIndex(p => p.id === purchaseId);
+        if (poIdx >= 0) {
+          updatedPurchases[poIdx] = finalizedRevertedPurchase;
+        }
+        StorageService.savePurchases(updatedPurchases, false);
+
+        if (prevCashPaidToReverse > 0) {
+          StorageService.recordCashTransaction(
+            'in',
+            prevCashPaidToReverse,
+            `Reversal: Purchase Order #${finalizedRevertedPurchase.purchaseOrderNumber} reverted to Draft`,
+            true,
+            `tx-po-rev-${purchaseId}-${Date.now()}`,
+            'expense'
+          );
+        }
+      }
+
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('mobileshop_data_updated', {
+            detail: { key: STORAGE_KEYS.PRODUCTS, timestamp: Date.now() },
+          })
+        );
+      }
+
+      this.updateStatus({ lastSyncedAt: new Date(), error: null });
+      return { success: true, updatedPurchase: finalizedRevertedPurchase };
+    } catch (err: any) {
+      console.error('[FirestoreSync] executeAtomicPurchaseRollback error:', err);
+      return {
+        success: false,
+        error: err?.message || 'Failed to rollback purchase order in Cloud Firestore.',
+      };
     }
   }
 
@@ -4107,41 +6264,298 @@ export class FirestoreSyncService {
   }
 
   /**
-   * Manager action 3 (Void): Cancels and removes a conflicted offline sale from the queue.
+   * Manager action 3 (Void): Atomically voids a conflicted offline sale in Firestore,
+   * optionally records customer payment refund / cash drawer reversal in the same transaction,
+   * writes an immutable audit log, and ONLY clears local records if Firestore commit succeeds.
    */
-  public async voidOfflineSaleConflict(sale: Sale, reason: string, resolvedBy: string): Promise<{ success: boolean; error?: string }> {
+  public async voidOfflineSaleConflict(
+    sale: Sale,
+    reason: string,
+    resolvedBy: string,
+    options?: {
+      customerPaidAndRefunded?: boolean;
+      refundAmount?: number;
+      refundMethod?: string;
+      refundReference?: string;
+    }
+  ): Promise<{ success: boolean; error?: string; cashRefundRecorded?: boolean }> {
+    if (!FirebaseAuthService.isAuthenticated() || typeof navigator === 'undefined' || !navigator.onLine) {
+      return {
+        success: false,
+        error: 'Cloud connection and Manager/Owner authentication are required to void an offline sale conflict.',
+      };
+    }
+
+    const trimmedReason = (reason || '').trim();
+    if (!trimmedReason) {
+      return {
+        success: false,
+        error: 'Please provide a reason before voiding this offline sale conflict.',
+      };
+    }
+
     try {
       const nowIso = new Date().toISOString();
-      try {
-        await deleteDoc(doc(db, 'offlineSaleConflicts', sale.id));
-        const auditId = `audit-conflict-void-${sale.id}-${Date.now()}`;
-        await setDoc(doc(db, 'auditLogs', auditId), sanitizeForFirestore({
-          id: auditId,
-          timestamp: nowIso,
-          staffId: resolvedBy,
-          staffName: resolvedBy,
-          staffRole: 'Manager',
-          actionType: 'OFFLINE_SALE_CONFLICT_VOIDED',
-          category: 'sales',
-          severity: 'warning',
-          summary: `Voided offline conflicted sale #${sale.invoiceNumber}: ${reason}`,
-          details: {
-            targetId: sale.id,
-            invoiceNumber: sale.invoiceNumber,
-            previousConflictReason: sale.syncError || '',
-            voidReason: reason,
-          },
-        }));
-      } catch {}
+      const saleLocId = sale.locationId || StorageService.getActiveLocationId();
+      const yyyymmdd = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Yangon' })
+        .format(new Date())
+        .replace(/-/g, '');
 
-      const allLocal = StorageService.getSales().filter(x => x.id !== sale.id);
-      StorageService.saveSales(allLocal, false);
+      // Default collected amount on this offline sale (cash, split, digital, or credit down payment)
+      let defaultPaidAmt = 0;
+      if (sale.paymentMethod === 'credit') {
+        defaultPaidAmt = Number(sale.paymentDetails?.downPayment || sale.amountPaid || 0);
+      } else {
+        defaultPaidAmt = Number(sale.amountPaid || sale.grandTotal || 0);
+      }
+
+      const customerPaidAndRefunded = Boolean(options?.customerPaidAndRefunded);
+      const requestedRefundAmount = customerPaidAndRefunded
+        ? Math.max(0, Math.round(Number(options?.refundAmount ?? defaultPaidAmt) || 0))
+        : 0;
+      const refundMethod = (
+        options?.refundMethod ||
+        (sale.paymentMethod === 'credit'
+          ? sale.paymentDetails?.downPaymentMethod || 'cash'
+          : sale.paymentMethod === 'split'
+            ? 'cash'
+            : sale.paymentMethod || 'cash')
+      ).toLowerCase();
+      const refundReference = (options?.refundReference || '').trim();
+
+      const saleTxEntryId = `tx-sale-${sale.id}`;
+      const voidTxEntryId = `tx-void-conflict-${sale.id}`;
+      let cashRefundRecorded = false;
+      let recordedCashOutAmount = 0;
+      let recordedCashOutDescription = '';
+
+      await runTransaction(db, async (tx) => {
+        // --- PHASE 1: ALL FIRESTORE READS FIRST ---
+        const saleDocRef = doc(db, 'sales', sale.id);
+        const existingSaleSnap = await tx.get(saleDocRef);
+
+        const conflictDocRef = doc(db, 'offlineSaleConflicts', sale.id);
+        await tx.get(conflictDocRef);
+
+        const localDrawer = StorageService.getCashDrawer();
+        const drawerRef = doc(db, 'cashDrawer', 'current');
+        const drawerSnap = await tx.get(drawerRef);
+        const liveDrawer = drawerSnap.exists() ? (drawerSnap.data() as CashDrawerRecord) : undefined;
+        const activeShiftId = liveDrawer?.id || localDrawer.id || `shift-${yyyymmdd}`;
+
+        const saleShiftEntryRef = doc(db, 'cashDrawerShifts', activeShiftId, 'entries', saleTxEntryId);
+        const saleShiftEntrySnap = await tx.get(saleShiftEntryRef);
+
+        const voidShiftEntryRef = doc(db, 'cashDrawerShifts', activeShiftId, 'entries', voidTxEntryId);
+        const voidShiftEntrySnap = await tx.get(voidShiftEntryRef);
+
+        const creditId = sale.creditSaleId;
+        const creditRef = creditId ? doc(db, 'creditSales', creditId) : null;
+        const creditSnap = creditRef ? await tx.get(creditRef) : null;
+
+        // --- PHASE 2: SAFETY VALIDATIONS ---
+        if (existingSaleSnap.exists()) {
+          const existingSaleData = existingSaleSnap.data() as Sale;
+          if (existingSaleData.syncState === 'synced' && (existingSaleData as any).status !== 'voided') {
+            throw new Error(
+              `Invoice #${sale.invoiceNumber} is already committed in cloud sales. Please use Return / Refund instead of Void.`
+            );
+          }
+        }
+
+        const existingDrawerTxs = Array.isArray(liveDrawer?.transactions) ? liveDrawer!.transactions : [];
+        const saleBookedInCloudDrawer = Boolean(
+          saleShiftEntrySnap.exists() || existingDrawerTxs.some((t: any) => t.id === saleTxEntryId)
+        );
+        const voidRefundAlreadyBooked = Boolean(
+          voidShiftEntrySnap.exists() || existingDrawerTxs.some((t: any) => t.id === voidTxEntryId)
+        );
+
+        // Determine if cash drawer payout / reversal must be recorded in cloud
+        let cashOutAmount = 0;
+        if (customerPaidAndRefunded && requestedRefundAmount > 0 && refundMethod === 'cash') {
+          cashOutAmount = requestedRefundAmount;
+        } else if (!customerPaidAndRefunded && saleBookedInCloudDrawer) {
+          // Reverse any stale cloud cash-in entry for this voided sale
+          const bookedEntry = existingDrawerTxs.find((t: any) => t.id === saleTxEntryId);
+          cashOutAmount = Math.max(0, Math.round(Number(bookedEntry?.amount ?? saleShiftEntrySnap.data()?.amount ?? 0)));
+        }
+
+        const shouldWriteCashOut = cashOutAmount > 0 && !voidRefundAlreadyBooked;
+
+        // --- PHASE 3: ALL ATOMIC WRITES ---
+        tx.delete(conflictDocRef);
+
+        // Remove any un-committed orphan credit record if one somehow existed for this voided conflict
+        if (creditRef && creditSnap?.exists() && !existingSaleSnap.exists()) {
+          tx.delete(creditRef);
+        }
+
+        if (shouldWriteCashOut) {
+          const description = customerPaidAndRefunded
+            ? `Voided Offline Conflict Refund #${sale.invoiceNumber} (${sale.customerName}): ${trimmedReason}`
+            : `Reversal for Voided Offline Conflict #${sale.invoiceNumber} (${sale.customerName})`;
+          const terminalId = StorageService.getTerminalId();
+          const txEntry = {
+            id: voidTxEntryId,
+            timestamp: nowIso,
+            type: 'out' as const,
+            entryType: 'refund' as const,
+            description,
+            amount: cashOutAmount,
+            cashierId: resolvedBy,
+            terminalId,
+          };
+          const manualOutItem = {
+            reason: description,
+            amount: cashOutAmount,
+            time: nowIso,
+            entryType: 'refund' as const,
+            cashierId: resolvedBy,
+            terminalId,
+          };
+
+          tx.set(
+            voidShiftEntryRef,
+            sanitizeForFirestore({
+              ...txEntry,
+              shiftId: activeShiftId,
+              locationId: saleLocId,
+              saleId: sale.id,
+              invoiceNumber: sale.invoiceNumber,
+              updatedAt: nowIso,
+            })
+          );
+
+          if (liveDrawer) {
+            tx.update(drawerRef, {
+              totalCashOut: increment(cashOutAmount),
+              expectedInDrawer: increment(-cashOutAmount),
+              cashOutManual: arrayUnion(sanitizeForFirestore(manualOutItem)),
+              transactions: arrayUnion(sanitizeForFirestore(txEntry)),
+              lastSyncedAt: nowIso,
+            });
+          } else {
+            const openingFloat = Math.round(Number(localDrawer.openingFloat || localDrawer.openingBalance || 0));
+            tx.set(
+              drawerRef,
+              sanitizeForFirestore({
+                id: activeShiftId,
+                date: localDrawer.date || nowIso.slice(0, 10),
+                openedAt: localDrawer.openedAt || nowIso,
+                openedBy: localDrawer.openedBy || resolvedBy,
+                status: 'open',
+                openingFloat,
+                cashSales: 0,
+                cashInManual: [],
+                cashOutManual: [manualOutItem],
+                totalCashIn: 0,
+                totalCashOut: cashOutAmount,
+                expectedInDrawer: openingFloat - cashOutAmount,
+                transactions: [txEntry],
+                lastSyncedAt: nowIso,
+              }),
+              { merge: true }
+            );
+          }
+
+          cashRefundRecorded = true;
+          recordedCashOutAmount = cashOutAmount;
+          recordedCashOutDescription = description;
+        }
+
+        const auditId = `audit-conflict-void-${sale.id}-${Date.now()}`;
+        tx.set(
+          doc(db, 'auditLogs', auditId),
+          sanitizeForFirestore({
+            id: auditId,
+            timestamp: nowIso,
+            staffId: resolvedBy,
+            staffName: resolvedBy,
+            staffRole: 'Manager',
+            actionType: 'OFFLINE_SALE_CONFLICT_VOIDED',
+            category: 'sales',
+            severity: 'warning',
+            summary:
+              customerPaidAndRefunded && requestedRefundAmount > 0
+                ? `Voided offline conflicted sale #${sale.invoiceNumber} & recorded ${requestedRefundAmount.toLocaleString()} Ks (${refundMethod.toUpperCase()}) customer refund: ${trimmedReason}`
+                : `Voided offline conflicted sale #${sale.invoiceNumber}: ${trimmedReason}`,
+            details: {
+              targetId: sale.id,
+              invoiceNumber: sale.invoiceNumber,
+              amount: requestedRefundAmount > 0 ? requestedRefundAmount : Math.round(Number(sale.grandTotal || 0)),
+              paymentMethod: customerPaidAndRefunded ? refundMethod : sale.paymentMethod,
+              reason: trimmedReason,
+              notes: refundReference ? `Refund Ref: ${refundReference}` : undefined,
+              metadata: {
+                previousConflictReason: sale.syncError || '',
+                voidReason: trimmedReason,
+                customerPaidAndRefunded,
+                refundAmount: requestedRefundAmount,
+                refundMethod: customerPaidAndRefunded ? refundMethod : null,
+                refundReference: refundReference || null,
+                cashDrawerRefundRecorded: shouldWriteCashOut,
+                saleWasBookedInCloudDrawer: saleBookedInCloudDrawer,
+              },
+            },
+          })
+        );
+      });
+
+      // --- PHASE 4: LOCAL CLEANUP ONLY AFTER CLOUD TRANSACTION SUCCEEDS ---
+      const allLocalSales = StorageService.getSales().filter(x => x.id !== sale.id);
+      StorageService.saveSales(allLocalSales, false);
       StorageService.saveOfflineSaleConflicts(
         StorageService.getOfflineSaleConflicts().filter(c => c.id !== sale.id)
       );
-      return { success: true };
+
+      // Clean up any orphaned local credit sale record linked to this voided conflict
+      const localCredits = StorageService.getCreditSales();
+      const filteredCredits = localCredits.filter(
+        cs => cs.saleId !== sale.id && (!sale.creditSaleId || cs.id !== sale.creditSaleId)
+      );
+      if (filteredCredits.length !== localCredits.length) {
+        StorageService.saveCreditSales(filteredCredits, false);
+      }
+
+      // Mirror cloud cash-out refund locally, or remove un-synced local offline cash-in entry if no cash refund was booked
+      if (cashRefundRecorded && recordedCashOutAmount > 0) {
+        try {
+          StorageService.recordCashTransaction(
+            'out',
+            recordedCashOutAmount,
+            recordedCashOutDescription,
+            false,
+            voidTxEntryId,
+            'refund'
+          );
+        } catch {}
+      } else {
+        try {
+          const localDrawer = StorageService.getCashDrawer();
+          const staleLocalSaleTx = (localDrawer.transactions || []).find(t => t.id === saleTxEntryId);
+          if (staleLocalSaleTx && staleLocalSaleTx.type === 'in') {
+            const amt = Math.round(Number(staleLocalSaleTx.amount || 0));
+            const updatedDrawer: CashDrawerRecord = {
+              ...localDrawer,
+              cashSales: Math.max(0, Math.round((localDrawer.cashSales || 0) - amt)),
+              totalCashIn: Math.max(0, Math.round((localDrawer.totalCashIn || 0) - amt)),
+              expectedInDrawer: Math.round((localDrawer.expectedInDrawer || 0) - amt),
+              transactions: (localDrawer.transactions || []).filter(t => t.id !== saleTxEntryId),
+            };
+            StorageService.saveCashDrawer(updatedDrawer, false);
+          }
+        } catch {}
+      }
+
+      this.updateStatus({ lastSyncedAt: new Date(), error: null });
+      return { success: true, cashRefundRecorded };
     } catch (err: any) {
-      return { success: false, error: err?.message || 'Failed to void offline sale conflict.' };
+      console.error('[FirestoreSync] voidOfflineSaleConflict failed:', err);
+      return {
+        success: false,
+        error: err?.message || 'Failed to void offline sale conflict in Firestore. Local record was preserved.',
+      };
     }
   }
 

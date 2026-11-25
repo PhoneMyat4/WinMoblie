@@ -39,6 +39,7 @@ import { Sale, ShopSettings, PaymentMethod } from '../../types';
 import { formatCurrency, formatDateTime, getPaymentMethodInfo, getCategoryLabel } from '../../utils/formatters';
 import { canonicalCategory } from '../../data/categoryTaxonomy';
 import { exportReportToPdf } from '../../utils/pdfExportUtils';
+import { resolveSaleItemUnitCost } from '../../utils/reportUtils';
 import { SortableHeader, useTableSort } from '../common/SortableHeader';
 
 interface DailySaleReportProps {
@@ -202,7 +203,7 @@ export const DailySaleReport: React.FC<DailySaleReportProps> = ({
       // Items & category analysis
       sale.items.forEach((item) => {
         totalUnitsSold += item.quantity;
-        const itemCost = item.costPrice ? item.costPrice * item.quantity : 0;
+        const itemCost = resolveSaleItemUnitCost(item) * item.quantity;
         totalCogs += itemCost;
 
         const catKey = canonicalCategory(item.category);

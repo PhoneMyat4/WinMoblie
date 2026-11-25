@@ -1,5 +1,40 @@
-import { Sale, Product, Customer, ProductCategory, PaymentMethod } from '../types';
+import { Sale, SaleItem, Product, Customer, ProductCategory, PaymentMethod } from '../types';
 import { canonicalCategory } from '../data/categoryTaxonomy';
+
+/**
+ * Resolves the historical unit cost of a SaleItem without clobbering valid 0 Ks
+ * cost snapshots (e.g., supplier bonus stock or zero-cost promo items) with live
+ * catalog costs.
+ *
+ * Only falls back to `fallbackCatalogCost` when `item.costPrice` is genuinely
+ * missing/unset (undefined, null, empty, NaN, or negative) on legacy records.
+ */
+export function resolveSaleItemUnitCost(
+  item: Pick<SaleItem, 'costPrice' | 'isFoc' | 'focType'>,
+  fallbackCatalogCost = 0
+): number {
+  // Double-deduction guard: shop-funded FOC items expensed at purchase time have 0 COGS at sale
+  if (item.isFoc && item.focType === 'shop_funded_expensed') {
+    return 0;
+  }
+
+  // Trust any valid finite non-negative recorded snapshot, explicitly preserving 0 Ks
+  if (typeof item.costPrice === 'number' && Number.isFinite(item.costPrice) && item.costPrice >= 0) {
+    return item.costPrice;
+  }
+
+  // Handle numeric strings that may exist in legacy serialized records
+  if (item.costPrice !== undefined && item.costPrice !== null && (item.costPrice as unknown) !== '') {
+    const parsed = Number(item.costPrice);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      return parsed;
+    }
+  }
+
+  return typeof fallbackCatalogCost === 'number' && Number.isFinite(fallbackCatalogCost) && fallbackCatalogCost >= 0
+    ? fallbackCatalogCost
+    : 0;
+}
 
 export type TimeframePreset = 
   | 'today'
@@ -167,6 +202,9 @@ export function computeMostSoldItems(
     orderCount: number;
   }>();
 
+  const prodMap = new Map<string, Product>();
+  products.forEach(p => prodMap.set(p.id, p));
+
   sales.forEach((sale) => {
     // Only completed sales count for best sellers (or reduce for refunds)
     if (sale.status === 'completed') {
@@ -179,7 +217,8 @@ export function computeMostSoldItems(
         const key = item.productId || item.name;
         const existing = itemMap.get(key);
         const rev = item.finalPrice || (item.unitPrice * item.quantity - item.discount);
-        const cost = (item.costPrice || 0) * item.quantity;
+        const fallbackCost = prodMap.get(item.productId)?.costPrice ?? 0;
+        const cost = resolveSaleItemUnitCost(item, fallbackCost) * item.quantity;
 
         if (existing) {
           existing.unitsSold += item.quantity;
@@ -203,8 +242,6 @@ export function computeMostSoldItems(
   });
 
   const results: SoldItemAggregate[] = [];
-  const prodMap = new Map<string, Product>();
-  products.forEach(p => prodMap.set(p.id, p));
 
   itemMap.forEach((val) => {
     const matchedProduct = prodMap.get(val.productId) || products.find(p => p.name.toLowerCase() === val.name.toLowerCase());

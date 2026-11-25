@@ -9,6 +9,7 @@ import {
   DamageLog
 } from '../types';
 import { StorageService } from './storage';
+import { resolveSaleItemUnitCost } from './reportUtils';
 
 /**
  * Aggregates all chronological events for a specific product across sales,
@@ -71,7 +72,7 @@ export function getProductHistoryTimeline(
           details: `Sold ${item.quantity} unit(s) at ${item.unitPrice.toLocaleString()} Ks (Final Line Total: ${item.finalPrice.toLocaleString()} Ks). Payment: ${(sale.paymentMethod || 'cash').toUpperCase()}${hasRefund ? ` (${item.refundedQuantity} unit returned)` : ''}.`,
           quantityChange: -item.quantity,
           sellingPrice: item.unitPrice,
-          unitCost: item.costPrice,
+          unitCost: resolveSaleItemUnitCost(item, product.costPrice ?? 0),
           referenceDoc: sale.invoiceNumber,
           performedBy: sale.soldBy || 'Cashier',
           imeiAffected: item.imei ? [item.imei] : undefined,
@@ -383,7 +384,7 @@ export function getAllInventoryHistoryTimeline(
         details: `Sold ${item.quantity} unit(s) at ${item.unitPrice.toLocaleString()} Ks to ${sale.customerName || 'Walk-in Customer'} (Inv #${sale.invoiceNumber}). Payment: ${(sale.paymentMethod || 'cash').toUpperCase()}${hasRefund ? ` (${item.refundedQuantity} unit returned)` : ''}.`,
         quantityChange: -item.quantity,
         sellingPrice: item.unitPrice,
-        unitCost: item.costPrice || prod?.costPrice,
+        unitCost: resolveSaleItemUnitCost(item, prod?.costPrice ?? 0),
         referenceDoc: sale.invoiceNumber,
         performedBy: sale.soldBy || 'Cashier',
         imeiAffected: item.imei ? [item.imei] : undefined,

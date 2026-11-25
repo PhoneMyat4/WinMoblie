@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { 
   Building2, 
   Store, 
@@ -99,6 +99,10 @@ export const BranchManager: React.FC<BranchManagerProps> = ({
   const [transferToPrint, setTransferToPrint] = useState<StockTransfer | null>(null);
   const [rejectionModalTransfer, setRejectionModalTransfer] = useState<StockTransfer | null>(null);
   const [rejectionReason, setRejectionReason] = useState('');
+  const [isRejecting, setIsRejecting] = useState(false);
+  const [rejectError, setRejectError] = useState<string | null>(null);
+  const [approvingTransferId, setApprovingTransferId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   // Matrix inline edit state
   const [editingMatrixEntry, setEditingMatrixEntry] = useState<{ productId: string; locationId: string; minThreshold: number; localPrice?: number } | null>(null);
@@ -190,34 +194,55 @@ export const BranchManager: React.FC<BranchManagerProps> = ({
   // -------------------------------------------------------------------------
 
   const handleApprove = async (transfer: StockTransfer) => {
+    if (approvingTransferId) return;
     if (!window.confirm(`Approve transfer request ${transfer.transferNumber}? Origin warehouse can then dispatch goods.`)) return;
+    setActionError(null);
+    setApprovingTransferId(transfer.id);
     try {
       const staffInfo = {
         staffId: currentStaffUser?.id || 'staff_owner',
         name: currentStaffUser?.name || settings.currentStaffName || 'Store Manager',
       };
-      const updated = StorageService.approveStockTransfer(transfer.id, staffInfo);
-      await firestoreSync.syncStockTransfer(updated);
+      const res = await firestoreSync.executeAtomicTransferApprove(transfer.id, staffInfo);
+      if (!res.success) {
+        setActionError(res.error || 'Failed to approve transfer in Cloud.');
+        return;
+      }
       reloadData();
     } catch (err: any) {
-      alert(`Approval failed: ${err.message}`);
+      setActionError(err?.message || 'Approval failed.');
+    } finally {
+      setApprovingTransferId(null);
     }
   };
 
   const handleRejectConfirm = async () => {
-    if (!rejectionModalTransfer) return;
+    if (!rejectionModalTransfer || isRejecting) return;
+    setRejectError(null);
+    setActionError(null);
+    setIsRejecting(true);
     try {
       const staffInfo = {
         staffId: currentStaffUser?.id || 'staff_owner',
         name: currentStaffUser?.name || settings.currentStaffName || 'Store Manager',
       };
-      const updated = StorageService.rejectStockTransfer(rejectionModalTransfer.id, staffInfo, rejectionReason || 'Declined by warehouse manager');
-      await firestoreSync.executeAtomicTransferReject(updated);
+      const res = await firestoreSync.executeAtomicTransferReject(
+        rejectionModalTransfer.id,
+        staffInfo,
+        rejectionReason || 'Declined by warehouse manager'
+      );
+      if (!res.success) {
+        setRejectError(res.error || 'Failed to reject transfer in Cloud.');
+        return;
+      }
       setRejectionModalTransfer(null);
       setRejectionReason('');
+      setRejectError(null);
       reloadData();
     } catch (err: any) {
-      alert(`Rejection failed: ${err.message}`);
+      setRejectError(err?.message || 'Rejection failed.');
+    } finally {
+      setIsRejecting(false);
     }
   };
 
@@ -337,6 +362,27 @@ export const BranchManager: React.FC<BranchManagerProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Inline Cloud Transfer Error Banner */}
+      {actionError && (
+        <div className="p-4 bg-rose-50 border border-rose-200 rounded-2xl flex items-start justify-between gap-3 shadow-2xs">
+          <div className="flex items-start gap-2.5 text-rose-800 text-xs">
+            <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold">Cloud Transfer Action Blocked</p>
+              <p className="mt-0.5 text-rose-700 leading-relaxed">{actionError}</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="text-rose-500 hover:text-rose-700 p-1 rounded-lg cursor-pointer"
+            aria-label="Dismiss error"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* Network Overview Stats */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 sm:gap-4">
@@ -1121,20 +1167,31 @@ export const BranchManager: React.FC<BranchManagerProps> = ({
                 className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:bg-white"
               />
             </div>
+            {rejectError && (
+              <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl flex items-start gap-2 text-rose-800 text-xs">
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                <span>{rejectError}</span>
+              </div>
+            )}
             <div className="flex items-center justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setRejectionModalTransfer(null)}
-                className="px-3.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl cursor-pointer"
+                disabled={isRejecting}
+                onClick={() => {
+                  setRejectionModalTransfer(null);
+                  setRejectError(null);
+                }}
+                className="px-3.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl cursor-pointer disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
                 type="button"
+                disabled={isRejecting}
                 onClick={handleRejectConfirm}
-                className="px-4 py-1.5 bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold rounded-xl cursor-pointer"
+                className="px-4 py-1.5 bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold rounded-xl cursor-pointer disabled:opacity-50"
               >
-                Confirm Rejection
+                {isRejecting ? 'Syncing to Cloud...' : 'Confirm Rejection'}
               </button>
             </div>
           </div>
@@ -1365,6 +1422,17 @@ const NewTransferRequestModal: React.FC<NewTransferRequestModalProps> = ({
   const [productSearch, setProductSearch] = useState('');
   const [notes, setNotes] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+
+  // Sticky transfer identity generated once per modal session so retries after network timeout hit Cloud idempotency
+  const stickyTransferMetaRef = useRef<{ id: string; transferNumber: string } | null>(null);
+  if (!stickyTransferMetaRef.current) {
+    const randNum = Math.floor(1000 + Math.random() * 9000);
+    stickyTransferMetaRef.current = {
+      id: `trf_${Date.now()}_${randNum}`,
+      transferNumber: `TRF-${new Date().getFullYear()}-${randNum}`,
+    };
+  }
 
   // Available products at origin
   const originBranchStock = useMemo(() => {
@@ -1391,6 +1459,7 @@ const NewTransferRequestModal: React.FC<NewTransferRequestModalProps> = ({
     if (selectedItems.some(i => i.productId === productId)) return;
     setSelectedItems(prev => [...prev, { productId, requestedQty: 1 }]);
     setProductSearch('');
+    setSubmitError(null);
   };
 
   const handleUpdateQty = (productId: string, qty: number) => {
@@ -1403,33 +1472,77 @@ const NewTransferRequestModal: React.FC<NewTransferRequestModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
+    setSubmitError(null);
+
     if (fromLocId === toLocId) {
-      alert('Origin and Destination locations must be different.');
+      setSubmitError('Origin and Destination locations must be different.');
       return;
     }
     if (selectedItems.length === 0) {
-      alert('Please add at least one product to transfer.');
+      setSubmitError('Please add at least one product to transfer.');
+      return;
+    }
+
+    const fromLoc = locations.find(l => l.id === fromLocId);
+    const toLoc = locations.find(l => l.id === toLocId);
+    if (!fromLoc || !toLoc) {
+      setSubmitError('Please select valid Origin and Destination branches.');
       return;
     }
 
     setIsSubmitting(true);
     try {
-      const payload = {
-        fromLocationId: fromLocId,
-        toLocationId: toLocId,
-        items: selectedItems,
+      const dateStr = new Date().toISOString();
+      const transferItems: StockTransferItem[] = selectedItems.map(item => {
+        const prod = products.find(p => p.id === item.productId);
+        return {
+          productId: item.productId,
+          productName: prod?.name || 'Mobile Device',
+          brand: prod?.brand || 'Brand',
+          model: prod?.model || 'Model',
+          sku: prod?.sku || 'SKU',
+          requestedQty: item.requestedQty,
+          dispatchedQty: 0,
+          receivedQty: 0,
+          imeiList: [],
+          receivedImeiList: [],
+          discrepancyQty: 0,
+        };
+      });
+
+      const newTransfer: StockTransfer = {
+        id: stickyTransferMetaRef.current!.id,
+        transferNumber: stickyTransferMetaRef.current!.transferNumber,
+        fromLocationId: fromLoc.id,
+        fromLocationName: fromLoc.name,
+        toLocationId: toLoc.id,
+        toLocationName: toLoc.name,
+        status: 'requested',
+        items: transferItems,
+        totalRequestedQty: transferItems.reduce((sum, i) => sum + i.requestedQty, 0),
+        totalDispatchedQty: 0,
+        totalReceivedQty: 0,
         requestedBy: {
           staffId: currentStaffUser?.id || 'staff_admin',
           name: currentStaffUser?.name || settings.currentStaffName || 'Requester',
+          date: dateStr,
         },
-        notes,
+        notes: notes || '',
+        createdAt: dateStr,
+        updatedAt: dateStr,
       };
 
-      const newTransfer = StorageService.createStockTransfer(payload);
-      await firestoreSync.executeAtomicTransferRequest(newTransfer);
+      const res = await firestoreSync.executeAtomicTransferRequest(newTransfer);
+      if (!res.success) {
+        setSubmitError(res.error || 'Failed to create stock transfer request in Cloud.');
+        return;
+      }
+
+      stickyTransferMetaRef.current = null;
       onSuccess();
     } catch (err: any) {
-      alert(`Transfer request creation failed: ${err.message}`);
+      setSubmitError(err?.message || 'Transfer request creation failed.');
     } finally {
       setIsSubmitting(false);
     }
@@ -1578,11 +1691,19 @@ const NewTransferRequestModal: React.FC<NewTransferRequestModalProps> = ({
             />
           </div>
 
+          {submitError && (
+            <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl flex items-start gap-2 text-rose-800 text-xs">
+              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <span>{submitError}</span>
+            </div>
+          )}
+
           <div className="pt-3 border-t border-slate-200 flex items-center justify-end gap-2 shrink-0">
             <button
               type="button"
+              disabled={isSubmitting}
               onClick={onClose}
-              className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl cursor-pointer"
+              className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl cursor-pointer disabled:opacity-50"
             >
               Cancel
             </button>
@@ -1591,7 +1712,7 @@ const NewTransferRequestModal: React.FC<NewTransferRequestModalProps> = ({
               disabled={isSubmitting}
               className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl cursor-pointer shadow-xs disabled:opacity-50"
             >
-              {isSubmitting ? 'Creating...' : 'Submit Transfer Request'}
+              {isSubmitting ? 'Syncing to Cloud...' : 'Submit Transfer Request'}
             </button>
           </div>
         </form>
@@ -1627,23 +1748,36 @@ const DispatchTransferModal: React.FC<DispatchTransferModalProps> = ({
     imeiList: i.imeiList || [],
   })));
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
   const handleToggleImei = (productId: string, imei: string) => {
+    setSubmitError(null);
     setDispatchedItems(prev => prev.map(item => {
       if (item.productId !== productId) return item;
       const currentList = item.imeiList || [];
-      const nextList = currentList.includes(imei)
-        ? currentList.filter(x => x !== imei)
-        : [...currentList, imei];
+      if (currentList.includes(imei)) {
+        const nextList = currentList.filter(x => x !== imei);
+        return {
+          ...item,
+          imeiList: nextList,
+          dispatchedQty: nextList.length > 0 ? nextList.length : Math.min(item.requestedQty, item.dispatchedQty),
+        };
+      }
+      if (currentList.length >= item.requestedQty) {
+        return item;
+      }
+      const nextList = [...currentList, imei];
       return {
         ...item,
         imeiList: nextList,
-        dispatchedQty: nextList.length > 0 ? nextList.length : item.dispatchedQty,
+        dispatchedQty: nextList.length,
       };
     }));
   };
 
   const handleConfirmDispatch = async () => {
+    if (isSubmitting) return;
+    setSubmitError(null);
     setIsSubmitting(true);
     try {
       const staffInfo = {
@@ -1651,25 +1785,24 @@ const DispatchTransferModal: React.FC<DispatchTransferModalProps> = ({
         name: currentStaffUser?.name || settings.currentStaffName || 'Warehouse Dispatcher',
       };
 
-      const dateStr = new Date().toISOString();
-      const updatedTransfer: StockTransfer = {
-        ...transfer,
-        status: 'dispatched',
-        items: dispatchedItems,
-        totalDispatchedQty: dispatchedItems.reduce((s, i) => s + i.dispatchedQty, 0),
-        dispatchedBy: { ...staffInfo, date: dateStr },
-        dispatchedAt: dateStr,
-        updatedAt: dateStr,
-      };
-
-      // Atomic local update
-      StorageService.saveStockTransfer(updatedTransfer);
-      // Atomic Cloud Sync: decrements origin onHandStock, releases reservedStock, sets serial devices to 'in_transit'
-      await firestoreSync.executeAtomicTransferDispatch(updatedTransfer);
+      // Cloud-First Atomic Dispatch: validates live Cloud status, origin stock, & IMEI ownership before writing
+      const res = await firestoreSync.executeAtomicTransferDispatch(
+        transfer.id,
+        staffInfo,
+        dispatchedItems.map(i => ({
+          productId: i.productId,
+          dispatchedQty: i.dispatchedQty,
+          imeiList: i.imeiList || [],
+        }))
+      );
+      if (!res.success) {
+        setSubmitError(res.error || 'Failed to dispatch goods in Cloud.');
+        return;
+      }
 
       onSuccess();
     } catch (err: any) {
-      alert(`Dispatch failed: ${err.message}`);
+      setSubmitError(err?.message || 'Dispatch failed.');
     } finally {
       setIsSubmitting(false);
     }
@@ -1683,7 +1816,7 @@ const DispatchTransferModal: React.FC<DispatchTransferModalProps> = ({
             <Truck className="w-5 h-5 text-blue-300" />
             <span className="font-bold text-sm">Dispatch Goods: {transfer.transferNumber}</span>
           </div>
-          <button type="button" onClick={onClose} className="p-1 text-slate-400 hover:text-white rounded-lg">
+          <button type="button" disabled={isSubmitting} onClick={onClose} className="p-1 text-slate-400 hover:text-white rounded-lg disabled:opacity-50">
             <X className="w-5 h-5" />
           </button>
         </div>
@@ -1709,11 +1842,17 @@ const DispatchTransferModal: React.FC<DispatchTransferModalProps> = ({
                       <span className="text-xs font-bold text-slate-700">Dispatched Qty:</span>
                       <input
                         type="number"
-                        min="1"
+                        min="0"
+                        max={item.requestedQty}
                         value={item.dispatchedQty}
                         onChange={(e) => {
-                          const val = parseInt(e.target.value) || 1;
-                          setDispatchedItems(prev => prev.map(x => x.productId === item.productId ? { ...x, dispatchedQty: val } : x));
+                          const raw = parseInt(e.target.value, 10);
+                          const val = Number.isNaN(raw) ? 0 : Math.max(0, Math.min(item.requestedQty, raw));
+                          setDispatchedItems(prev => prev.map(x => {
+                            if (x.productId !== item.productId) return x;
+                            const trimmedImeis = (x.imeiList || []).slice(0, val);
+                            return { ...x, dispatchedQty: val, imeiList: trimmedImeis };
+                          }));
                         }}
                         className="w-16 p-1 bg-white border border-slate-200 rounded-lg text-xs font-bold text-center"
                       />
@@ -1724,7 +1863,7 @@ const DispatchTransferModal: React.FC<DispatchTransferModalProps> = ({
                   {availableImeis.length > 0 && (
                     <div className="pt-2 border-t border-slate-200">
                       <p className="text-[10px] font-bold uppercase text-slate-400 mb-1">
-                        Select Physical Serial Units (IMEIs):
+                        Select Physical Serial Units (IMEIs — up to {item.requestedQty}):
                       </p>
                       <div className="flex flex-wrap gap-1.5 max-h-32 overflow-y-auto">
                         {availableImeis.map((im) => {
@@ -1753,11 +1892,24 @@ const DispatchTransferModal: React.FC<DispatchTransferModalProps> = ({
           </div>
         </div>
 
+        {submitError && (
+          <div className="px-5 py-3 bg-rose-50 border-t border-rose-200 flex items-start justify-between gap-3">
+            <div className="flex items-start gap-2 text-rose-800 text-xs">
+              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <span>{submitError}</span>
+            </div>
+            <button type="button" onClick={() => setSubmitError(null)} className="text-rose-500 hover:text-rose-700 p-0.5 cursor-pointer">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
         <div className="p-4 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2 shrink-0">
           <button
             type="button"
+            disabled={isSubmitting}
             onClick={onClose}
-            className="px-4 py-2 bg-slate-200 hover:bg-slate-300 text-slate-800 text-xs font-bold rounded-xl cursor-pointer"
+            className="px-4 py-2 bg-slate-200 hover:bg-slate-300 text-slate-800 text-xs font-bold rounded-xl cursor-pointer disabled:opacity-50"
           >
             Cancel
           </button>
@@ -1767,7 +1919,7 @@ const DispatchTransferModal: React.FC<DispatchTransferModalProps> = ({
             onClick={handleConfirmDispatch}
             className="px-5 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-xl cursor-pointer shadow-xs disabled:opacity-50"
           >
-            {isSubmitting ? 'Dispatching...' : 'Mark Dispatched & In-Transit'}
+            {isSubmitting ? 'Syncing to Cloud...' : 'Mark Dispatched & In-Transit'}
           </button>
         </div>
       </div>
@@ -1799,24 +1951,57 @@ const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
   const [receivedItems, setReceivedItems] = useState<StockTransferItem[]>(transfer.items.map(i => ({
     ...i,
     receivedQty: i.dispatchedQty,
-    receivedImeiList: i.imeiList || [],
+    receivedImeiList: i.imeiList ? [...i.imeiList] : [],
     discrepancyQty: 0,
   })));
   const [discrepancyReason, setDiscrepancyReason] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
   const hasAnyDiscrepancy = receivedItems.some(i => (i.dispatchedQty - i.receivedQty) > 0);
 
   const handleUpdateReceivedQty = (productId: string, val: number) => {
+    setSubmitError(null);
     setReceivedItems(prev => prev.map(item => {
       if (item.productId !== productId) return item;
-      const rec = Math.max(0, val);
+      const rec = Math.max(0, Math.min(item.dispatchedQty, Number.isNaN(val) ? 0 : val));
       const disc = Math.max(0, item.dispatchedQty - rec);
-      return { ...item, receivedQty: rec, discrepancyQty: disc };
+      const dispatchedImeis = item.imeiList || [];
+      let nextVerifiedImeis = item.receivedImeiList || [];
+      if (dispatchedImeis.length > 0) {
+        if (nextVerifiedImeis.length > rec) {
+          nextVerifiedImeis = nextVerifiedImeis.slice(0, rec);
+        } else if (nextVerifiedImeis.length < rec) {
+          const currentSet = new Set(nextVerifiedImeis);
+          const toAdd = dispatchedImeis.filter(im => !currentSet.has(im)).slice(0, rec - nextVerifiedImeis.length);
+          nextVerifiedImeis = [...nextVerifiedImeis, ...toAdd];
+        }
+      }
+      return { ...item, receivedQty: rec, receivedImeiList: nextVerifiedImeis, discrepancyQty: disc };
+    }));
+  };
+
+  const handleToggleReceivedImei = (productId: string, imei: string) => {
+    setSubmitError(null);
+    setReceivedItems(prev => prev.map(item => {
+      if (item.productId !== productId) return item;
+      const currentVerified = item.receivedImeiList || [];
+      const nextVerified = currentVerified.includes(imei)
+        ? currentVerified.filter(im => im !== imei)
+        : [...currentVerified, imei];
+      const rec = Math.min(item.dispatchedQty, nextVerified.length);
+      return {
+        ...item,
+        receivedImeiList: nextVerified,
+        receivedQty: rec,
+        discrepancyQty: Math.max(0, item.dispatchedQty - rec),
+      };
     }));
   };
 
   const handleConfirmReceipt = async () => {
+    if (isSubmitting) return;
+    setSubmitError(null);
     setIsSubmitting(true);
     try {
       const staffInfo = {
@@ -1824,20 +2009,26 @@ const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
         name: currentStaffUser?.name || settings.currentStaffName || 'Branch Receiver',
       };
 
-      // StorageService processes atomic local receipt & auto-creates DamageLog if shrinkage occurred
-      const result = StorageService.receiveStockTransfer(
+      // Cloud-First Atomic Receipt: verifies live Cloud status === 'dispatched', credits destination stock,
+      // relocates verified IMEIs, quarantines missing units & writes all DamageLogs atomically
+      const res = await firestoreSync.executeAtomicTransferReceive(
         transfer.id,
         staffInfo,
-        receivedItems,
+        receivedItems.map(item => ({
+          productId: item.productId,
+          receivedQty: item.receivedQty,
+          verifiedImeis: item.imeiList && item.imeiList.length > 0 ? (item.receivedImeiList || []) : undefined,
+        })),
         discrepancyReason
       );
-
-      // Cloud atomic update
-      await firestoreSync.executeAtomicTransferReceive(result.transfer, result.damageLogCreated);
+      if (!res.success) {
+        setSubmitError(res.error || 'Failed to receive stock transfer in Cloud.');
+        return;
+      }
 
       onSuccess();
     } catch (err: any) {
-      alert(`Receipt processing failed: ${err.message}`);
+      setSubmitError(err?.message || 'Receipt processing failed.');
     } finally {
       setIsSubmitting(false);
     }
@@ -1851,19 +2042,20 @@ const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
             <CheckCircle className="w-5 h-5 text-emerald-400" />
             <span className="font-bold text-sm">Physical Inspection & Receipt: {transfer.transferNumber}</span>
           </div>
-          <button type="button" onClick={onClose} className="p-1 text-slate-400 hover:text-white rounded-lg">
+          <button type="button" disabled={isSubmitting} onClick={onClose} className="p-1 text-slate-400 hover:text-white rounded-lg disabled:opacity-50">
             <X className="w-5 h-5" />
           </button>
         </div>
 
         <div className="p-5 overflow-y-auto space-y-4 flex-1">
           <p className="text-xs text-slate-600">
-            Verify actual counted units arriving at <strong>{transfer.toLocationName}</strong>. If fewer items arrived than were dispatched, indicate the reason below for automated transit damage/shrinkage logging.
+            Verify actual counted units arriving at <strong>{transfer.toLocationName}</strong>. If fewer items arrived than were dispatched, uncheck any missing IMEIs and indicate the reason below for automated transit damage/shrinkage logging.
           </p>
 
           <div className="space-y-3">
             {receivedItems.map((item) => {
               const diff = item.dispatchedQty - item.receivedQty;
+              const dispatchedImeis = item.imeiList || [];
 
               return (
                 <div key={item.productId} className="p-3.5 bg-slate-50 rounded-2xl border border-slate-200 space-y-2">
@@ -1880,13 +2072,41 @@ const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
                         min="0"
                         max={item.dispatchedQty}
                         value={item.receivedQty}
-                        onChange={(e) => handleUpdateReceivedQty(item.productId, parseInt(e.target.value) || 0)}
+                        onChange={(e) => handleUpdateReceivedQty(item.productId, parseInt(e.target.value, 10) || 0)}
                         className={`w-16 p-1 bg-white border rounded-lg text-xs font-bold text-center ${
                           diff > 0 ? 'border-rose-400 text-rose-700 bg-rose-50' : 'border-slate-200 text-slate-900'
                         }`}
                       />
                     </div>
                   </div>
+
+                  {/* Serialized IMEI Verification Checklist */}
+                  {dispatchedImeis.length > 0 && (
+                    <div className="pt-2 border-t border-slate-200">
+                      <p className="text-[10px] font-bold uppercase text-slate-400 mb-1.5">
+                        Verify Arrived Serial IMEIs ({(item.receivedImeiList || []).length}/{dispatchedImeis.length} arrived — uncheck missing units):
+                      </p>
+                      <div className="flex flex-wrap gap-1.5 max-h-32 overflow-y-auto">
+                        {dispatchedImeis.map((im) => {
+                          const isVerified = (item.receivedImeiList || []).includes(im);
+                          return (
+                            <button
+                              key={im}
+                              type="button"
+                              onClick={() => handleToggleReceivedImei(item.productId, im)}
+                              className={`px-2 py-1 rounded text-[10px] font-mono font-bold transition-colors cursor-pointer ${
+                                isVerified
+                                  ? 'bg-emerald-600 text-white'
+                                  : 'bg-rose-50 border border-rose-300 text-rose-700 line-through'
+                              }`}
+                            >
+                              {im}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
 
                   {diff > 0 && (
                     <div className="text-[11px] font-bold text-rose-600 flex items-center gap-1">
@@ -1920,11 +2140,24 @@ const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
           )}
         </div>
 
+        {submitError && (
+          <div className="px-5 py-3 bg-rose-50 border-t border-rose-200 flex items-start justify-between gap-3">
+            <div className="flex items-start gap-2 text-rose-800 text-xs">
+              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <span>{submitError}</span>
+            </div>
+            <button type="button" onClick={() => setSubmitError(null)} className="text-rose-500 hover:text-rose-700 p-0.5 cursor-pointer">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
         <div className="p-4 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2 shrink-0">
           <button
             type="button"
+            disabled={isSubmitting}
             onClick={onClose}
-            className="px-4 py-2 bg-slate-200 hover:bg-slate-300 text-slate-800 text-xs font-bold rounded-xl cursor-pointer"
+            className="px-4 py-2 bg-slate-200 hover:bg-slate-300 text-slate-800 text-xs font-bold rounded-xl cursor-pointer disabled:opacity-50"
           >
             Cancel
           </button>
@@ -1934,7 +2167,7 @@ const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
             onClick={handleConfirmReceipt}
             className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl cursor-pointer shadow-xs disabled:opacity-50"
           >
-            {isSubmitting ? 'Receiving...' : 'Confirm Receipt & Settle Stock'}
+            {isSubmitting ? 'Syncing to Cloud...' : 'Confirm Receipt & Settle Stock'}
           </button>
         </div>
       </div>

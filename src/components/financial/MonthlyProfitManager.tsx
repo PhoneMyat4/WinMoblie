@@ -72,6 +72,7 @@ import { StorageService } from '../../utils/storage';
 import { calculateRunningCapital, calculateCapitalMatchNetProfit } from '../../utils/capitalUtils';
 import { CapitalReconciliationView } from './CapitalReconciliationView';
 import { useFinancialPrivacy, PrivacyToggleButton } from '../../utils/useFinancialPrivacy';
+import { resolveSaleItemUnitCost } from '../../utils/reportUtils';
 
 export interface MonthlyProfitManagerProps {
   sales: Sale[];
@@ -246,7 +247,7 @@ export const MonthlyProfitManager: React.FC<MonthlyProfitManagerProps> = ({
       sale.items.forEach(item => {
         const qty = item.quantity || 1;
         totalUnits += qty;
-        const unitCost = item.costPrice > 0 ? item.costPrice : (productCostMap.get(item.productId) || 0);
+        const unitCost = resolveSaleItemUnitCost(item, productCostMap.get(item.productId) || 0);
         totalCogs += unitCost * qty;
       });
     });
@@ -466,7 +467,7 @@ export const MonthlyProfitManager: React.FC<MonthlyProfitManagerProps> = ({
         dayRev += s.grandTotal || 0;
         s.items.forEach(item => {
           const qty = item.quantity || 1;
-          const unitCost = item.costPrice > 0 ? item.costPrice : (productCostMap.get(item.productId) || 0);
+          const unitCost = resolveSaleItemUnitCost(item, productCostMap.get(item.productId) || 0);
           dayCogs += unitCost * qty;
         });
       });
@@ -513,7 +514,7 @@ export const MonthlyProfitManager: React.FC<MonthlyProfitManagerProps> = ({
         const lineRev = item.finalPrice !== undefined 
           ? item.finalPrice 
           : (item.unitPrice * qty - (item.discount || 0));
-        const unitCost = item.costPrice > 0 ? item.costPrice : (productCostMap.get(item.productId) || 0);
+        const unitCost = resolveSaleItemUnitCost(item, productCostMap.get(item.productId) || 0);
         const lineCogs = unitCost * qty;
         const lineGp = lineRev - lineCogs;
 
@@ -613,7 +614,7 @@ export const MonthlyProfitManager: React.FC<MonthlyProfitManagerProps> = ({
       sale.items.forEach(item => {
         const qty = item.quantity || 1;
         record.unitsSold += qty;
-        const unitCost = item.costPrice > 0 ? item.costPrice : (productCostMap.get(item.productId) || 0);
+        const unitCost = resolveSaleItemUnitCost(item, productCostMap.get(item.productId) || 0);
         const itemRev = item.finalPrice !== undefined 
           ? item.finalPrice 
           : (item.unitPrice * qty - (item.discount || 0));

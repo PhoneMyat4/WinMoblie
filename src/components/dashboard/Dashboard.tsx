@@ -38,6 +38,7 @@ import { AppLink } from '../common/AppLink';
 import { CashPoolTransferModal } from '../financial/CashPoolTransferModal';
 import { useFinancialPrivacy, PrivacyToggleButton } from '../../utils/useFinancialPrivacy';
 import { useLanguage } from '../../context/LanguageContext';
+import { resolveSaleItemUnitCost } from '../../utils/reportUtils';
 
 interface DashboardProps {
   products: Product[];
@@ -79,8 +80,12 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const todayRevenue = todaySales.reduce((acc, s) => acc + s.grandTotal, 0);
   
   // Gross profit calculation
+  const productCostMap = new Map(products.map(p => [p.id, p.costPrice || 0]));
   const todayCost = todaySales.reduce((acc, s) => {
-    const saleCost = s.items.reduce((itemAcc, item) => itemAcc + ((item.costPrice || 0) * item.quantity), 0);
+    const saleCost = s.items.reduce(
+      (itemAcc, item) => itemAcc + (resolveSaleItemUnitCost(item, productCostMap.get(item.productId) ?? 0) * item.quantity),
+      0
+    );
     return acc + saleCost;
   }, 0);
   const todayGrossProfit = Math.max(0, todayRevenue - todayCost);

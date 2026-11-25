@@ -60,7 +60,7 @@ import {
 import { Sale, Product, ShopSettings, PaymentMethod } from '../../types';
 import { formatCurrency, formatDateTime, formatDate, getCategoryLabel, getPaymentMethodInfo } from '../../utils/formatters';
 import { canonicalCategory } from '../../data/categoryTaxonomy';
-import { exportToCsv } from '../../utils/reportUtils';
+import { exportToCsv, resolveSaleItemUnitCost } from '../../utils/reportUtils';
 import { exportReportToPdf } from '../../utils/pdfExportUtils';
 import { SortableHeader, useTableSort } from '../common/SortableHeader';
 
@@ -436,6 +436,9 @@ export const SaleKpiReport: React.FC<SaleKpiReportProps> = ({
       over1m: { label: '1,000,000+ Ks', count: 0, revenue: 0 },
     };
 
+    const catalogProducts = allProducts && allProducts.length > 0 ? allProducts : products;
+    const productCostMap = new Map(catalogProducts.map(p => [p.id, p.costPrice || 0]));
+
     sales.forEach(sale => {
       const isCompleted = sale.status === 'completed';
       const isRefunded = sale.status === 'refunded';
@@ -452,7 +455,7 @@ export const SaleKpiReport: React.FC<SaleKpiReportProps> = ({
         sale.items.forEach(item => {
           const qty = item.quantity || 1;
           totalUnitsSold += qty;
-          const unitCost = item.costPrice || 0;
+          const unitCost = resolveSaleItemUnitCost(item, productCostMap.get(item.productId) ?? 0);
           const lineCost = unitCost * qty;
           saleCogs += lineCost;
 
@@ -634,7 +637,7 @@ export const SaleKpiReport: React.FC<SaleKpiReportProps> = ({
       targetAchievementPct,
       remainingToTarget,
     };
-  }, [sales, salesTarget]);
+  }, [sales, salesTarget, products, allProducts]);
 
   // Complete category performance list with targets, checkable status, and metrics
   const categoryKpiPerformance = useMemo(() => {

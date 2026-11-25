@@ -1015,27 +1015,32 @@ export const PointOfSale: React.FC<PointOfSaleProps> = ({
 
     const invoiceNumber = StorageService.generateNextInvoiceNumber(settings.invoicePrefix);
 
-    const saleItems = cart.map(item => ({
-      productId: item.product.id,
-      name: item.product.name,
-      brand: item.product.brand,
-      category: item.product.category,
-      subCategory: item.product.subCategory,
-      color: item.product.color,
-      ram: item.product.ram,
-      rom: item.product.rom,
-      imei: item.selectedImei,
-      imei2: item.selectedImei2,
-      quantity: item.quantity,
-      unitPrice: item.isFoc ? 0 : (item.customPrice ?? item.product.sellingPrice),
-      costPrice: item.product.costPrice,
-      discount: item.isFoc ? 0 : Math.round(item.discount || 0),
-      finalPrice: item.isFoc ? 0 : Math.round((item.customPrice ?? item.product.sellingPrice) * item.quantity - (item.discount || 0)),
-      warrantyPeriod: item.warrantyPeriod,
-      isFoc: item.isFoc,
-      focReason: item.focReason,
-      originalPrice: item.originalPrice ?? (item.customPrice ?? item.product.sellingPrice),
-    }));
+    const saleItems = cart.map(item => {
+      const parsedCost = Number(item.product.costPrice);
+      const snapshotCostPrice = Number.isFinite(parsedCost) && parsedCost >= 0 ? Math.round(parsedCost) : 0;
+      return {
+        productId: item.product.id,
+        name: item.product.name,
+        brand: item.product.brand,
+        category: item.product.category,
+        subCategory: item.product.subCategory,
+        color: item.product.color,
+        ram: item.product.ram,
+        rom: item.product.rom,
+        imei: item.selectedImei,
+        imei2: item.selectedImei2,
+        quantity: item.quantity,
+        unitPrice: item.isFoc ? 0 : (item.customPrice ?? item.product.sellingPrice),
+        costPrice: snapshotCostPrice,
+        discount: item.isFoc ? 0 : Math.round(item.discount || 0),
+        finalPrice: item.isFoc ? 0 : Math.round((item.customPrice ?? item.product.sellingPrice) * item.quantity - (item.discount || 0)),
+        warrantyPeriod: item.warrantyPeriod,
+        isFoc: item.isFoc,
+        focReason: item.focReason,
+        ...(item.product.focType ? { focType: item.product.focType } : {}),
+        originalPrice: item.originalPrice ?? (item.customPrice ?? item.product.sellingPrice),
+      };
+    });
 
     const newSale: Sale = {
       id: `sale-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,

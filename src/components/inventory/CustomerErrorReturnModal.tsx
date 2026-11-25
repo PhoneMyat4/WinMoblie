@@ -30,6 +30,7 @@ import { StorageService } from '../../utils/storage';
 import { processCustomerDefectiveReturn } from '../../utils/damageManager';
 import { formatCurrency, formatImei } from '../../utils/formatters';
 import { compressImageToBase64 } from '../../utils/imageCompression';
+import { resolveSaleItemUnitCost } from '../../utils/reportUtils';
 
 interface CustomerErrorReturnModalProps {
   isOpen: boolean;
@@ -205,7 +206,7 @@ export const CustomerErrorReturnModal: React.FC<CustomerErrorReturnModalProps> =
           serialOrImei: item.imei,
           imei2: item.imei2,
           unitPrice: item.unitPrice,
-          costPrice: item.costPrice || (liveProd ? liveProd.costPrice : 0),
+          costPrice: resolveSaleItemUnitCost(item, liveProd ? liveProd.costPrice : 0),
           finalPrice: item.finalPrice,
           warrantyPeriod: item.warrantyPeriod || '1 Year Store Warranty',
           currentProduct: liveProd,

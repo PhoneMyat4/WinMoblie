@@ -29,7 +29,7 @@ import {
   Bar 
 } from 'recharts';
 import { Sale, ShopSettings } from '../../types';
-import { exportToCsv } from '../../utils/reportUtils';
+import { exportToCsv, resolveSaleItemUnitCost } from '../../utils/reportUtils';
 import { exportReportToPdf } from '../../utils/pdfExportUtils';
 import { formatCurrency, formatDateTime, getPaymentMethodInfo, formatSalePaymentBreakdown } from '../../utils/formatters';
 import { ColumnVisibilityFilter, ColumnDefinition } from '../common/ColumnVisibilityFilter';
@@ -167,7 +167,7 @@ export const SalesLedgerReport: React.FC<SalesLedgerReportProps> = ({
         grandTotalCompleted += s.grandTotal;
         
         s.items.forEach(item => {
-          totalCostOfGoods += (item.costPrice || 0) * item.quantity;
+          totalCostOfGoods += resolveSaleItemUnitCost(item) * item.quantity;
         });
       } else if (s.status === 'refunded') {
         refundedCount++;
@@ -209,7 +209,7 @@ export const SalesLedgerReport: React.FC<SalesLedgerReportProps> = ({
         const existing = dateMap.get(dayKey) || { date: dayKey, revenue: 0, profit: 0, orders: 0 };
         
         let saleCost = 0;
-        sale.items.forEach(i => saleCost += (i.costPrice || 0) * i.quantity);
+        sale.items.forEach(i => saleCost += resolveSaleItemUnitCost(i) * i.quantity);
 
         existing.revenue += sale.grandTotal;
         existing.profit += (sale.grandTotal - saleCost);

@@ -500,6 +500,7 @@ export interface SaleItem {
   refundedImeis?: string[];
   isFoc?: boolean;
   focReason?: string;
+  focType?: 'supplier_bonus' | 'shop_funded_asset' | 'shop_funded_expensed';
   originalPrice?: number;
 }
 

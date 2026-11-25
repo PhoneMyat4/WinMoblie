@@ -39,7 +39,7 @@ import {
   StaffUser
 } from '../../types';
 import { StorageService } from '../../utils/storage';
-import { TimeframePreset, getDateRangeBounds, filterSalesByTimeframe, exportToCsv } from '../../utils/reportUtils';
+import { TimeframePreset, getDateRangeBounds, filterSalesByTimeframe, exportToCsv, resolveSaleItemUnitCost } from '../../utils/reportUtils';
 import { MostSoldItemsReport } from './MostSoldItemsReport';
 import { StockInventoryReport } from './StockInventoryReport';
 import { SalesLedgerReport } from './SalesLedgerReport';
@@ -444,6 +444,7 @@ export const ReportsManager: React.FC<ReportsManagerProps> = ({
     let completedProfit = 0;
     let completedUnits = 0;
     let completedInvoices = 0;
+    const productCostMap = new Map(products.map(p => [p.id, p.costPrice || 0]));
 
     categoryFilteredSales.forEach((s) => {
       if (s.status === 'completed') {
@@ -452,7 +453,7 @@ export const ReportsManager: React.FC<ReportsManagerProps> = ({
         let cogs = 0;
         s.items.forEach(i => {
           completedUnits += i.quantity;
-          cogs += (i.costPrice || 0) * i.quantity;
+          cogs += resolveSaleItemUnitCost(i, productCostMap.get(i.productId) ?? 0) * i.quantity;
         });
         completedProfit += (s.grandTotal - cogs);
       }
@@ -479,7 +480,7 @@ export const ReportsManager: React.FC<ReportsManagerProps> = ({
       totalStockValuation,
       totalStockUnits,
     };
-  }, [categoryFilteredSales, categoryFilteredProducts]);
+  }, [categoryFilteredSales, categoryFilteredProducts, products]);
 
   const handlePrint = () => {
     window.print();

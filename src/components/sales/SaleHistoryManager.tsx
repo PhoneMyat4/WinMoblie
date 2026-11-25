@@ -81,6 +81,12 @@ export const SaleHistoryManager: React.FC<SaleHistoryManagerProps> = ({
   const [products, setProducts] = useState<Product[]>(() => StorageService.getProducts());
   const [conflictRefreshTick, setConflictRefreshTick] = useState(0);
   const [resolvingConflictId, setResolvingConflictId] = useState<string | null>(null);
+  const [conflictToVoid, setConflictToVoid] = useState<Sale | null>(null);
+  const [voidConflictReason, setVoidConflictReason] = useState('');
+  const [voidCustomerPaidRefunded, setVoidCustomerPaidRefunded] = useState(false);
+  const [voidRefundAmount, setVoidRefundAmount] = useState<string>('0');
+  const [voidRefundMethod, setVoidRefundMethod] = useState<string>('cash');
+  const [voidRefundRef, setVoidRefundRef] = useState('');
   const [isArchiveModalOpen, setIsArchiveModalOpen] = useState(false);
   const [selectedCustomDate, setSelectedCustomDate] = useState<string>(() => {
     return new Date().toISOString().slice(0, 10);
@@ -153,20 +159,59 @@ export const SaleHistoryManager: React.FC<SaleHistoryManagerProps> = ({
     }
   };
 
-  const handleVoidConflict = async (conflictSale: Sale) => {
-    setResolvingConflictId(conflictSale.id);
+  const openVoidConflictModal = (conflictSale: Sale) => {
+    const defaultCollected =
+      conflictSale.paymentMethod === 'credit'
+        ? Math.round(Number(conflictSale.paymentDetails?.downPayment || conflictSale.amountPaid || 0))
+        : Math.round(Number(conflictSale.amountPaid || conflictSale.grandTotal || 0));
+    const defaultMethod =
+      conflictSale.paymentMethod === 'credit'
+        ? conflictSale.paymentDetails?.downPaymentMethod || 'cash'
+        : conflictSale.paymentMethod === 'split'
+          ? 'cash'
+          : conflictSale.paymentMethod || 'cash';
+    setConflictToVoid(conflictSale);
+    setVoidConflictReason('Voided by Manager from Sale Conflicts Review Queue');
+    setVoidCustomerPaidRefunded(false);
+    setVoidRefundAmount(String(defaultCollected));
+    setVoidRefundMethod(defaultMethod);
+    setVoidRefundRef('');
+  };
+
+  const handleConfirmVoidConflict = async () => {
+    if (!conflictToVoid) return;
+    const trimmedReason = voidConflictReason.trim();
+    if (!trimmedReason) {
+      showToast('Please enter a reason for voiding this conflicted offline sale.', 'error');
+      return;
+    }
+    const targetSale = conflictToVoid;
+    setResolvingConflictId(targetSale.id);
     try {
       const resolver = currentUser?.name || settings.currentStaffName || 'Manager';
+      const parsedRefundAmt = Math.max(0, Math.round(Number(voidRefundAmount) || 0));
       const res = await firestoreSync.voidOfflineSaleConflict(
-        conflictSale,
-        'Voided by Manager from Sale Conflicts Review Queue',
-        resolver
+        targetSale,
+        trimmedReason,
+        resolver,
+        {
+          customerPaidAndRefunded: voidCustomerPaidRefunded,
+          refundAmount: voidCustomerPaidRefunded ? parsedRefundAmt : 0,
+          refundMethod: voidRefundMethod,
+          refundReference: voidRefundRef.trim() || undefined,
+        }
       );
       if (res.success) {
-        showToast(`Conflicted offline sale #${conflictSale.invoiceNumber} voided and removed.`, 'success');
+        const refundNote = res.cashRefundRecorded
+          ? ' (Cash refund recorded in Cash Drawer & Shift ledger)'
+          : voidCustomerPaidRefunded && parsedRefundAmt > 0
+            ? ` (Customer refund of ${formatCurrency(parsedRefundAmt, settings.currencySymbol)} logged in Audit Trail)`
+            : '';
+        showToast(`Conflicted offline sale #${targetSale.invoiceNumber} voided in cloud${refundNote}.`, 'success');
+        setConflictToVoid(null);
         setConflictRefreshTick(t => t + 1);
       } else {
-        showToast(res.error || 'Failed to void sale conflict.', 'error');
+        showToast(res.error || 'Failed to void sale conflict in cloud. Record was NOT removed.', 'error');
       }
     } finally {
       setResolvingConflictId(null);
@@ -544,9 +589,9 @@ export const SaleHistoryManager: React.FC<SaleHistoryManagerProps> = ({
                           <button
                             type="button"
                             disabled={isBusy}
-                            onClick={() => handleVoidConflict(conflictSale)}
+                            onClick={() => openVoidConflictModal(conflictSale)}
                             className="px-3.5 py-2 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold cursor-pointer shadow-2xs"
-                            title="Void and remove this conflicted offline sale"
+                            title="Void this conflicted offline sale in Firestore (with optional customer refund logging)"
                           >
                             Void
                           </button>
@@ -1290,6 +1335,137 @@ export const SaleHistoryManager: React.FC<SaleHistoryManagerProps> = ({
             showToast(`FOC Gift issued successfully! Stock updated.`, 'success');
           }}
         />
+      )}
+
+      {/* Void Offline Sale Conflict Confirmation Modal */}
+      {conflictToVoid && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-xs">
+          <div className="bg-white rounded-3xl max-w-lg w-full border border-slate-200 shadow-2xl p-6 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-black text-slate-900 flex items-center gap-2">
+                  <AlertCircle className="w-5 h-5 text-rose-600" />
+                  <span>Void Offline Sale Conflict</span>
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Invoice <strong className="font-mono text-slate-800">#{conflictToVoid.invoiceNumber}</strong> •{' '}
+                  {conflictToVoid.customerName} •{' '}
+                  <strong>{formatCurrency(conflictToVoid.grandTotal, settings.currencySymbol)}</strong>
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={resolvingConflictId === conflictToVoid.id}
+                onClick={() => setConflictToVoid(null)}
+                className="p-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600 text-xs font-bold cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800">
+              <strong>Cloud Atomicity:</strong> This conflict will only be removed locally after Firestore confirms deletion and audit logging.
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="block text-xs font-bold text-slate-700">
+                Void Reason <span className="text-rose-600">*</span>
+              </label>
+              <input
+                type="text"
+                value={voidConflictReason}
+                onChange={(e) => setVoidConflictReason(e.target.value)}
+                placeholder="e.g., Duplicate offline sale / Customer canceled purchase"
+                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-rose-500"
+              />
+            </div>
+
+            <div className="p-3.5 rounded-2xl border border-slate-200 bg-slate-50 space-y-3">
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={voidCustomerPaidRefunded}
+                  onChange={(e) => setVoidCustomerPaidRefunded(e.target.checked)}
+                  className="mt-0.5 w-4 h-4 rounded border-slate-300 text-rose-600 focus:ring-rose-500"
+                />
+                <div className="text-xs">
+                  <span className="font-bold text-slate-900 block">
+                    Payment was already collected &amp; refunded to customer
+                  </span>
+                  <span className="text-slate-500">
+                    Check this if money was returned to the customer so the refund is recorded in the Cash Drawer / Audit Log.
+                  </span>
+                </div>
+              </label>
+
+              {voidCustomerPaidRefunded && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                      Refund Amount ({settings.currencySymbol})
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={voidRefundAmount}
+                      onChange={(e) => setVoidRefundAmount(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-mono font-bold text-slate-900"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                      Refund Method
+                    </label>
+                    <select
+                      value={voidRefundMethod}
+                      onChange={(e) => setVoidRefundMethod(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-bold text-slate-900"
+                    >
+                      <option value="cash">Cash (Deduct from Cash Drawer)</option>
+                      <option value="kpay">KBZPay (Audit Log)</option>
+                      <option value="wave">WavePay (Audit Log)</option>
+                      <option value="kbz_bank">KBZ Bank (Audit Log)</option>
+                      <option value="aya_bank">AYA Bank (Audit Log)</option>
+                      <option value="cb_bank">CB Bank (Audit Log)</option>
+                      <option value="yoma_bank">Yoma Bank (Audit Log)</option>
+                    </select>
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                      Refund Reference / Note (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={voidRefundRef}
+                      onChange={(e) => setVoidRefundRef(e.target.value)}
+                      placeholder="e.g., KPay Tx ID or handed cash back at counter"
+                      className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs text-slate-900"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                disabled={resolvingConflictId === conflictToVoid.id}
+                onClick={() => setConflictToVoid(null)}
+                className="px-4 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-bold text-slate-700 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={resolvingConflictId === conflictToVoid.id}
+                onClick={handleConfirmVoidConflict}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-xs font-bold text-white cursor-pointer shadow-xs"
+              >
+                {resolvingConflictId === conflictToVoid.id ? 'Voiding in Cloud...' : 'Confirm Void'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
     </div>

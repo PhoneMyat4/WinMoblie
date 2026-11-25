@@ -12,6 +12,7 @@ import {
   ExpenseRecord
 } from '../types';
 import { canonicalCategory } from '../data/categoryTaxonomy';
+import { resolveSaleItemUnitCost } from './reportUtils';
 
 /**
  * Extracts and consolidates all serialized device items across products, sales, and purchases.
@@ -188,7 +189,7 @@ export function getAllSerializedDevices(
           brand: saleItem.brand,
           model: saleItem.name,
           condition: 'brand_new',
-          costPrice: saleItem.costPrice || 0,
+          costPrice: resolveSaleItemUnitCost(saleItem),
           sellingPrice: saleItem.finalPrice || saleItem.unitPrice,
           status: sale.status === 'refunded' ? 'In Stock' : 'Sold',
           receivedDate: new Date(new Date(sale.date).getTime() - 14 * 86400000).toISOString(),
@@ -532,9 +533,7 @@ export function calculateCategoryProfitability(
 
       const itemQty = item.quantity || 1;
       const itemRev = (item.finalPrice !== undefined ? item.finalPrice : item.unitPrice * itemQty);
-      const unitCost = item.costPrice !== undefined && item.costPrice > 0 
-        ? item.costPrice 
-        : (productCostMap.get(item.productId) || 0);
+      const unitCost = resolveSaleItemUnitCost(item, productCostMap.get(item.productId) || 0);
       const itemCogs = unitCost * itemQty;
 
       categoryStats[cat].units += itemQty;

@@ -93,6 +93,7 @@ import { PurchasePaymentModal } from './PurchasePaymentModal';
 import { PurchaseReceiveModal } from './PurchaseReceiveModal';
 import { PurchaseWorkflowDetailModal } from './PurchaseWorkflowDetailModal';
 import { StorageService } from '../../utils/storage';
+import { firestoreSync } from '../../services/firestoreSyncService';
 import {
   CANONICAL_CATEGORIES,
   canonicalCategory,
@@ -142,6 +143,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
   // Sync state with storage
   const [purchases, setPurchases] = useState<PurchaseRecord[]>(initialPurchases);
   const [preOrdersList, setPreOrdersList] = useState<PreOrder[]>(propPreOrders || StorageService.getPreOrders());
+  const [actionError, setActionError] = useState<string | null>(null);
 
   // Update local state whenever parent purchases or preOrders changes
   React.useEffect(() => {
@@ -1199,25 +1201,54 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
     setPaymentModalPurchase(null);
   };
 
-  // Stage 3 Receive Goods Handler
-  const handleConfirmReceipt = (data: {
+  // Stage 3 Receive Goods Handler (Cloud-First Atomic Transaction)
+  const handleConfirmReceipt = async (data: {
     deliveryCharges: number;
     receivedBy: string;
     receivingNotes?: string;
     receivedDate: string;
     updatedItems?: PurchaseItem[];
-  }) => {
-    if (!receiveModalPurchase) return;
-    StorageService.receivePurchaseOrder(receiveModalPurchase.id, data);
-    const updated = StorageService.getPurchases();
-    setPurchases(updated);
-    const target = updated.find(p => p.id === receiveModalPurchase.id);
-    if (target) onSavePurchase(target);
+  }): Promise<{ success: boolean; error?: string }> => {
+    if (!receiveModalPurchase) {
+      return { success: false, error: 'No purchase order selected.' };
+    }
+    setActionError(null);
+
+    const result = await firestoreSync.executeAtomicPurchaseReceive(receiveModalPurchase.id, data);
+    if (!result.success) {
+      return { success: false, error: result.error || 'Failed to sync purchase receipt to Cloud.' };
+    }
+
+    setPurchases(StorageService.getPurchases());
+    setPreOrdersList(StorageService.getPreOrders());
     setReceiveModalPurchase(null);
+    return { success: true };
   };
 
-  // Stage Reversal / Backward Navigation Handler
-  const handleRevertStage = (purchaseId: string, targetStatus: 'draft' | 'pending_approval' | 'confirmed') => {
+  // Stage Reversal / Backward Navigation Handler (Cloud-First Atomic Rollback for Received POs)
+  const handleRevertStage = async (purchaseId: string, targetStatus: 'draft' | 'pending_approval' | 'confirmed') => {
+    setActionError(null);
+    const currentPo = StorageService.getPurchases().find(p => p.id === purchaseId);
+
+    if (currentPo && (currentPo.status === 'received' || currentPo.inventoryUpdated)) {
+      const res = await firestoreSync.executeAtomicPurchaseRollback(purchaseId, targetStatus, activeStaffName);
+      if (!res.success) {
+        setActionError(res.error || 'Failed to rollback received purchase order in Cloud.');
+        return;
+      }
+
+      const updated = StorageService.getPurchases();
+      setPurchases(updated);
+      if (receiveModalPurchase?.id === purchaseId) {
+        setReceiveModalPurchase(null);
+      }
+      if (workflowPurchase?.id === purchaseId) {
+        const refreshed = updated.find(p => p.id === purchaseId);
+        setWorkflowPurchase(refreshed || null);
+      }
+      return;
+    }
+
     if (targetStatus === 'draft') {
       StorageService.revertPurchaseToDraft(purchaseId);
     } else if (targetStatus === 'pending_approval') {
@@ -1230,6 +1261,9 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
     setPurchases(updated);
     const target = updated.find(p => p.id === purchaseId);
     if (target) onSavePurchase(target);
+    if (workflowPurchase?.id === purchaseId) {
+      setWorkflowPurchase(target || null);
+    }
   };
 
   // Delete Purchase Handler
@@ -1369,6 +1403,27 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Inline Cloud Action / Rollback Error Banner */}
+      {actionError && (
+        <div className="p-4 bg-rose-50 border border-rose-200 rounded-xl flex items-start justify-between gap-3 shadow-xs">
+          <div className="flex items-start gap-2.5 text-rose-800 text-xs">
+            <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold">Cloud Inventory Action Blocked</p>
+              <p className="mt-0.5 text-rose-700 leading-relaxed">{actionError}</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="text-rose-500 hover:text-rose-700 p-1 rounded-lg cursor-pointer"
+            aria-label="Dismiss error"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* Workflow Process Visual Guide */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3">

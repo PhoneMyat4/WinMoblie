@@ -64,7 +64,7 @@ import {
   getCategoryLabel, 
   getPaymentMethodInfo 
 } from '../../utils/formatters';
-import { exportToCsv } from '../../utils/reportUtils';
+import { exportToCsv, resolveSaleItemUnitCost } from '../../utils/reportUtils';
 import { exportReportToPdf } from '../../utils/pdfExportUtils';
 import {
   exportDailyProfitDossierPdf,
@@ -231,12 +231,7 @@ export const DailyGrossProfitManager: React.FC<DailyGrossProfitManagerProps> = (
       let saleUnits = 0;
 
       const itemRows = sale.items.map((item) => {
-        let unitCost = item.costPrice > 0 ? item.costPrice : (productCostMap.get(item.productId) || 0);
-        // Double-deduction prevention check for FOC:
-        // If an item is FOC and was already expensed upon purchase (shop_funded_expensed), do not count in COGS again!
-        if (item.isFoc && (item as any).focType === 'shop_funded_expensed') {
-          unitCost = 0;
-        }
+        const unitCost = resolveSaleItemUnitCost(item, productCostMap.get(item.productId) || 0);
         const lineRevenue = item.isFoc 
           ? 0 
           : (item.finalPrice !== undefined 
