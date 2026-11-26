@@ -51,21 +51,29 @@ interface UserRolesManagerProps {
   staffUsers: StaffUser[];
   locations?: StoreLocation[];
   settings: ShopSettings;
+  currentStaffUser?: StaffUser | null;
   rolePermissions: Record<StaffRole, RolePermissions>;
   onSaveStaffUser: (user: StaffUser) => void;
-  onDeleteStaffUser: (id: string) => void;
+  onDeleteStaffUser: (id: string) => { success: boolean; error?: string } | void;
   onPurgeMockStaffUsers?: () => void;
-  onSwitchActiveStaff: (user: StaffUser) => void;
+  onSwitchActiveStaff: (user: StaffUser) => { success: boolean; error?: string } | void;
   onSaveRolePermissions: (permissions: Record<StaffRole, RolePermissions>) => void;
   onResetRolePermissions: (role?: StaffRole) => void;
 }
 
 type SubTab = 'matrix' | 'staff' | 'user_overrides' | 'simulator';
 
+type PendingRoleConfirmAction =
+  | { type: 'reset_all_roles' }
+  | { type: 'purge_mock_staff' }
+  | { type: 'delete_staff'; user: StaffUser; closeStaffModalAfter?: boolean }
+  | null;
+
 export const UserRolesManager: React.FC<UserRolesManagerProps> = ({
   staffUsers,
   locations,
   settings,
+  currentStaffUser,
   rolePermissions,
   onSaveStaffUser,
   onDeleteStaffUser,
@@ -87,6 +95,8 @@ export const UserRolesManager: React.FC<UserRolesManagerProps> = ({
   const [matrixDraft, setMatrixDraft] = useState<Record<StaffRole, RolePermissions>>(rolePermissions);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState<boolean>(false);
   const [saveSuccessMessage, setSaveSuccessMessage] = useState<string | null>(null);
+  const [actionErrorMessage, setActionErrorMessage] = useState<string | null>(null);
+  const [pendingConfirmAction, setPendingConfirmAction] = useState<PendingRoleConfirmAction>(null);
 
   // Sync draft if prop changes and no unsaved changes
   React.useEffect(() => {
@@ -98,6 +108,7 @@ export const UserRolesManager: React.FC<UserRolesManagerProps> = ({
   // Modal States
   const [isStaffModalOpen, setIsStaffModalOpen] = useState(false);
   const [editingStaff, setEditingStaff] = useState<StaffUser | null>(null);
+  const [staffFormError, setStaffFormError] = useState<string | null>(null);
   const [overrideUserModal, setOverrideUserModal] = useState<StaffUser | null>(null);
 
   // Form State for Add/Edit Staff User
@@ -118,8 +129,7 @@ export const UserRolesManager: React.FC<UserRolesManagerProps> = ({
   const [switchingToUser, setSwitchingToUser] = useState<StaffUser | null>(null);
   const [enteredPin, setEnteredPin] = useState('');
   const [pinError, setPinError] = useState(false);
-  const [showSwitchPinHint, setShowSwitchPinHint] = useState(false);
-  const [revealedPins, setRevealedPins] = useState<Record<string, boolean>>({});
+  const [switchErrorMessage, setSwitchErrorMessage] = useState<string | null>(null);
   const [showModalPin, setShowModalPin] = useState(false);
 
   // Simulator State
@@ -128,8 +138,26 @@ export const UserRolesManager: React.FC<UserRolesManagerProps> = ({
   );
 
   const activeStaffUser: StaffUser | undefined = useMemo(() => {
-    return staffUsers.find(u => u && u.id === settings.currentStaffId && u.active !== false);
-  }, [staffUsers, settings.currentStaffId]);
+    return (
+      currentStaffUser ||
+      staffUsers.find(u => u && u.id === settings.currentStaffId && u.active !== false)
+    );
+  }, [currentStaffUser, staffUsers, settings.currentStaffId]);
+
+  const isCurrentUserOwner = (activeStaffUser?.role || settings.currentStaffRole) === 'Owner';
+
+  const notifyError = (msg: string) => {
+    setSaveSuccessMessage(null);
+    setActionErrorMessage(msg);
+  };
+
+  const notifySuccess = (msg: string) => {
+    setActionErrorMessage(null);
+    setSaveSuccessMessage(msg);
+    setTimeout(() => {
+      setSaveSuccessMessage(prev => (prev === msg ? null : prev));
+    }, 3500);
+  };
 
   const simulatedUser = useMemo(() => {
     const found = staffUsers.find(u => u && u.id === simulatedStaffId);
@@ -165,6 +193,10 @@ export const UserRolesManager: React.FC<UserRolesManagerProps> = ({
 
   // Handle toggling permission in matrix
   const handleTogglePermission = (targetRole: StaffRole, permKey: keyof RolePermissions) => {
+    if (targetRole === 'Owner' && !isCurrentUserOwner) {
+      notifyError('Security Restriction: Only the Store Owner can modify Owner role permissions.');
+      return;
+    }
     setMatrixDraft(prev => {
       const currentVal = Boolean(prev[targetRole]?.[permKey]);
       const updatedRolePerms: RolePermissions = {
@@ -181,6 +213,10 @@ export const UserRolesManager: React.FC<UserRolesManagerProps> = ({
 
   // Handle Enable All / Disable All for a role
   const handleSetAllForRole = (targetRole: StaffRole, enable: boolean) => {
+    if (targetRole === 'Owner' && !isCurrentUserOwner) {
+      notifyError('Security Restriction: Only the Store Owner can modify Owner role permissions.');
+      return;
+    }
     setMatrixDraft(prev => {
       const updated: RolePermissions = { ...prev[targetRole] };
       PERMISSION_DEFINITIONS.forEach(p => {
@@ -196,18 +232,22 @@ export const UserRolesManager: React.FC<UserRolesManagerProps> = ({
 
   // Reset a specific role or all roles to default
   const handleResetRoleDraft = (targetRole?: StaffRole) => {
+    if (targetRole === 'Owner' && !isCurrentUserOwner) {
+      notifyError('Security Restriction: Only the Store Owner can reset Owner role permissions.');
+      return;
+    }
     if (targetRole) {
       setMatrixDraft(prev => ({
         ...prev,
         [targetRole]: { ...DEFAULT_ROLE_PERMISSIONS[targetRole] },
       }));
     } else {
-      setMatrixDraft({
-        Owner: { ...DEFAULT_ROLE_PERMISSIONS.Owner },
+      setMatrixDraft(prev => ({
+        Owner: isCurrentUserOwner ? { ...DEFAULT_ROLE_PERMISSIONS.Owner } : prev.Owner,
         Manager: { ...DEFAULT_ROLE_PERMISSIONS.Manager },
         Cashier: { ...DEFAULT_ROLE_PERMISSIONS.Cashier },
         Inventory_Staff: { ...DEFAULT_ROLE_PERMISSIONS.Inventory_Staff },
-      });
+      }));
     }
     setHasUnsavedChanges(true);
   };
@@ -216,15 +256,13 @@ export const UserRolesManager: React.FC<UserRolesManagerProps> = ({
   const handleSaveMatrix = () => {
     onSaveRolePermissions(matrixDraft);
     setHasUnsavedChanges(false);
-    setSaveSuccessMessage('Role permissions matrix successfully saved!');
-    setTimeout(() => {
-      setSaveSuccessMessage(null);
-    }, 3500);
+    notifySuccess('Role permissions matrix successfully saved!');
   };
 
   // Open modal to add new staff
   const handleOpenNewStaffModal = () => {
     setEditingStaff(null);
+    setStaffFormError(null);
     setUsername('');
     setName('');
     setRole('Cashier');
@@ -242,7 +280,12 @@ export const UserRolesManager: React.FC<UserRolesManagerProps> = ({
 
   // Open modal to edit staff
   const handleOpenEditStaffModal = (user: StaffUser) => {
+    if (user.role === 'Owner' && !isCurrentUserOwner) {
+      notifyError('Security Restriction: Only an Owner can edit an Owner account.');
+      return;
+    }
     setEditingStaff(user);
+    setStaffFormError(null);
     setUsername(user.username || '');
     setName(user.name);
     setRole(user.role);
@@ -260,20 +303,60 @@ export const UserRolesManager: React.FC<UserRolesManagerProps> = ({
 
   const handleSaveStaff = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name || (!pin && !editingStaff?.credentialHash)) {
-      alert('Please provide staff name and a password or security PIN.');
+    setStaffFormError(null);
+
+    const trimmedName = name.trim();
+    const trimmedPin = pin.trim();
+    if (!trimmedName) {
+      setStaffFormError('Please provide the staff member full name.');
+      return;
+    }
+    if (!trimmedPin && !editingStaff?.credentialHash) {
+      setStaffFormError('Please provide a 4-digit PIN or password for this account.');
+      return;
+    }
+    if (role === 'Owner' && !isCurrentUserOwner) {
+      setStaffFormError('Only an existing Store Owner can assign or modify the Owner role.');
       return;
     }
 
     const cleanUsername = username.trim().toLowerCase().replace(/\s+/g, '') || 
-      name.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 10) || 
+      trimmedName.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 10) || 
       `user${Date.now().toString().slice(-4)}`;
+
+    const duplicateUsername = staffUsers.find(
+      u => u.id !== editingStaff?.id && (u.username || '').trim().toLowerCase() === cleanUsername
+    );
+    if (duplicateUsername) {
+      setStaffFormError(`Login username "@${cleanUsername}" is already in use by ${duplicateUsername.name}. Choose a unique username.`);
+      return;
+    }
+
+    // Prevent demoting or suspending the last remaining active Owner
+    if (editingStaff && editingStaff.role === 'Owner' && editingStaff.active !== false) {
+      const willNoLongerBeActiveOwner = role !== 'Owner' || !active;
+      if (willNoLongerBeActiveOwner) {
+        const otherActiveOwners = staffUsers.filter(
+          u => u.id !== editingStaff.id && u.role === 'Owner' && u.active !== false
+        );
+        if (otherActiveOwners.length === 0) {
+          setStaffFormError('Cannot demote or suspend the last active Owner account. At least one active Owner must remain.');
+          return;
+        }
+      }
+    }
+
+    // Prevent suspending the currently active terminal operator
+    if (editingStaff && !active && (activeStaffUser?.id === editingStaff.id || settings.currentStaffId === editingStaff.id)) {
+      setStaffFormError('Cannot suspend the currently logged-in terminal operator.');
+      return;
+    }
 
     let credentialHash = editingStaff?.credentialHash;
     let credentialSalt = editingStaff?.credentialSalt;
     let credentialIterations = editingStaff?.credentialIterations;
-    if (pin && pin.trim()) {
-      const pbkdf2 = await FirebaseAuthService.derivePbkdf2Hash(pin.trim());
+    if (trimmedPin) {
+      const pbkdf2 = await FirebaseAuthService.derivePbkdf2Hash(trimmedPin);
       credentialHash = pbkdf2.credentialHash;
       credentialSalt = pbkdf2.credentialSalt;
       credentialIterations = pbkdf2.credentialIterations;
@@ -284,10 +367,10 @@ export const UserRolesManager: React.FC<UserRolesManagerProps> = ({
     const newUser: StaffUser = {
       id: editingStaff ? editingStaff.id : `staff-${Date.now()}`,
       username: cleanUsername,
-      name,
+      name: trimmedName,
       role,
-      phone,
-      email: email || undefined,
+      phone: phone.trim(),
+      email: email.trim() || undefined,
       pin: '',
       password: undefined,
       credentialHash,
@@ -309,8 +392,8 @@ export const UserRolesManager: React.FC<UserRolesManagerProps> = ({
       workEndTime: isOwner ? undefined : (restrictWorkingHours ? (workEndTime || '19:00') : undefined),
     };
 
-    if (pin && pin.trim()) {
-      const provRes = await FirebaseAuthService.provisionStaffAccountOnServer(newUser, pin.trim());
+    if (trimmedPin) {
+      const provRes = await FirebaseAuthService.provisionStaffAccountOnServer(newUser, trimmedPin);
       if (provRes.uid) {
         newUser.firebaseUid = provRes.uid;
       }
@@ -318,36 +401,102 @@ export const UserRolesManager: React.FC<UserRolesManagerProps> = ({
 
     onSaveStaffUser(newUser);
     setIsStaffModalOpen(false);
+    notifySuccess(editingStaff ? `Updated staff account "${newUser.name}".` : `Created staff account "${newUser.name}".`);
+  };
+
+  const handleOpenSwitchModal = (user: StaffUser) => {
+    const freshUser = staffUsers.find(u => u.id === user.id) || user;
+    if (freshUser.active === false) {
+      notifyError(`Cannot switch to "${freshUser.name}": this account is currently suspended.`);
+      return;
+    }
+    setSwitchingToUser(freshUser);
+    setEnteredPin('');
+    setPinError(false);
+    setSwitchErrorMessage(null);
   };
 
   const handleVerifySwitchPin = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!switchingToUser) return;
+    setSwitchErrorMessage(null);
 
-    const lockout = FirebaseAuthService.checkLoginLockout(switchingToUser.username || switchingToUser.id);
-    if (lockout.locked) {
-      alert(`Account temporarily locked due to 5 failed attempts (${lockout.remainingSeconds}s remaining).`);
+    const freshUser = staffUsers.find(u => u.id === switchingToUser.id) || switchingToUser;
+    if (freshUser.active === false) {
+      setSwitchErrorMessage('This account has been suspended and cannot log in.');
       setPinError(true);
       return;
     }
 
-    const verify = await FirebaseAuthService.verifyStaffCredential(switchingToUser, enteredPin);
+    const lockout = FirebaseAuthService.checkLoginLockout(freshUser.username || freshUser.id);
+    if (lockout.locked) {
+      setSwitchErrorMessage(`Account temporarily locked due to 5 failed attempts (${lockout.remainingSeconds}s remaining).`);
+      setPinError(true);
+      return;
+    }
+
+    const verify = await FirebaseAuthService.verifyStaffCredential(freshUser, enteredPin);
     if (verify.valid) {
-      FirebaseAuthService.clearLoginLockout(switchingToUser.username || switchingToUser.id);
-      const freshUser = staffUsers.find(u => u.id === switchingToUser.id) || switchingToUser;
+      FirebaseAuthService.clearLoginLockout(freshUser.username || freshUser.id);
       const hoursCheck = checkStaffWorkingHoursAccess(freshUser);
       if (!hoursCheck.allowed) {
-        alert(hoursCheck.reason);
+        setSwitchErrorMessage(hoursCheck.reason || 'Login restricted outside assigned working hours.');
         setPinError(true);
         return;
       }
-      onSwitchActiveStaff(freshUser);
+      const res = onSwitchActiveStaff(freshUser);
+      if (res && !res.success) {
+        setSwitchErrorMessage(res.error || 'Unable to switch terminal operator.');
+        setPinError(true);
+        return;
+      }
       setSwitchingToUser(null);
       setEnteredPin('');
       setPinError(false);
+      setSwitchErrorMessage(null);
+      notifySuccess(`Switched active operator to ${freshUser.name} (${freshUser.role}).`);
     } else {
-      FirebaseAuthService.recordFailedLoginAttempt(switchingToUser.username || switchingToUser.id);
+      FirebaseAuthService.recordFailedLoginAttempt(freshUser.username || freshUser.id);
+      setSwitchErrorMessage('Incorrect PIN. Please try again.');
       setPinError(true);
+    }
+  };
+
+  const handleExecuteConfirmedAction = () => {
+    if (!pendingConfirmAction) return;
+    const action = pendingConfirmAction;
+    setPendingConfirmAction(null);
+
+    if (action.type === 'reset_all_roles') {
+      handleResetRoleDraft();
+      notifySuccess('Role permissions draft reset to system defaults. Click "Save Permissions" to apply.');
+      return;
+    }
+
+    if (action.type === 'purge_mock_staff') {
+      if (onPurgeMockStaffUsers) {
+        onPurgeMockStaffUsers();
+      } else {
+        StorageService.purgeMockStaffUsers();
+      }
+      notifySuccess('Mock demonstration staff accounts purged.');
+      return;
+    }
+
+    if (action.type === 'delete_staff') {
+      if (action.user.role === 'Owner' && !isCurrentUserOwner) {
+        notifyError('Security Restriction: Only an Owner can delete an Owner account.');
+        return;
+      }
+      const res = onDeleteStaffUser(action.user.id);
+      if (res && !res.success) {
+        notifyError(res.error || 'Unable to delete staff account.');
+        return;
+      }
+      if (action.closeStaffModalAfter) {
+        setIsStaffModalOpen(false);
+      }
+      notifySuccess(`Deleted staff account "${action.user.name}".`);
     }
   };
 
@@ -357,6 +506,10 @@ export const UserRolesManager: React.FC<UserRolesManagerProps> = ({
     permKey: keyof RolePermissions,
     overrideState: 'default' | 'allow' | 'deny'
   ) => {
+    if (user.role === 'Owner' && !isCurrentUserOwner) {
+      notifyError('Security Restriction: Only an Owner can modify overrides on an Owner account.');
+      return;
+    }
     const currentCustom = { ...(user.customPermissions || {}) };
     if (overrideState === 'default') {
       delete currentCustom[permKey];
@@ -503,14 +656,25 @@ export const UserRolesManager: React.FC<UserRolesManagerProps> = ({
         )}
       </div>
 
-      {/* Success Notification */}
+      {/* Success & Error Notifications */}
       {saveSuccessMessage && (
         <div className="p-4 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-2xl text-xs font-bold flex items-center justify-between animate-in fade-in">
           <div className="flex items-center gap-2">
-            <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
             <span>{saveSuccessMessage}</span>
           </div>
-          <button onClick={() => setSaveSuccessMessage(null)} className="text-emerald-600 hover:text-emerald-900">
+          <button type="button" onClick={() => setSaveSuccessMessage(null)} className="text-emerald-600 hover:text-emerald-900 cursor-pointer">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+      {actionErrorMessage && (
+        <div className="p-4 bg-rose-50 border border-rose-200 text-rose-800 rounded-2xl text-xs font-bold flex items-center justify-between animate-in fade-in">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+            <span>{actionErrorMessage}</span>
+          </div>
+          <button type="button" onClick={() => setActionErrorMessage(null)} className="text-rose-600 hover:text-rose-900 cursor-pointer">
             <X className="w-4 h-4" />
           </button>
         </div>
@@ -567,11 +731,7 @@ export const UserRolesManager: React.FC<UserRolesManagerProps> = ({
             {/* Reset All to Defaults */}
             <button
               type="button"
-              onClick={() => {
-                if (confirm('Reset all roles to recommended system default permissions?')) {
-                  handleResetRoleDraft();
-                }
-              }}
+              onClick={() => setPendingConfirmAction({ type: 'reset_all_roles' })}
               className="inline-flex items-center gap-1.5 px-3 py-2 text-slate-600 hover:text-rose-600 hover:bg-rose-50 border border-slate-200 rounded-xl text-xs font-semibold transition-colors cursor-pointer shrink-0"
               title="Reset all role configurations to factory defaults"
             >
@@ -881,16 +1041,7 @@ export const UserRolesManager: React.FC<UserRolesManagerProps> = ({
                 <button
                   type="button"
                   id="purge-mock-staff-accounts-btn"
-                  onClick={() => {
-                    if (confirm('Are you sure you want to permanently remove all mock demonstration staff accounts?')) {
-                      if (onPurgeMockStaffUsers) {
-                        onPurgeMockStaffUsers();
-                      } else {
-                        StorageService.purgeMockStaffUsers();
-                        window.location.reload();
-                      }
-                    }
-                  }}
+                  onClick={() => setPendingConfirmAction({ type: 'purge_mock_staff' })}
                   className="px-3.5 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-bold rounded-xl transition-colors cursor-pointer flex items-center gap-1.5"
                 >
                   <Trash2 className="w-4 h-4 text-rose-600" />
@@ -962,13 +1113,20 @@ export const UserRolesManager: React.FC<UserRolesManagerProps> = ({
                           </button>
                           <button
                             type="button"
-                            onClick={() => {
-                              if (confirm(`Are you sure you want to delete staff account "${user.name}"?`)) {
-                                onDeleteStaffUser(user.id);
-                              }
-                            }}
-                            className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer transition-colors"
-                            title="Delete staff account"
+                            onClick={() => setPendingConfirmAction({ type: 'delete_staff', user })}
+                            disabled={isCurrentActive || (user.role === 'Owner' && !isCurrentUserOwner)}
+                            className={`p-1.5 rounded-lg transition-colors ${
+                              isCurrentActive || (user.role === 'Owner' && !isCurrentUserOwner)
+                                ? 'text-slate-300 cursor-not-allowed'
+                                : 'text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer'
+                            }`}
+                            title={
+                              isCurrentActive
+                                ? 'Cannot delete the currently logged-in operator'
+                                : user.role === 'Owner' && !isCurrentUserOwner
+                                  ? 'Only an Owner can delete an Owner account'
+                                  : 'Delete staff account'
+                            }
                           >
                             <Trash2 className="w-4 h-4" />
                           </button>
@@ -1050,14 +1208,15 @@ export const UserRolesManager: React.FC<UserRolesManagerProps> = ({
                     {!isCurrentActive && (
                       <button
                         type="button"
-                        onClick={() => {
-                          setSwitchingToUser(user);
-                          setEnteredPin('');
-                          setPinError(false);
-                        }}
-                        className="w-full py-1.5 bg-slate-100 hover:bg-purple-50 hover:text-purple-700 text-slate-700 text-xs font-bold rounded-xl transition-colors cursor-pointer text-center"
+                        disabled={user.active === false}
+                        onClick={() => handleOpenSwitchModal(user)}
+                        className={`w-full py-1.5 text-xs font-bold rounded-xl transition-colors text-center ${
+                          user.active === false
+                            ? 'bg-slate-100 text-slate-400 cursor-not-allowed'
+                            : 'bg-slate-100 hover:bg-purple-50 hover:text-purple-700 text-slate-700 cursor-pointer'
+                        }`}
                       >
-                        Switch Operator →
+                        {user.active === false ? 'Account Suspended' : 'Switch Operator →'}
                       </button>
                     )}
                   </div>
@@ -1199,19 +1358,19 @@ export const UserRolesManager: React.FC<UserRolesManagerProps> = ({
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
+                    disabled={simulatedUser.active === false || simulatedUser.id === 'simulator-guest'}
                     onClick={() => {
-                      const freshUser = staffUsers.find(u => u.id === simulatedUser.id) || simulatedUser;
-                      const hoursCheck = checkStaffWorkingHoursAccess(freshUser);
-                      if (!hoursCheck.allowed) {
-                        alert(hoursCheck.reason);
-                        return;
-                      }
-                      onSwitchActiveStaff(freshUser);
-                      setSaveSuccessMessage(`Switched active operator to ${freshUser.name}`);
+                      const freshUser = staffUsers.find(u => u.id === simulatedUser.id);
+                      if (!freshUser) return;
+                      handleOpenSwitchModal(freshUser);
                     }}
-                    className="px-4 py-2 bg-purple-600 hover:bg-purple-700 text-white rounded-xl text-xs font-bold shadow-xs transition-colors cursor-pointer"
+                    className={`px-4 py-2 rounded-xl text-xs font-bold shadow-xs transition-colors ${
+                      simulatedUser.active === false || simulatedUser.id === 'simulator-guest'
+                        ? 'bg-slate-200 text-slate-400 cursor-not-allowed'
+                        : 'bg-purple-600 hover:bg-purple-700 text-white cursor-pointer'
+                    }`}
                   >
-                    Activate As Logged-In User
+                    Switch via PIN Verification
                   </button>
                 </div>
               </div>
@@ -1422,6 +1581,12 @@ export const UserRolesManager: React.FC<UserRolesManagerProps> = ({
             </div>
 
             <form onSubmit={handleSaveStaff} className="p-6 space-y-4 text-xs">
+              {staffFormError && (
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-bold flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <span>{staffFormError}</span>
+                </div>
+              )}
               
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
@@ -1457,10 +1622,12 @@ export const UserRolesManager: React.FC<UserRolesManagerProps> = ({
                   <label className="block font-bold text-slate-700 mb-1">Role *</label>
                   <select
                     value={role}
-                    onChange={(e) => setRole(e.target.value as any)}
+                    onChange={(e) => setRole(e.target.value as StaffRole)}
                     className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl font-semibold"
                   >
-                    <option value="Owner">Owner</option>
+                    {(isCurrentUserOwner || editingStaff?.role === 'Owner') && (
+                      <option value="Owner">Owner</option>
+                    )}
                     <option value="Manager">Manager</option>
                     <option value="Cashier">Cashier</option>
                     <option value="Inventory_Staff">Stock Controller</option>
@@ -1469,7 +1636,9 @@ export const UserRolesManager: React.FC<UserRolesManagerProps> = ({
 
                 <div>
                   <div className="flex items-center justify-between mb-1">
-                    <label className="block font-bold text-slate-700 text-xs">Switch Operator PIN *</label>
+                    <label className="block font-bold text-slate-700 text-xs">
+                      Switch Operator PIN {editingStaff?.credentialHash ? '(Optional)' : '*'}
+                    </label>
                     <button
                       type="button"
                       onClick={() => setShowModalPin(!showModalPin)}
@@ -1481,14 +1650,16 @@ export const UserRolesManager: React.FC<UserRolesManagerProps> = ({
                   </div>
                   <input
                     type={showModalPin ? "text" : "password"}
-                    placeholder="e.g. 1234"
+                    placeholder={editingStaff?.credentialHash ? "Leave blank to keep PIN" : "e.g. 1234"}
                     value={pin}
                     onChange={(e) => setPin(e.target.value)}
                     className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-sm font-mono tracking-wider font-bold"
-                    required
+                    required={!editingStaff?.credentialHash}
                   />
                   <p className="text-[10px] text-slate-400 mt-1">
-                    4-digit security code used to switch operators and unlock cashier terminals.
+                    {editingStaff?.credentialHash
+                      ? 'Leave empty to preserve the existing hashed security PIN.'
+                      : '4-digit security code used to switch operators and unlock cashier terminals.'}
                   </p>
                 </div>
               </div>
@@ -1690,13 +1861,14 @@ export const UserRolesManager: React.FC<UserRolesManagerProps> = ({
                 {editingStaff ? (
                   <button
                     type="button"
-                    onClick={() => {
-                      if (confirm(`Delete staff account for ${editingStaff.name}?`)) {
-                        onDeleteStaffUser(editingStaff.id);
-                        setIsStaffModalOpen(false);
-                      }
-                    }}
-                    className="text-rose-600 hover:text-rose-700 font-semibold"
+                    onClick={() =>
+                      setPendingConfirmAction({
+                        type: 'delete_staff',
+                        user: editingStaff,
+                        closeStaffModalAfter: true,
+                      })
+                    }
+                    className="text-rose-600 hover:text-rose-700 font-semibold cursor-pointer"
                   >
                     Delete User
                   </button>
@@ -1755,39 +1927,92 @@ export const UserRolesManager: React.FC<UserRolesManagerProps> = ({
               <div>
                 <input
                   type="password"
-                  maxLength={4}
+                  maxLength={12}
                   autoFocus
                   placeholder="••••"
                   value={enteredPin}
                   onChange={(e) => {
                     setEnteredPin(e.target.value);
                     setPinError(false);
+                    setSwitchErrorMessage(null);
                   }}
                   className={`w-full py-2.5 bg-slate-50 border rounded-xl font-mono text-center text-xl tracking-widest font-bold focus:outline-hidden ${
                     pinError ? 'border-rose-500 ring-2 ring-rose-100' : 'border-slate-300 focus:border-purple-500'
                   }`}
                 />
-                {pinError && (
-                  <p className="text-[11px] text-rose-600 font-bold mt-1">Incorrect PIN. Try again.</p>
+                {(pinError || switchErrorMessage) && (
+                  <p className="text-[11px] text-rose-600 font-bold mt-1">
+                    {switchErrorMessage || 'Incorrect PIN. Try again.'}
+                  </p>
                 )}
               </div>
 
               <div className="flex gap-2">
                 <button
                   type="button"
-                  onClick={() => setSwitchingToUser(null)}
-                  className="flex-1 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl"
+                  onClick={() => {
+                    setSwitchingToUser(null);
+                    setSwitchErrorMessage(null);
+                    setPinError(false);
+                  }}
+                  className="flex-1 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="flex-1 py-2 bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold rounded-xl shadow-xs"
+                  className="flex-1 py-2 bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold rounded-xl shadow-xs cursor-pointer"
                 >
                   Unlock
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* CONFIRMATION MODAL (Replaces window.confirm) */}
+      {pendingConfirmAction && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-modal-backdrop">
+          <div className="bg-white rounded-3xl shadow-2xl max-w-md w-full p-6 space-y-4 border border-slate-200 animate-modal-content">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-2xl bg-rose-100 text-rose-600 flex items-center justify-center shrink-0">
+                <ShieldAlert className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-black text-slate-900">
+                  {pendingConfirmAction.type === 'reset_all_roles'
+                    ? 'Reset Role Permissions?'
+                    : pendingConfirmAction.type === 'purge_mock_staff'
+                      ? 'Purge Mock Staff Accounts?'
+                      : `Delete "${pendingConfirmAction.user.name}"?`}
+                </h3>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  {pendingConfirmAction.type === 'reset_all_roles'
+                    ? 'This will restore system default permissions in your draft matrix. Click "Save Permissions" afterward to apply.'
+                    : pendingConfirmAction.type === 'purge_mock_staff'
+                      ? 'All demonstration staff accounts will be permanently removed from this workspace.'
+                      : `This will permanently remove staff account "@${pendingConfirmAction.user.username || pendingConfirmAction.user.name}" (${pendingConfirmAction.user.role}). Active operators and the last remaining Owner cannot be deleted.`}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setPendingConfirmAction(null)}
+                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleExecuteConfirmedAction}
+                className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold rounded-xl shadow-xs cursor-pointer"
+              >
+                Confirm
+              </button>
+            </div>
           </div>
         </div>
       )}

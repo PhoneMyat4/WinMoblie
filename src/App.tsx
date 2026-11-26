@@ -840,13 +840,17 @@ export default function App() {
     });
   };
 
-  const handleDeleteStaffUser = (id: string) => {
-    StorageService.deleteStaffUser(id);
+  const handleDeleteStaffUser = (id: string): { success: boolean; error?: string } => {
+    const res = StorageService.deleteStaffUser(id, true, currentActiveUser.id);
+    if (!res.success) {
+      return res;
+    }
     const updated = StorageService.getStaffUsers();
     setStaffUsers(updated);
     AuditLogger.logSecurity('STAFF_DELETED', `Deleted staff account ID: ${id}`, currentActiveUser, {
       targetId: id
     });
+    return { success: true };
   };
 
   const handlePurgeMockStaffUsers = () => {
@@ -856,14 +860,17 @@ export default function App() {
     AuditLogger.logSecurity('STAFF_DELETED', `Purged all mock demonstration staff user accounts`, currentActiveUser);
   };
 
-  const handleSwitchActiveStaff = (user: StaffUser) => {
+  const handleSwitchActiveStaff = (user: StaffUser): { success: boolean; error?: string } => {
     const latestStaff = StorageService.getStaffUsers();
     const freshUser = latestStaff.find(u => u.id === user.id) || user;
 
+    if (freshUser.active === false) {
+      return { success: false, error: `Account "${freshUser.name}" is suspended and cannot log in.` };
+    }
+
     const hoursCheck = checkStaffWorkingHoursAccess(freshUser);
     if (!hoursCheck.allowed) {
-      alert(hoursCheck.reason);
-      return;
+      return { success: false, error: hoursCheck.reason || 'Login restricted outside working hours.' };
     }
 
     const updated = {
@@ -888,6 +895,7 @@ export default function App() {
             : 'sales_history';
       setActiveTab(fallbackTab);
     }
+    return { success: true };
   };
 
   const handleSaveRolePermissions = (newPermissions: Record<StaffRole, RolePermissions>) => {
@@ -1394,6 +1402,7 @@ export default function App() {
               staffUsers={staffUsers}
               locations={locations}
               settings={settings}
+              currentStaffUser={currentActiveUser}
               rolePermissions={rolePermissions}
               onSaveStaffUser={handleSaveStaffUser}
               onDeleteStaffUser={handleDeleteStaffUser}
@@ -1465,6 +1474,7 @@ export default function App() {
               staffUsers={staffUsers}
               currentStaffUser={currentActiveUser}
               rolePermissions={rolePermissions}
+              settings={settings}
             />
           )}
 

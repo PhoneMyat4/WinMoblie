@@ -1,11 +1,10 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { StaffUser, ProductCategory, StaffRole, RolePermissions } from '../../types';
+import { StaffUser, ProductCategory, StaffRole, RolePermissions, ShopSettings } from '../../types';
 import { 
   Settings, 
   Plus, 
   Save, 
   X, 
-  DollarSign, 
   Calendar, 
   CheckCircle2, 
   AlertCircle, 
@@ -13,12 +12,15 @@ import {
   Trash2,
   Award,
   Lock,
+  Unlock,
   Eye,
-  ShieldCheck,
-  Info
+  Info,
+  FileText
 } from 'lucide-react';
-import { initialStaffUsers } from '../../data/initialData';
 import { getEffectiveUserPermissions } from '../../utils/permissionUtils';
+import { exportReportToPdf } from '../../utils/pdfExportUtils';
+import { formatCurrency } from '../../utils/formatters';
+import { AuditLogger } from '../../utils/auditLogger';
 
 const PRODUCT_CATEGORIES: { id: ProductCategory; label: string }[] = [
   { id: 'brand_new_phones', label: 'Brand New Phones' },
@@ -53,22 +55,56 @@ interface PayrollRecord {
     [categoryId: string]: boolean;
   };
   isPaid: boolean;
+  paidAt?: string;
+  paidBy?: string;
 }
 
 interface StaffPayrollDashboardProps {
   staffUsers?: StaffUser[];
   currentStaffUser?: StaffUser;
   rolePermissions?: Record<StaffRole, RolePermissions>;
+  settings?: ShopSettings;
 }
 
+type PendingPayrollAction =
+  | { type: 'delete'; record: PayrollRecord }
+  | { type: 'mark_paid'; record: PayrollRecord; netSalary: number }
+  | { type: 'reopen_paid'; record: PayrollRecord }
+  | null;
+
+const getNextAvailablePeriod = (existingPeriods: string[]): string => {
+  const used = new Set(existingPeriods);
+  const base = new Date();
+  for (let offset = 0; offset < 24; offset++) {
+    const candidate = new Date(base.getFullYear(), base.getMonth() - offset, 1);
+    const period = `${candidate.getFullYear()}-${String(candidate.getMonth() + 1).padStart(2, '0')}`;
+    if (!used.has(period)) return period;
+  }
+  return new Date().toISOString().slice(0, 7);
+};
+
 export function StaffPayrollDashboard({ 
-  staffUsers = initialStaffUsers,
+  staffUsers = [],
   currentStaffUser,
-  rolePermissions
+  rolePermissions,
+  settings
 }: StaffPayrollDashboardProps) {
   const [selectedStaffId, setSelectedStaffId] = useState<string>(staffUsers[0]?.id || '');
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [payrollBanner, setPayrollBanner] = useState<{ type: 'error' | 'success'; message: string } | null>(null);
+  const [pendingAction, setPendingAction] = useState<PendingPayrollAction>(null);
   
+  // Keep selectedStaffId valid whenever staffUsers list changes
+  useEffect(() => {
+    if (staffUsers.length === 0) {
+      setSelectedStaffId('');
+      return;
+    }
+    if (!selectedStaffId || !staffUsers.some(s => s.id === selectedStaffId)) {
+      setSelectedStaffId(staffUsers[0].id);
+    }
+  }, [staffUsers, selectedStaffId]);
+
   // JSON State Object for KPI Settings keyed by month
   const [allKpiSettings, setAllKpiSettings] = useState<MonthlyKpiSettings>({});
   
@@ -76,57 +112,18 @@ export function StaffPayrollDashboard({
   const [kpiModalMonth, setKpiModalMonth] = useState<string>(new Date().toISOString().slice(0, 7));
   const [draftKpiSettings, setDraftKpiSettings] = useState<KpiSettings>({});
   
-  // Array of payroll records with persistent storage
+  // Array of payroll records with persistent storage (no mock/demo seeding)
   const [payrollRecords, setPayrollRecords] = useState<PayrollRecord[]>(() => {
     try {
       const stored = localStorage.getItem('staff_payroll_records');
       if (stored) {
         const parsed = JSON.parse(stored);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (Array.isArray(parsed)) return parsed;
       }
     } catch (e) {
       console.error(e);
     }
-    return [
-      {
-        id: 'pay-001',
-        staffId: staffUsers[0]?.id || 'staff-1',
-        period: '2026-09',
-        basicSalary: 300000,
-        attendanceBonus: 50000,
-        fineLate: 10000,
-        fineAbsent: 0,
-        savingsDeduction: 20000,
-        reviewFeedback: 'Great performance this month.',
-        kpiAchieved: {
-          'brand_new_phones': true,
-          'pre_owned_phones': false,
-          'accessories_gadgets': true,
-          'sim_cards': true,
-          'cookware': false
-        },
-        isPaid: false
-      },
-      {
-        id: 'pay-002',
-        staffId: staffUsers[0]?.id || 'staff-1',
-        period: '2026-08',
-        basicSalary: 300000,
-        attendanceBonus: 50000,
-        fineLate: 0,
-        fineAbsent: 0,
-        savingsDeduction: 20000,
-        reviewFeedback: 'Solid performance, no lates.',
-        kpiAchieved: {
-          'brand_new_phones': true,
-          'pre_owned_phones': false,
-          'accessories_gadgets': true,
-          'sim_cards': true,
-          'cookware': false
-        },
-        isPaid: true
-      }
-    ];
+    return [];
   });
 
   // Calculate user permissions
@@ -135,10 +132,14 @@ export function StaffPayrollDashboard({
   }, [currentStaffUser, rolePermissions]);
 
   const isOwner = currentStaffUser?.role === 'Owner';
-  const isManager = currentStaffUser?.role === 'Manager';
   const canManagePayroll = Boolean(isOwner || effectivePerms.canManagePayroll);
   const canManageKpi = Boolean(isOwner || effectivePerms.canManageKpiSettings);
-  const canViewPayroll = Boolean(isOwner || isManager || effectivePerms.canViewPayroll || canManagePayroll);
+  const currencySymbol = settings?.currencySymbol || 'Ks';
+
+  const selectedStaff = useMemo(
+    () => staffUsers.find(s => s.id === selectedStaffId) || null,
+    [staffUsers, selectedStaffId]
+  );
 
   // Save payroll records to localStorage
   useEffect(() => {
@@ -161,6 +162,15 @@ export function StaffPayrollDashboard({
     }
   }, []);
 
+  const showBanner = (type: 'error' | 'success', message: string) => {
+    setPayrollBanner({ type, message });
+    if (type === 'success') {
+      setTimeout(() => {
+        setPayrollBanner(prev => (prev?.message === message ? null : prev));
+      }, 3500);
+    }
+  };
+
   const openModal = () => {
     const defaultMonth = new Date().toISOString().slice(0, 7);
     setKpiModalMonth(defaultMonth);
@@ -176,17 +186,36 @@ export function StaffPayrollDashboard({
 
   const handleSaveKpiSettings = () => {
     if (!canManageKpi) {
-      alert('Permission Denied: Your account does not have "Configure Monthly Category KPIs" permission.');
+      showBanner('error', 'Permission Denied: Your account lacks "Configure Monthly Category KPIs" permission.');
       return;
     }
-    const updatedSettings = { ...allKpiSettings, [kpiModalMonth]: draftKpiSettings };
+    const sanitizedDraft: KpiSettings = {};
+    Object.entries(draftKpiSettings).forEach(([catId, cfg]) => {
+      sanitizedDraft[catId] = {
+        isSelected: Boolean(cfg.isSelected),
+        incentiveRate: Math.max(0, Math.round(Number(cfg.incentiveRate) || 0)),
+      };
+    });
+
+    const updatedSettings = { ...allKpiSettings, [kpiModalMonth]: sanitizedDraft };
     setAllKpiSettings(updatedSettings);
     try {
       localStorage.setItem('staff_monthly_kpi_settings', JSON.stringify(updatedSettings));
     } catch (e) {
       console.error(e);
     }
+
+    AuditLogger.log({
+      actionType: 'SETTINGS_UPDATED',
+      category: 'staff_roles',
+      severity: 'info',
+      summary: `Updated monthly KPI incentive configuration for ${kpiModalMonth}`,
+      staffUser: currentStaffUser || null,
+      details: { notes: `Target Month: ${kpiModalMonth}` },
+    });
+
     setIsModalOpen(false);
+    showBanner('success', `Saved KPI incentive configuration for ${kpiModalMonth}.`);
   };
 
   const toggleCategory = (categoryId: string) => {
@@ -205,27 +234,61 @@ export function StaffPayrollDashboard({
 
   const updateIncentiveRate = (categoryId: string, rate: number) => {
     if (!canManageKpi) return;
+    const safeRate = Math.max(0, Math.round(Number(rate) || 0));
     setDraftKpiSettings(prev => {
       const existing = prev[categoryId] || { isSelected: false, incentiveRate: 0 };
       return {
         ...prev,
         [categoryId]: {
           ...existing,
-          incentiveRate: rate
+          incentiveRate: safeRate
         }
       };
     });
   };
 
+  const computeRecordTotals = (record: PayrollRecord) => {
+    const monthKpi = allKpiSettings[record.period] || {};
+    let kpiEarnings = 0;
+    Object.keys(monthKpi).forEach(catId => {
+      if (monthKpi[catId]?.isSelected && record.kpiAchieved?.[catId]) {
+        kpiEarnings += Math.max(0, Number(monthKpi[catId].incentiveRate) || 0);
+      }
+    });
+    const grossEarnings =
+      Math.max(0, Number(record.basicSalary) || 0) +
+      Math.max(0, Number(record.attendanceBonus) || 0) +
+      kpiEarnings;
+    const totalDeductions =
+      Math.max(0, Number(record.fineLate) || 0) +
+      Math.max(0, Number(record.fineAbsent) || 0) +
+      Math.max(0, Number(record.savingsDeduction) || 0);
+    const totalSalary = Math.max(0, grossEarnings - totalDeductions);
+    return { kpiEarnings, grossEarnings, totalDeductions, totalSalary };
+  };
+
   const addPayrollRow = () => {
     if (!canManagePayroll) {
-      alert('Permission Denied: Your role lacks "Process Staff Payroll & Disburse Pay" permission.');
+      showBanner('error', 'Permission Denied: Your role lacks "Process Staff Payroll & Disburse Pay" permission.');
       return;
     }
+    if (!selectedStaffId) {
+      showBanner('error', 'Please select or create a staff account before adding a monthly payslip.');
+      return;
+    }
+    const existingPeriods = payrollRecords
+      .filter(r => r.staffId === selectedStaffId)
+      .map(r => r.period);
+    const nextPeriod = getNextAvailablePeriod(existingPeriods);
+    if (existingPeriods.includes(nextPeriod)) {
+      showBanner('error', `A payslip for ${nextPeriod} already exists for this staff member.`);
+      return;
+    }
+
     const newRecord: PayrollRecord = {
       id: `pay-${Date.now()}`,
       staffId: selectedStaffId,
-      period: new Date().toISOString().slice(0, 7),
+      period: nextPeriod,
       basicSalary: 300000,
       attendanceBonus: 0,
       fineLate: 0,
@@ -236,29 +299,182 @@ export function StaffPayrollDashboard({
       isPaid: false
     };
     setPayrollRecords([newRecord, ...payrollRecords]);
+    showBanner('success', `Created draft payslip for ${nextPeriod}.`);
   };
 
-  const deletePayrollRow = (id: string) => {
+  const requestDeletePayrollRow = (record: PayrollRecord) => {
     if (!canManagePayroll) {
-      alert('Permission Denied: Deleting salary statements requires "Process Staff Payroll & Disburse Pay" permission.');
+      showBanner('error', 'Permission Denied: Deleting salary statements requires "Process Staff Payroll & Disburse Pay" permission.');
       return;
     }
-    setPayrollRecords(payrollRecords.filter(r => r.id !== id));
+    if (record.isPaid) {
+      showBanner('error', `Cannot delete posted payslip (${record.period}): Paid payroll records are locked for audit integrity.`);
+      return;
+    }
+    setPendingAction({ type: 'delete', record });
   };
 
-  const updateRecord = (id: string, field: keyof PayrollRecord, value: any) => {
+  const updateRecord = (id: string, field: keyof PayrollRecord, value: string | number | boolean) => {
     if (!canManagePayroll) return;
-    setPayrollRecords(prev => prev.map(r => r.id === id ? { ...r, [field]: value } : r));
+    const target = payrollRecords.find(r => r.id === id);
+    if (!target) return;
+    if (target.isPaid) {
+      showBanner('error', `Payslip ${target.period} is locked (Paid). Only the Store Owner can reopen it to Draft.`);
+      return;
+    }
+
+    if (field === 'period') {
+      const nextPeriod = String(value);
+      const duplicate = payrollRecords.some(
+        r => r.id !== id && r.staffId === target.staffId && r.period === nextPeriod
+      );
+      if (duplicate) {
+        showBanner('error', `Duplicate Period: A payslip for ${nextPeriod} already exists for this staff member.`);
+        return;
+      }
+    }
+
+    const numericFields: (keyof PayrollRecord)[] = [
+      'basicSalary',
+      'attendanceBonus',
+      'fineLate',
+      'fineAbsent',
+      'savingsDeduction',
+    ];
+    const sanitizedValue = numericFields.includes(field)
+      ? Math.max(0, Math.round(Number(value) || 0))
+      : value;
+
+    setPayrollRecords(prev => prev.map(r => (r.id === id ? { ...r, [field]: sanitizedValue } : r)));
   };
 
   const toggleKpiAchieved = (id: string, catId: string, isAchieved: boolean) => {
     if (!canManagePayroll) return;
+    const target = payrollRecords.find(r => r.id === id);
+    if (!target || target.isPaid) return;
     setPayrollRecords(prev => prev.map(r => {
       if (r.id === id) {
         return { ...r, kpiAchieved: { ...r.kpiAchieved, [catId]: isAchieved } };
       }
       return r;
     }));
+  };
+
+  const handleConfirmPendingAction = () => {
+    if (!pendingAction) return;
+    const action = pendingAction;
+    setPendingAction(null);
+
+    if (action.type === 'delete') {
+      if (action.record.isPaid) {
+        showBanner('error', 'Paid payslips cannot be deleted.');
+        return;
+      }
+      setPayrollRecords(prev => prev.filter(r => r.id !== action.record.id));
+      AuditLogger.log({
+        actionType: 'SETTINGS_UPDATED',
+        category: 'staff_roles',
+        severity: 'warning',
+        summary: `Deleted draft payslip (${action.record.period}) for ${selectedStaff?.name || action.record.staffId}`,
+        staffUser: currentStaffUser || null,
+        details: { targetId: action.record.id },
+      });
+      showBanner('success', `Deleted draft payslip for ${action.record.period}.`);
+      return;
+    }
+
+    if (action.type === 'mark_paid') {
+      const nowIso = new Date().toISOString();
+      const actor = currentStaffUser?.name || settings?.currentStaffName || 'Owner';
+      setPayrollRecords(prev =>
+        prev.map(r =>
+          r.id === action.record.id
+            ? { ...r, isPaid: true, paidAt: nowIso, paidBy: actor }
+            : r
+        )
+      );
+      AuditLogger.log({
+        actionType: 'SETTINGS_UPDATED',
+        category: 'staff_roles',
+        severity: 'info',
+        summary: `Confirmed & locked paid payslip (${action.record.period}) for ${selectedStaff?.name || action.record.staffId} — Net: ${formatCurrency(action.netSalary, currencySymbol)}`,
+        staffUser: currentStaffUser || null,
+        details: { targetId: action.record.id, amount: action.netSalary },
+      });
+      showBanner('success', `Payslip ${action.record.period} marked as Paid and locked.`);
+      return;
+    }
+
+    if (action.type === 'reopen_paid') {
+      if (!isOwner) {
+        showBanner('error', 'Only the Store Owner can unlock a Paid payslip back to Draft.');
+        return;
+      }
+      setPayrollRecords(prev =>
+        prev.map(r =>
+          r.id === action.record.id
+            ? { ...r, isPaid: false, paidAt: undefined, paidBy: undefined }
+            : r
+        )
+      );
+      AuditLogger.log({
+        actionType: 'SETTINGS_UPDATED',
+        category: 'staff_roles',
+        severity: 'warning',
+        summary: `Owner unlocked paid payslip (${action.record.period}) back to Draft for ${selectedStaff?.name || action.record.staffId}`,
+        staffUser: currentStaffUser || null,
+        details: { targetId: action.record.id },
+      });
+      showBanner('success', `Reopened payslip ${action.record.period} to Draft.`);
+    }
+  };
+
+  const handleExportPayslipPdf = (record: PayrollRecord) => {
+    const staffName = selectedStaff?.name || record.staffId;
+    const staffRole = selectedStaff?.role || 'Staff';
+    const { kpiEarnings, grossEarnings, totalDeductions, totalSalary } = computeRecordTotals(record);
+    const monthKpi = allKpiSettings[record.period] || {};
+
+    const rows: (string | number)[][] = [
+      ['Basic Salary', 'Earning', formatCurrency(record.basicSalary, currencySymbol)],
+      ['Attendance Bonus', 'Earning', formatCurrency(record.attendanceBonus, currencySymbol)],
+    ];
+
+    PRODUCT_CATEGORIES.forEach(cat => {
+      if (monthKpi[cat.id]?.isSelected) {
+        const achieved = Boolean(record.kpiAchieved?.[cat.id]);
+        const rate = achieved ? (monthKpi[cat.id].incentiveRate || 0) : 0;
+        rows.push([
+          `KPI Incentive: ${cat.label} (${achieved ? 'Met Target' : 'Not Met'})`,
+          'KPI Bonus',
+          formatCurrency(rate, currencySymbol),
+        ]);
+      }
+    });
+
+    rows.push(
+      ['Late Arrival Fine', 'Deduction', `-${formatCurrency(record.fineLate, currencySymbol)}`],
+      ['Absent Fine', 'Deduction', `-${formatCurrency(record.fineAbsent, currencySymbol)}`],
+      ['Savings Deduction', 'Deduction', `-${formatCurrency(record.savingsDeduction, currencySymbol)}`],
+      ['NET TAKE-HOME SALARY', record.isPaid ? 'PAID (LOCKED)' : 'DRAFT', formatCurrency(totalSalary, currencySymbol)]
+    );
+
+    exportReportToPdf({
+      title: `Official Staff Payslip — ${record.period}`,
+      subtitle: `Employee: ${staffName} (${staffRole.replace('_', ' ')}) • Feedback: ${record.reviewFeedback || 'N/A'}`,
+      timeframeLabel: record.period,
+      filename: `Payslip_${staffName.replace(/\s+/g, '_')}_${record.period}.pdf`,
+      headers: ['Payroll Line Item', 'Category', `Amount (${currencySymbol})`],
+      rows,
+      settings,
+      summaryMetrics: [
+        { label: 'Gross Earnings', value: formatCurrency(grossEarnings, currencySymbol) },
+        { label: 'KPI Incentives', value: formatCurrency(kpiEarnings, currencySymbol) },
+        { label: 'Total Deductions', value: formatCurrency(totalDeductions, currencySymbol) },
+        { label: 'Net Take-Home Pay', value: formatCurrency(totalSalary, currencySymbol) },
+      ],
+      orientation: 'portrait',
+    });
   };
 
   // Filter records by selected staff
@@ -305,24 +521,30 @@ export function StaffPayrollDashboard({
               </span>
             )}
           </div>
-          <p className="text-sm text-slate-500 mt-1">Manage basic salary, track attendance, and set custom category incentives by month.</p>
+          <p className="text-sm text-slate-500 mt-1">Manage basic salary, track attendance, lock paid payslips, and configure monthly category incentives.</p>
         </div>
         
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-3 flex-wrap">
           <div className="flex items-center gap-2">
             <label className="text-sm font-bold text-slate-700">Staff:</label>
             <select
               value={selectedStaffId}
               onChange={(e) => setSelectedStaffId(e.target.value)}
+              disabled={staffUsers.length === 0}
               className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-indigo-500"
             >
-              {staffUsers.map(staff => (
-                <option key={staff.id} value={staff.id}>{staff.name} ({staff.role})</option>
-              ))}
+              {staffUsers.length === 0 ? (
+                <option value="">No Staff Accounts</option>
+              ) : (
+                staffUsers.map(staff => (
+                  <option key={staff.id} value={staff.id}>{staff.name} ({staff.role.replace('_', ' ')})</option>
+                ))
+              )}
             </select>
           </div>
           
           <button
+            type="button"
             onClick={openModal}
             className={`flex items-center gap-2 px-4 py-2 text-white rounded-xl text-sm font-bold transition-colors shadow-sm cursor-pointer ${
               canManageKpi 
@@ -336,6 +558,33 @@ export function StaffPayrollDashboard({
           </button>
         </div>
       </div>
+
+      {/* Inline Notification Banner */}
+      {payrollBanner && (
+        <div
+          className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 text-xs font-bold animate-in fade-in ${
+            payrollBanner.type === 'error'
+              ? 'bg-rose-50 border-rose-200 text-rose-800'
+              : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            {payrollBanner.type === 'error' ? (
+              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            )}
+            <span>{payrollBanner.message}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setPayrollBanner(null)}
+            className="opacity-70 hover:opacity-100 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {!canManagePayroll && (
         <div className="p-3.5 bg-amber-50/90 border border-amber-200 rounded-2xl flex items-center justify-between gap-3 text-xs text-amber-900 font-medium">
@@ -352,8 +601,10 @@ export function StaffPayrollDashboard({
         <h3 className="font-bold text-slate-900 text-lg">Monthly Payroll Records</h3>
         {canManagePayroll ? (
           <button
+            type="button"
             onClick={addPayrollRow}
-            className="flex items-center gap-2 px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-sm font-semibold transition-colors cursor-pointer"
+            disabled={!selectedStaffId}
+            className="flex items-center gap-2 px-3 py-1.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-white rounded-lg text-sm font-semibold transition-colors cursor-pointer"
           >
             <Plus className="w-4 h-4" />
             Add Month
@@ -389,7 +640,7 @@ export function StaffPayrollDashboard({
                 <th className="p-4 font-bold text-right text-emerald-600" rowSpan={2}>Total Salary</th>
                 <th className="p-4 font-bold" rowSpan={2}>Review & Feedback</th>
                 <th className="p-4 font-bold text-center" rowSpan={2}>Status</th>
-                <th className="p-4 font-bold text-center" rowSpan={2}></th>
+                <th className="p-4 font-bold text-center" rowSpan={2}>Actions</th>
               </tr>
               {activeKpiCategories.length > 0 && (
                 <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
@@ -405,42 +656,25 @@ export function StaffPayrollDashboard({
               {staffRecords.length === 0 && (
                 <tr>
                   <td colSpan={10 + activeKpiCategories.length} className="p-8 text-center text-slate-400 font-medium">
-                    No payroll records for this staff. Click "Add Month" to begin.
+                    No payroll records for this staff member yet. Click "Add Month" to create a draft payslip.
                   </td>
                 </tr>
               )}
               {staffRecords.map(record => {
                 const monthKpi = allKpiSettings[record.period] || {};
-                
-                // Calculate dynamic KPI total
-                let kpiEarnings = 0;
-                Object.keys(monthKpi).forEach(catId => {
-                  if (monthKpi[catId].isSelected) {
-                    const rate = monthKpi[catId].incentiveRate || 0;
-                    const isAchieved = record.kpiAchieved?.[catId] || false;
-                    if (isAchieved) {
-                      kpiEarnings += rate;
-                    }
-                  }
-                });
-
-                const totalSalary = record.basicSalary 
-                                  + record.attendanceBonus 
-                                  + kpiEarnings 
-                                  - record.fineLate 
-                                  - record.fineAbsent 
-                                  - record.savingsDeduction;
+                const { totalSalary } = computeRecordTotals(record);
+                const isEditable = canManagePayroll && !record.isPaid;
 
                 return (
-                  <tr key={record.id} className="hover:bg-slate-50 transition-colors">
+                  <tr key={record.id} className={`transition-colors ${record.isPaid ? 'bg-emerald-50/20' : 'hover:bg-slate-50'}`}>
                     <td className="p-3">
                       <input 
                         type="month" 
                         value={record.period}
-                        disabled={!canManagePayroll}
+                        disabled={!isEditable}
                         onChange={(e) => updateRecord(record.id, 'period', e.target.value)}
                         className={`border rounded-lg px-2 py-1 font-semibold text-xs ${
-                          canManagePayroll 
+                          isEditable 
                             ? 'bg-transparent border-slate-200 focus:border-indigo-500 focus:outline-none text-slate-900 cursor-pointer hover:bg-white' 
                             : 'bg-slate-50 border-transparent text-slate-600 cursor-not-allowed'
                         }`}
@@ -448,15 +682,27 @@ export function StaffPayrollDashboard({
                     </td>
                     
                     <td className="p-3 text-right">
-                      {canManagePayroll ? (
-                        <input type="number" value={record.basicSalary || ''} onChange={(e) => updateRecord(record.id, 'basicSalary', Number(e.target.value))} className="w-24 text-right bg-transparent border-b border-slate-200 focus:border-indigo-500 focus:outline-none font-semibold" />
+                      {isEditable ? (
+                        <input
+                          type="number"
+                          min={0}
+                          value={record.basicSalary || ''}
+                          onChange={(e) => updateRecord(record.id, 'basicSalary', Number(e.target.value))}
+                          className="w-24 text-right bg-transparent border-b border-slate-200 focus:border-indigo-500 focus:outline-none font-semibold"
+                        />
                       ) : (
                         <span className="font-semibold text-slate-800">{record.basicSalary.toLocaleString()}</span>
                       )}
                     </td>
                     <td className="p-3 text-right">
-                      {canManagePayroll ? (
-                        <input type="number" value={record.attendanceBonus || ''} onChange={(e) => updateRecord(record.id, 'attendanceBonus', Number(e.target.value))} className="w-20 text-right bg-transparent border-b border-slate-200 focus:border-indigo-500 focus:outline-none font-semibold text-emerald-600" />
+                      {isEditable ? (
+                        <input
+                          type="number"
+                          min={0}
+                          value={record.attendanceBonus || ''}
+                          onChange={(e) => updateRecord(record.id, 'attendanceBonus', Number(e.target.value))}
+                          className="w-20 text-right bg-transparent border-b border-slate-200 focus:border-indigo-500 focus:outline-none font-semibold text-emerald-600"
+                        />
                       ) : (
                         <span className="font-semibold text-emerald-600">{(record.attendanceBonus || 0).toLocaleString()}</span>
                       )}
@@ -474,11 +720,11 @@ export function StaffPayrollDashboard({
                           {isActiveInMonth ? (
                             <div className="flex flex-col items-end gap-1">
                               <span className="font-bold text-indigo-700">{earned.toLocaleString()}</span>
-                              <label className={`flex items-center gap-1.5 px-2 py-0.5 rounded transition-colors text-[10px] mt-1 ${canManagePayroll ? 'cursor-pointer hover:bg-white/50' : 'cursor-not-allowed opacity-80'}`}>
+                              <label className={`flex items-center gap-1.5 px-2 py-0.5 rounded transition-colors text-[10px] mt-1 ${isEditable ? 'cursor-pointer hover:bg-white/50' : 'cursor-not-allowed opacity-80'}`}>
                                 <input 
                                   type="checkbox"
                                   checked={isAchieved}
-                                  disabled={!canManagePayroll}
+                                  disabled={!isEditable}
                                   onChange={(e) => toggleKpiAchieved(record.id, cat.id, e.target.checked)}
                                   className="w-3.5 h-3.5 text-indigo-600 rounded border-slate-300 focus:ring-indigo-500"
                                 />
@@ -493,22 +739,40 @@ export function StaffPayrollDashboard({
                     })}
 
                     <td className="p-3 text-right">
-                      {canManagePayroll ? (
-                        <input type="number" value={record.fineLate || ''} onChange={(e) => updateRecord(record.id, 'fineLate', Number(e.target.value))} className="w-20 text-right bg-transparent border-b border-slate-200 focus:border-rose-500 focus:outline-none font-semibold text-rose-600" />
+                      {isEditable ? (
+                        <input
+                          type="number"
+                          min={0}
+                          value={record.fineLate || ''}
+                          onChange={(e) => updateRecord(record.id, 'fineLate', Number(e.target.value))}
+                          className="w-20 text-right bg-transparent border-b border-slate-200 focus:border-rose-500 focus:outline-none font-semibold text-rose-600"
+                        />
                       ) : (
                         <span className="font-semibold text-rose-600">{(record.fineLate || 0).toLocaleString()}</span>
                       )}
                     </td>
                     <td className="p-3 text-right">
-                      {canManagePayroll ? (
-                        <input type="number" value={record.fineAbsent || ''} onChange={(e) => updateRecord(record.id, 'fineAbsent', Number(e.target.value))} className="w-20 text-right bg-transparent border-b border-slate-200 focus:border-rose-500 focus:outline-none font-semibold text-rose-600" />
+                      {isEditable ? (
+                        <input
+                          type="number"
+                          min={0}
+                          value={record.fineAbsent || ''}
+                          onChange={(e) => updateRecord(record.id, 'fineAbsent', Number(e.target.value))}
+                          className="w-20 text-right bg-transparent border-b border-slate-200 focus:border-rose-500 focus:outline-none font-semibold text-rose-600"
+                        />
                       ) : (
                         <span className="font-semibold text-rose-600">{(record.fineAbsent || 0).toLocaleString()}</span>
                       )}
                     </td>
                     <td className="p-3 text-right">
-                      {canManagePayroll ? (
-                        <input type="number" value={record.savingsDeduction || ''} onChange={(e) => updateRecord(record.id, 'savingsDeduction', Number(e.target.value))} className="w-20 text-right bg-transparent border-b border-slate-200 focus:border-amber-500 focus:outline-none font-semibold text-amber-600" />
+                      {isEditable ? (
+                        <input
+                          type="number"
+                          min={0}
+                          value={record.savingsDeduction || ''}
+                          onChange={(e) => updateRecord(record.id, 'savingsDeduction', Number(e.target.value))}
+                          className="w-20 text-right bg-transparent border-b border-slate-200 focus:border-amber-500 focus:outline-none font-semibold text-amber-600"
+                        />
                       ) : (
                         <span className="font-semibold text-amber-600">{(record.savingsDeduction || 0).toLocaleString()}</span>
                       )}
@@ -517,38 +781,77 @@ export function StaffPayrollDashboard({
                       <span className="font-black text-emerald-600 text-base">{totalSalary.toLocaleString()}</span>
                     </td>
                     <td className="p-3">
-                      {canManagePayroll ? (
-                        <input type="text" placeholder="Add notes..." value={record.reviewFeedback || ''} onChange={(e) => updateRecord(record.id, 'reviewFeedback', e.target.value)} className="w-48 bg-transparent border-b border-slate-200 focus:border-indigo-500 focus:outline-none text-xs text-slate-600 placeholder:text-slate-300" />
+                      {isEditable ? (
+                        <input
+                          type="text"
+                          placeholder="Add notes..."
+                          value={record.reviewFeedback || ''}
+                          onChange={(e) => updateRecord(record.id, 'reviewFeedback', e.target.value)}
+                          className="w-48 bg-transparent border-b border-slate-200 focus:border-indigo-500 focus:outline-none text-xs text-slate-600 placeholder:text-slate-300"
+                        />
                       ) : (
                         <span className="text-xs text-slate-600 italic">{record.reviewFeedback || '—'}</span>
                       )}
                     </td>
                     <td className="p-3 text-center">
-                      {canManagePayroll ? (
-                        <label className="flex items-center justify-center cursor-pointer">
-                          <input 
-                            type="checkbox" 
-                            checked={record.isPaid} 
-                            onChange={(e) => updateRecord(record.id, 'isPaid', e.target.checked)}
-                            className="w-5 h-5 text-indigo-600 rounded-md border-slate-300 focus:ring-indigo-500" 
-                          />
-                        </label>
+                      {record.isPaid ? (
+                        <div className="inline-flex items-center gap-1.5">
+                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                            <Lock className="w-3 h-3" />
+                            Paid
+                          </span>
+                          {isOwner && (
+                            <button
+                              type="button"
+                              onClick={() => setPendingAction({ type: 'reopen_paid', record })}
+                              className="p-1 text-slate-400 hover:text-amber-600 hover:bg-amber-50 rounded-lg transition-colors cursor-pointer"
+                              title="Owner Override: Unlock Paid Payslip to Draft"
+                            >
+                              <Unlock className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      ) : canManagePayroll ? (
+                        <button
+                          type="button"
+                          onClick={() => setPendingAction({ type: 'mark_paid', record, netSalary: totalSalary })}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold bg-amber-50 hover:bg-emerald-600 text-amber-800 hover:text-white border border-amber-200 hover:border-emerald-600 transition-colors cursor-pointer"
+                          title="Confirm disbursement and lock payslip"
+                        >
+                          <span>Draft → Pay</span>
+                        </button>
                       ) : (
-                        <span className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-bold ${
-                          record.isPaid 
-                            ? 'bg-emerald-100 text-emerald-800' 
-                            : 'bg-amber-100 text-amber-800'
-                        }`}>
-                          {record.isPaid ? 'Paid' : 'Pending'}
+                        <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-bold bg-amber-100 text-amber-800">
+                          Draft
                         </span>
                       )}
                     </td>
                     <td className="p-3 text-center">
-                      {canManagePayroll && (
-                        <button onClick={() => deletePayrollRow(record.id)} className="text-slate-400 hover:text-rose-500 p-1.5 rounded-lg hover:bg-rose-50 transition-colors cursor-pointer">
-                          <Trash2 className="w-4 h-4" />
+                      <div className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => handleExportPayslipPdf(record)}
+                          className="text-slate-500 hover:text-indigo-600 p-1.5 rounded-lg hover:bg-indigo-50 transition-colors cursor-pointer"
+                          title="Download Official PDF Payslip"
+                        >
+                          <FileText className="w-4 h-4" />
                         </button>
-                      )}
+                        {canManagePayroll && (
+                          <button
+                            type="button"
+                            onClick={() => requestDeletePayrollRow(record)}
+                            disabled={record.isPaid}
+                            className={`p-1.5 rounded-lg transition-colors ${
+                              record.isPaid
+                                ? 'text-slate-300 cursor-not-allowed'
+                                : 'text-slate-400 hover:text-rose-500 hover:bg-rose-50 cursor-pointer'
+                            }`}
+                            title={record.isPaid ? 'Paid payslips are locked and cannot be deleted' : 'Delete draft payslip'}
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 );
@@ -557,6 +860,60 @@ export function StaffPayrollDashboard({
           </table>
         </div>
       </div>
+
+      {/* Confirmation Modal for Payroll State & Delete Guards */}
+      {pendingAction && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl shadow-2xl max-w-md w-full p-6 space-y-4 border border-slate-200 animate-in fade-in zoom-in-95 duration-200">
+            <div className="flex items-start gap-3">
+              <div className={`w-10 h-10 rounded-2xl flex items-center justify-center shrink-0 ${
+                pendingAction.type === 'mark_paid'
+                  ? 'bg-emerald-100 text-emerald-700'
+                  : 'bg-rose-100 text-rose-600'
+              }`}>
+                {pendingAction.type === 'mark_paid' ? <CheckCircle2 className="w-5 h-5" /> : <AlertCircle className="w-5 h-5" />}
+              </div>
+              <div>
+                <h3 className="text-base font-black text-slate-900">
+                  {pendingAction.type === 'delete'
+                    ? `Delete Draft Payslip (${pendingAction.record.period})?`
+                    : pendingAction.type === 'mark_paid'
+                      ? `Confirm Payroll Disbursement (${pendingAction.record.period})?`
+                      : `Reopen Paid Payslip (${pendingAction.record.period})?`}
+                </h3>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  {pendingAction.type === 'delete'
+                    ? `This draft payslip for ${selectedStaff?.name || 'staff'} will be permanently removed.`
+                    : pendingAction.type === 'mark_paid'
+                      ? `Confirm net take-home payout of ${formatCurrency(pendingAction.netSalary, currencySymbol)} for ${selectedStaff?.name || 'staff'}. Once marked Paid, the payslip is locked against edits and deletion.`
+                      : `Owner override: Reopening this Paid payslip back to Draft will allow salary adjustments and will be recorded in the audit trail.`}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setPendingAction(null)}
+                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmPendingAction}
+                className={`px-4 py-2 text-white text-xs font-bold rounded-xl shadow-xs cursor-pointer ${
+                  pendingAction.type === 'mark_paid'
+                    ? 'bg-emerald-600 hover:bg-emerald-700'
+                    : 'bg-rose-600 hover:bg-rose-700'
+                }`}
+              >
+                Confirm
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* KPI Incentive Modal */}
       {isModalOpen && (
@@ -575,6 +932,7 @@ export function StaffPayrollDashboard({
                 <p className="text-xs text-indigo-200 mt-1">Set a fixed flat bonus for achieving target in a specific month.</p>
               </div>
               <button
+                type="button"
                 onClick={() => setIsModalOpen(false)}
                 className="w-8 h-8 rounded-xl bg-white/10 hover:bg-white/20 flex items-center justify-center transition-colors cursor-pointer"
               >
@@ -633,6 +991,7 @@ export function StaffPayrollDashboard({
                             <div className="relative">
                               <input
                                 type="number"
+                                min={0}
                                 value={rate || ''}
                                 disabled={!canManageKpi}
                                 onChange={(e) => updateIncentiveRate(cat.id, Number(e.target.value))}
@@ -642,7 +1001,7 @@ export function StaffPayrollDashboard({
                                 }`}
                               />
                               <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400 pointer-events-none">
-                                Ks
+                                {currencySymbol}
                               </span>
                             </div>
                           </div>
@@ -656,6 +1015,7 @@ export function StaffPayrollDashboard({
             
             <div className="px-6 py-4 bg-slate-50 border-t border-slate-200 flex justify-end gap-3">
               <button
+                type="button"
                 onClick={() => setIsModalOpen(false)}
                 className="px-4 py-2 font-bold text-sm text-slate-600 hover:bg-slate-200 rounded-xl transition-colors cursor-pointer"
               >
@@ -663,6 +1023,7 @@ export function StaffPayrollDashboard({
               </button>
               {canManageKpi && (
                 <button
+                  type="button"
                   onClick={handleSaveKpiSettings}
                   className="px-5 py-2 font-bold text-sm text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl shadow-xs flex items-center gap-2 transition-colors cursor-pointer"
                 >
@@ -677,4 +1038,3 @@ export function StaffPayrollDashboard({
     </div>
   );
 }
-

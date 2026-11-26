@@ -719,12 +719,43 @@ export const StorageService = {
       activeStorageSyncHandler.onStaffUserUpsert(user);
     }
   },
-  deleteStaffUser: (id: string, triggerSync = true) => {
-    const users = StorageService.getStaffUsers().filter(u => u.id !== id);
+  deleteStaffUser: (
+    id: string,
+    triggerSync = true,
+    currentStaffId?: string
+  ): { success: boolean; error?: string } => {
+    const existingUsers = StorageService.getStaffUsers();
+    const target = existingUsers.find(u => u.id === id);
+    if (!target) {
+      return { success: false, error: 'Staff account not found.' };
+    }
+
+    const activeId = currentStaffId || StorageService.getSettings().currentStaffId;
+    if (activeId && target.id === activeId) {
+      return {
+        success: false,
+        error: 'Cannot delete the currently logged-in terminal operator. Switch to another Owner account first.',
+      };
+    }
+
+    if (target.role === 'Owner' && target.active !== false) {
+      const otherActiveOwners = existingUsers.filter(
+        u => u.id !== id && u.role === 'Owner' && u.active !== false
+      );
+      if (otherActiveOwners.length === 0) {
+        return {
+          success: false,
+          error: 'Cannot delete the last remaining active Owner account. At least one active Owner is required.',
+        };
+      }
+    }
+
+    const users = existingUsers.filter(u => u.id !== id);
     StorageService.saveStaffUsers(users, false);
     if (triggerSync && activeStorageSyncHandler?.onStaffUserDelete) {
       activeStorageSyncHandler.onStaffUserDelete(id);
     }
+    return { success: true };
   },
 
   // Role Permissions
