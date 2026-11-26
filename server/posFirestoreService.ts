@@ -66,6 +66,52 @@ export function getServerStateSnapshot(): Record<string, any> | null {
   return serverStateSnapshotGetter ? serverStateSnapshotGetter() : null;
 }
 
+// Lightweight TTL cache for settings/global so Telegram webhook/polling checks never scan full collections
+const GLOBAL_SETTINGS_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+let cachedGlobalSettings: ShopSettings | undefined = undefined;
+let cachedGlobalSettingsFetchedAt = 0;
+
+export function invalidateGlobalSettingsCache() {
+  cachedGlobalSettings = undefined;
+  cachedGlobalSettingsFetchedAt = 0;
+}
+
+/**
+ * Fetches ONLY the single `settings/global` document with an in-memory TTL cache.
+ * Prevents background polling and webhook header verification from scanning products/sales/expenses/purchases.
+ */
+export async function fetchGlobalSettings(forceRefresh = false): Promise<ShopSettings | undefined> {
+  const now = Date.now();
+  if (
+    !forceRefresh &&
+    cachedGlobalSettingsFetchedAt > 0 &&
+    now - cachedGlobalSettingsFetchedAt < GLOBAL_SETTINGS_CACHE_TTL_MS
+  ) {
+    return cachedGlobalSettings;
+  }
+
+  const authedUser = await ensureAuth();
+  if (authedUser) {
+    try {
+      const settingsSnap = await getDoc(doc(db, 'settings', 'global'));
+      cachedGlobalSettings = settingsSnap.exists()
+        ? (settingsSnap.data() as ShopSettings)
+        : undefined;
+      cachedGlobalSettingsFetchedAt = now;
+      return cachedGlobalSettings;
+    } catch (err: any) {
+      console.warn('[FirestoreService] Failed to fetch settings/global:', err?.message || err);
+    }
+  }
+
+  const serverState = getServerStateSnapshot();
+  if (serverState?.settings) {
+    return serverState.settings as ShopSettings;
+  }
+
+  return cachedGlobalSettings;
+}
+
 /**
  * Fetches current POS and inventory state directly from the Firestore database
  * to construct a fresh PosDataContext for report and inventory evaluation.
@@ -266,6 +312,7 @@ export async function updateSettingSecretInFirestore(key: string, value: any): P
       },
       { merge: true }
     );
+    invalidateGlobalSettingsCache();
     console.log(`[FirestoreService] Successfully updated setting secrets.${key} in Firestore.`);
     return true;
   } catch (err: any) {

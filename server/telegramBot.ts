@@ -1,5 +1,5 @@
 import type { Request, Response } from 'express';
-import { randomUUID } from 'crypto';
+import { randomUUID, timingSafeEqual } from 'crypto';
 import OpenAI, { toFile } from 'openai';
 import {
   openAiAssistantTools,
@@ -14,6 +14,7 @@ import {
 } from './aiAssistant';
 import {
   fetchPosDataContext,
+  fetchGlobalSettings,
   persistProductToFirestore,
   persistProductPriceUpdateToFirestore,
   updateSettingSecretInFirestore,
@@ -437,8 +438,8 @@ export async function getTelegramWebhookInfo(
  */
 export async function handleSetupTelegramWebhook(req: Request, res: Response) {
   try {
-    const context = await fetchPosDataContext();
-    const token = getTelegramBotToken(context.settings);
+    const settings = await fetchGlobalSettings(true);
+    const token = getTelegramBotToken(settings);
 
     if (!token) {
       return res.status(400).json({
@@ -470,7 +471,7 @@ export async function handleSetupTelegramWebhook(req: Request, res: Response) {
 
     const secretToken =
       process.env.TELEGRAM_SECRET_TOKEN ||
-      (context.settings as any)?.secrets?.telegramSecretToken ||
+      (settings as any)?.secrets?.telegramSecretToken ||
       undefined;
 
     console.log(
@@ -494,7 +495,7 @@ export async function handleSetupTelegramWebhook(req: Request, res: Response) {
       webhookUrl: targetUrl,
       telegramResponse: setRes,
       currentWebhookInfo: infoRes.result || null,
-      authorizedChatIdsCount: getAuthorizedTelegramIds(context.settings).size,
+      authorizedChatIdsCount: getAuthorizedTelegramIds(settings).size,
     });
   } catch (error: any) {
     console.error('[TelegramBot] Error in setup-telegram-webhook endpoint:', error);
@@ -510,8 +511,8 @@ export async function handleSetupTelegramWebhook(req: Request, res: Response) {
  */
 export async function handleTelegramWebhookInfo(req: Request, res: Response) {
   try {
-    const context = await fetchPosDataContext();
-    const token = getTelegramBotToken(context.settings);
+    const settings = await fetchGlobalSettings(true);
+    const token = getTelegramBotToken(settings);
 
     if (!token) {
       return res.status(400).json({
@@ -524,7 +525,7 @@ export async function handleTelegramWebhookInfo(req: Request, res: Response) {
     return res.json({
       success: true,
       data: info.result || null,
-      authorizedIds: Array.from(getAuthorizedTelegramIds(context.settings)),
+      authorizedIds: Array.from(getAuthorizedTelegramIds(settings)),
     });
   } catch (error: any) {
     return res.status(500).json({
@@ -534,8 +535,17 @@ export async function handleTelegramWebhookInfo(req: Request, res: Response) {
   }
 }
 
+function timingSafeCompareStrings(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
 /**
  * Main Direct Two-Way Telegram Webhook Receiver: POST /api/webhook/telegram
+ * Cloud Run Safe: Awaits update processing (bounded to 50s) BEFORE sending HTTP 200
+ * so Cloud Run keeps CPU allocated until Firestore, AI, and Telegram reply complete.
  */
 export async function handleTelegramWebhook(
   req: Request,
@@ -543,34 +553,56 @@ export async function handleTelegramWebhook(
   getOpenAI: () => OpenAI,
   getGenAI: () => any
 ) {
-  // Acknowledge Telegram immediately with 200 OK
-  res.status(200).json({ ok: true });
-
   try {
     const update = req.body;
     if (!update || typeof update !== 'object') {
-      return;
+      return res.status(200).json({ ok: true });
     }
 
-    const context = await fetchPosDataContext();
-
-    // Check Telegram secret token header for security (matches setWebhook configuration)
+    // Read secret token from .env first (0 Firestore reads), falling back to TTL-cached settings/global
+    const envSecret = (process.env.TELEGRAM_SECRET_TOKEN || '').trim();
+    const cachedSettings = envSecret ? undefined : await fetchGlobalSettings();
     const secretToken =
-      process.env.TELEGRAM_SECRET_TOKEN ||
-      (context.settings as any)?.secrets?.telegramSecretToken;
+      envSecret ||
+      String((cachedSettings as any)?.secrets?.telegramSecretToken || '').trim();
+
     if (secretToken) {
-      const headerSecret = req.headers['x-telegram-bot-api-secret-token'];
-      if (headerSecret !== secretToken) {
+      const headerSecretRaw = req.headers['x-telegram-bot-api-secret-token'];
+      const headerSecret = typeof headerSecretRaw === 'string' ? headerSecretRaw.trim() : '';
+      if (!headerSecret || !timingSafeCompareStrings(headerSecret, secretToken)) {
         console.warn(
           '[TelegramBot Security] Rejected webhook update: Invalid or missing X-Telegram-Bot-Api-Secret-Token header.'
         );
-        return;
+        return res.status(403).json({ ok: false, error: 'Forbidden' });
       }
     }
 
-    await processTelegramUpdate(update, getOpenAI, getGenAI);
+    // Await processing BEFORE returning 200 OK so Cloud Run never freezes container CPU mid-flight.
+    // Bounded at 50s so we always answer inside Telegram's 60s webhook delivery window.
+    const WEBHOOK_DEADLINE_MS = 50_000;
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        processTelegramUpdate(update, getOpenAI, getGenAI),
+        new Promise<void>((resolve) => {
+          deadlineTimer = setTimeout(() => {
+            console.warn('[TelegramBot Webhook] Reached 50s response deadline; returning 200 OK to Telegram.');
+            resolve();
+          }, WEBHOOK_DEADLINE_MS);
+        }),
+      ]);
+    } finally {
+      if (deadlineTimer) clearTimeout(deadlineTimer);
+    }
+
+    if (!res.headersSent) {
+      return res.status(200).json({ ok: true });
+    }
   } catch (error: any) {
     console.error('[TelegramBot] Error handling webhook update:', error);
+    if (!res.headersSent) {
+      return res.status(200).json({ ok: true });
+    }
   }
 }
 
@@ -604,8 +636,9 @@ export async function startTelegramPolling(
 
     while (isPollingActive) {
       try {
-        const context = await fetchPosDataContext();
-        const botToken = getTelegramBotToken(context.settings);
+        // Read token from .env first (0 Firestore reads), falling back to TTL-cached settings/global (never full collections!)
+        const envBotToken = getTelegramBotToken();
+        const botToken = envBotToken || getTelegramBotToken(await fetchGlobalSettings());
 
         if (!botToken) {
           await new Promise((resolve) => setTimeout(resolve, 15000));
@@ -734,10 +767,7 @@ export async function processTelegramUpdate(
       return;
     }
 
-    // 1. Fetch live POS Data Context from Firestore
-    const context = await fetchPosDataContext();
-
-    // Check for callback queries (inline button presses) or standard/edited messages
+    // Check for callback queries (inline button presses) or standard/edited messages before touching Firestore
     const callbackQuery = update.callback_query;
     const message = update.message || update.edited_message || callbackQuery?.message;
 
@@ -758,6 +788,9 @@ export async function processTelegramUpdate(
       return;
     }
 
+    // 1. Load lightweight cached settings/global first (avoids scanning 4 full collections for unauthorized/duplicate/menu updates)
+    const settings = await fetchGlobalSettings();
+
     // Atomic Distributed Deduplication Lock:
     // Ensures that if multiple server workers or redundant network updates deliver the same query,
     // ONLY the first worker claims it, completely preventing duplicate answers.
@@ -774,7 +807,7 @@ export async function processTelegramUpdate(
       return;
     }
 
-    const botToken = getTelegramBotToken(context.settings);
+    const botToken = getTelegramBotToken(settings);
     if (!botToken) {
       console.error('[TelegramBot] Incoming message received but TELEGRAM_BOT_TOKEN is not set.');
       return;
@@ -792,8 +825,8 @@ export async function processTelegramUpdate(
       }
     }
 
-    // 2. Security Check: Verify authorized Chat ID or User ID
-    const authorized = isTelegramAuthorized(chatId, userId, context.settings);
+    // 2. Security Check: Verify authorized Chat ID or User ID BEFORE reading POS collections
+    const authorized = isTelegramAuthorized(chatId, userId, settings);
     if (!authorized) {
       console.warn(
         `[TelegramBot] Unauthorized message attempt from Chat ID: ${chatId} (User: ${userId} - ${senderName})`
@@ -802,17 +835,6 @@ export async function processTelegramUpdate(
         botToken,
         chatId,
         `⛔ *Access Restricted: Unauthorized Chat*\n\nYour Telegram Chat ID is: \`${chatId}\` (User ID: \`${userId || 'N/A'}\`).\n\nThis POS AI Assistant is restricted to authorized store owners and managers.\n\nTo grant access, add your Chat ID to \`TELEGRAM_ALLOWED_CHAT_IDS\` in \`.env\` or store settings.`,
-        messageId
-      );
-      return;
-    }
-
-    // R12: Surface Firestore read failure immediately so Telegram never reports "0 sales" when database access is unavailable
-    if (context.dataUnavailable) {
-      await sendTelegramMessage(
-        botToken,
-        chatId,
-        `⚠️ *Data Unavailable*\n\n${context.dataUnavailableReason || 'The server cannot read Firestore because MCP_AUTH_EMAIL / MCP_AUTH_PASSWORD are not configured or access was denied.'}\n\n_Refusing to report sales or inventory figures so zero-value false answers are never returned._`,
         messageId
       );
       return;
@@ -936,15 +958,15 @@ export async function processTelegramUpdate(
       }
     }
 
-    // 4. Handle /start, /menu, and /help commands
+    // 4. Handle /start, /menu, and /help commands (zero POS collection reads)
     if (userText === '/start' || userText === '/menu' || userText === '/help') {
       const activeModelId =
-        (context.settings as any)?.secrets?.telegramBotModel ||
-        (context.settings as any)?.telegramBotModel ||
+        (settings as any)?.secrets?.telegramBotModel ||
+        (settings as any)?.telegramBotModel ||
         process.env.TELEGRAM_AI_MODEL ||
         'gpt-5.6-luna';
 
-      const shopName = context.settings?.shopName || 'Win Mobile';
+      const shopName = settings?.shopName || 'Win Mobile';
       const welcomeMessage = `👋 *Welcome to ${shopName} POS Assistant, ${senderName}!*
 
 I am your direct, real-time AI store manager connected to your live Firestore POS database. You can chat with me in text or voice messages in Burmese or English!
@@ -991,14 +1013,14 @@ _Your Telegram Chat ID: \`${chatId}\`_`;
       return;
     }
 
-    // 4b. Handle /model command for checking or switching models
+    // 4b. Handle /model command for checking or switching models (zero POS collection reads)
     if (userText.startsWith('/model')) {
       const parts = userText.split(/\s+/);
       const requestedModel = parts[1]?.toLowerCase()?.trim();
 
       const currentModel =
-        (context.settings as any)?.secrets?.telegramBotModel ||
-        (context.settings as any)?.telegramBotModel ||
+        (settings as any)?.secrets?.telegramBotModel ||
+        (settings as any)?.telegramBotModel ||
         process.env.TELEGRAM_AI_MODEL ||
         'gpt-5.6-luna';
 
@@ -1045,8 +1067,22 @@ _Your Telegram Chat ID: \`${chatId}\`_`;
       return;
     }
 
-    // 5. Send typing indicator while AI processes
+    // 5. Send typing indicator while fetching live POS data and processing AI query
     await sendTelegramChatAction(botToken, chatId, 'typing');
+
+    // Fetch live POS Data Context from Firestore ONCE for authorized business queries
+    const context = await fetchPosDataContext();
+
+    // R12: Surface Firestore read failure immediately so Telegram never reports "0 sales" when database access is unavailable
+    if (context.dataUnavailable) {
+      await sendTelegramMessage(
+        botToken,
+        chatId,
+        `⚠️ *Data Unavailable*\n\n${context.dataUnavailableReason || 'The server cannot read Firestore because MCP_AUTH_EMAIL / MCP_AUTH_PASSWORD are not configured or access was denied.'}\n\n_Refusing to report sales or inventory figures so zero-value false answers are never returned._`,
+        messageId
+      );
+      return;
+    }
 
     // 6. Determine active model from settings or env
     const rawSelectedModel =

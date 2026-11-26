@@ -3180,15 +3180,23 @@ Ensure all numbers are integers without commas.`;
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Mobile Shop POS server running at http://0.0.0.0:${PORT}`);
 
-    // Automatically initialize direct Telegram bot long-polling if not explicitly disabled
-    if (process.env.TELEGRAM_DISABLE_POLLING !== 'true') {
+    // Cloud Run / Production defaults to Webhook mode (zero idle Firestore reads, scale-to-zero compatible).
+    // Long-polling only auto-starts in local development unless explicitly opted in via TELEGRAM_ENABLE_POLLING=true.
+    const isCloudRunOrProd = Boolean(process.env.K_SERVICE) || process.env.NODE_ENV === 'production';
+    const shouldAutoStartPolling =
+      process.env.TELEGRAM_DISABLE_POLLING !== 'true' &&
+      (!isCloudRunOrProd || process.env.TELEGRAM_ENABLE_POLLING === 'true');
+
+    if (shouldAutoStartPolling) {
       try {
         startTelegramPolling(getOpenAI, getGenAI);
       } catch (pollErr) {
         console.warn('[TelegramBot] Could not auto-start polling on boot:', pollErr);
       }
     } else {
-      console.log('[TelegramBot] Polling is disabled via TELEGRAM_DISABLE_POLLING=true');
+      console.log(
+        `[TelegramBot] Webhook mode active (polling disabled on ${isCloudRunOrProd ? 'Cloud Run/production' : 'config'}). Configure POST /api/webhook/telegram via /api/setup-telegram-webhook.`
+      );
     }
   });
 
