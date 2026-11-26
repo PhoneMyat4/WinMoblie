@@ -22,6 +22,7 @@ import {
   acquireTelegramPollingLease,
   getTelegramPollingOffset,
   saveTelegramPollingOffset,
+  type FetchPosDataOptions,
 } from './posFirestoreService';
 import { executePostProductAdToFacebook } from './facebookPostService';
 import { generateServerReportPdf } from './reportPdfGenerator';
@@ -1070,8 +1071,66 @@ _Your Telegram Chat ID: \`${chatId}\`_`;
     // 5. Send typing indicator while fetching live POS data and processing AI query
     await sendTelegramChatAction(botToken, chatId, 'typing');
 
-    // Fetch live POS Data Context from Firestore ONCE for authorized business queries
-    const context = await fetchPosDataContext();
+    // Infer the minimal Firestore date window & collections needed for this query
+    const lowerText = userText.toLowerCase();
+    const fetchOptions: FetchPosDataOptions = (() => {
+      // Price list / pure stock / price update queries do not need sales, expenses, or purchases
+      const mentionsFinancialsOrHistory =
+        /(sale|profit|cogs|margin|revenue|expense|purchase|z-report|z report|daily|monthly|annual|year|week|dead stock|aging|imei|lifecycle|trace|ledger|p&l|dossier|အရောင်း|အမြတ်|ကုန်ကျ|အစီရင်ခံစာ|နှစ်ချုပ်|ဒီနေ့|ဒီလ)/i.test(
+          userText
+        ) || /\b\d{14,16}\b/.test(userText);
+
+      if (
+        (isCallbackQuery && callbackData === 'cmd_price_list') ||
+        (!isCallbackQuery &&
+          !mentionsFinancialsOrHistory &&
+          /(price|stock|inventory|available|facebook|post|ad|စျေး|ဈေး|လက်ကျန်|ပစ္စည်း)/i.test(userText))
+      ) {
+        return {
+          includeProducts: true,
+          includeSales: false,
+          includeExpenses: false,
+          includePurchases: false,
+        };
+      }
+
+      // Full history when tracing a specific IMEI/serial or explicitly querying past years / all-time
+      const currentYear = new Date().getFullYear();
+      const yearMatches = lowerText.match(/\b(202\d)\b/g);
+      const asksOlderYear = Boolean(yearMatches?.some((y) => Number(y) < currentYear));
+      if (
+        /(imei|lifecycle|trace|all[\s-]?time)/i.test(lowerText) ||
+        /\b\d{14,16}\b/.test(userText) ||
+        asksOlderYear
+      ) {
+        return { salesDays: null };
+      }
+
+      // Annual / yearly reports need ~1 full year
+      if (/(annual|yearly|this year|နှစ်ချုပ်|တစ်နှစ်)/i.test(userText)) {
+        return { salesDays: 370 };
+      }
+
+      // Daily / Z-report / today queries only need the last 7 days
+      const asksLongerPeriod = /(month|monthly|quarter|30\s*days|60\s*days|90\s*days|aging|dead stock|ဒီလ|လချုပ်)/i.test(
+        userText
+      );
+      if (
+        !asksLongerPeriod &&
+        ((isCallbackQuery && (callbackData === 'cmd_daily_sale' || callbackData === 'cmd_gross_profit')) ||
+          /(today|yesterday|daily|z-report|z report|ဒီနေ့|ယနေ့|မနေ့)/i.test(userText))
+      ) {
+        return { salesDays: 7 };
+      }
+
+      // Default: 95-day rolling window (covers current/last month + 90-day aging/velocity)
+      return { salesDays: 95 };
+    })();
+
+    // Fetch live POS Data Context from Firestore ONCE using indexed date-range queries
+    const context = await fetchPosDataContext(fetchOptions);
+    // Server-verified authorization: isTelegramAuthorized() already validated Chat/User ID against TELEGRAM_ALLOWED_CHAT_IDS
+    context.isAdmin = true;
 
     // R12: Surface Firestore read failure immediately so Telegram never reports "0 sales" when database access is unavailable
     if (context.dataUnavailable) {
@@ -1263,8 +1322,6 @@ TELEGRAM BOT SPECIFIC MANDATES & STRICT SAFEGUARDS:
             parsedArgs = {};
           }
 
-          parsedArgs.isAdmin = true;
-
           console.log(`[TelegramBot] Executing Tool Call: ${functionName} with args:`, parsedArgs);
 
           let executionResult: any = null;
@@ -1275,9 +1332,15 @@ TELEGRAM BOT SPECIFIC MANDATES & STRICT SAFEGUARDS:
 
             const pdfData = executeGeneratePdfReport(parsedArgs, context);
 
-            try {
-              // 1. Generate PDF Buffer natively on the Node.js server using jspdf and jspdf-autotable
-              const { buffer, filename, reportName } = generateServerReportPdf(pdfData);
+            if (pdfData?.error || pdfData?.success === false) {
+              executionResult = {
+                ...pdfData,
+                deliveredToTelegram: false,
+              };
+            } else {
+              try {
+                // 1. Generate PDF Buffer natively on the Node.js server using PDFKit + NotoSansMyanmar
+                const { buffer, filename, reportName } = await generateServerReportPdf(pdfData);
               console.log(
                 `[TelegramBot] Generated PDF buffer for '${filename}' (${buffer.length} bytes). Posting to Telegram sendDocument API...`
               );
@@ -1313,13 +1376,14 @@ TELEGRAM BOT SPECIFIC MANDATES & STRICT SAFEGUARDS:
                   error: docRes.description || 'Telegram sendDocument API failed',
                 };
               }
-            } catch (pdfErr: any) {
-              console.error('[TelegramBot] Failed to render or deliver PDF Buffer:', pdfErr);
-              executionResult = {
-                ...pdfData,
-                deliveredToTelegram: false,
-                pdfRenderError: pdfErr?.message || 'Server PDF render failed',
-              };
+              } catch (pdfErr: any) {
+                console.error('[TelegramBot] Failed to render or deliver PDF Buffer:', pdfErr);
+                executionResult = {
+                  ...pdfData,
+                  deliveredToTelegram: false,
+                  pdfRenderError: pdfErr?.message || 'Server PDF render failed',
+                };
+              }
             }
           } else if (functionName === 'query_pos_reports') {
             executionResult = executeQueryPosReports(parsedArgs, context);
@@ -1411,22 +1475,26 @@ TELEGRAM BOT SPECIFIC MANDATES & STRICT SAFEGUARDS:
 
       try {
         const proactivePdfData = executeGeneratePdfReport({ report_type: targetReportType }, context);
-        const { buffer, filename, reportName } = generateServerReportPdf(proactivePdfData);
+        if (proactivePdfData?.error || proactivePdfData?.success === false) {
+          console.warn('[TelegramBot] Proactive PDF generation declined:', proactivePdfData?.error);
+        } else {
+          const { buffer, filename, reportName } = await generateServerReportPdf(proactivePdfData);
 
-        const docRes = await sendTelegramDocument(
-          botToken,
-          chatId,
-          buffer,
-          filename,
-          `📄 *${reportName}*\n📅 Period: ${proactivePdfData.date || 'Today'}\n🏪 Shop: ${context.settings?.shopName || 'Win Mobile & Gadgets'}`,
-          messageId
-        );
+          const docRes = await sendTelegramDocument(
+            botToken,
+            chatId,
+            buffer,
+            filename,
+            `📄 *${reportName}*\n📅 Period: ${proactivePdfData.date || 'Today'}\n🏪 Shop: ${context.settings?.shopName || 'Win Mobile & Gadgets'}`,
+            messageId
+          );
 
-        if (docRes.ok) {
-          pdfDeliveredDirectly = true;
-          deliveredPdfFilename = filename;
-          deliveredPdfName = reportName;
-          console.log(`[TelegramBot] Proactive PDF '${filename}' successfully delivered to Chat ${chatId}`);
+          if (docRes.ok) {
+            pdfDeliveredDirectly = true;
+            deliveredPdfFilename = filename;
+            deliveredPdfName = reportName;
+            console.log(`[TelegramBot] Proactive PDF '${filename}' successfully delivered to Chat ${chatId}`);
+          }
         }
       } catch (proactiveErr) {
         console.error('[TelegramBot] Proactive PDF delivery failed:', proactiveErr);

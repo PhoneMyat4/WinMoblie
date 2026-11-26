@@ -1,12 +1,65 @@
-import { jsPDF } from 'jspdf';
-import autoTable from 'jspdf-autotable';
-import type { PosDataContext } from './aiAssistant';
+import fs from 'fs';
+import path from 'path';
+import PDFDocument from 'pdfkit';
 import type { ShopSettings } from '../src/types';
 
 export interface GeneratePdfResult {
   buffer: Buffer;
   filename: string;
   reportName: string;
+}
+
+const FONT_REGULAR_NAME = 'NotoSansMyanmar';
+const FONT_BOLD_NAME = 'NotoSansMyanmar-Bold';
+
+function resolveFontPath(fileName: string): string | null {
+  const candidates = [
+    path.resolve(process.cwd(), 'server', 'fonts', fileName),
+    path.resolve(__dirname, 'fonts', fileName),
+    path.resolve(__dirname, '..', 'server', 'fonts', fileName),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+interface ResolvedFonts {
+  regular: string;
+  bold: string;
+}
+
+function registerReportFonts(doc: PDFKit.PDFDocument): ResolvedFonts {
+  const regularPath = resolveFontPath('NotoSansMyanmar-Regular.ttf');
+  const boldPath = resolveFontPath('NotoSansMyanmar-Bold.ttf');
+
+  let regular = 'Helvetica';
+  let bold = 'Helvetica-Bold';
+
+  if (regularPath) {
+    try {
+      doc.registerFont(FONT_REGULAR_NAME, regularPath);
+      regular = FONT_REGULAR_NAME;
+    } catch (err) {
+      console.warn('[ReportPdfGenerator] Could not register NotoSansMyanmar-Regular.ttf:', err);
+    }
+  }
+
+  if (boldPath) {
+    try {
+      doc.registerFont(FONT_BOLD_NAME, boldPath);
+      bold = FONT_BOLD_NAME;
+    } catch (err) {
+      console.warn('[ReportPdfGenerator] Could not register NotoSansMyanmar-Bold.ttf:', err);
+      bold = regular;
+    }
+  } else if (regular === FONT_REGULAR_NAME) {
+    bold = FONT_REGULAR_NAME;
+  }
+
+  return { regular, bold };
 }
 
 function formatNumber(num: number): string {
@@ -17,477 +70,693 @@ function formatCurrency(amount: number, currency = 'Ks'): string {
   return `${formatNumber(Math.round(amount))} ${currency}`;
 }
 
+function formatMyanmarTimestamp(): string {
+  const mmtMs = Date.now() + 6.5 * 60 * 60 * 1000;
+  return `${new Date(mmtMs).toISOString().replace('T', ' ').slice(0, 19)} MMT`;
+}
+
+function createPdfBuffer(buildFn: (doc: PDFKit.PDFDocument, fonts: ResolvedFonts) => void): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const doc = new PDFDocument({
+      size: 'A4',
+      layout: 'portrait',
+      margins: { top: 36, bottom: 40, left: 36, right: 36 },
+      bufferPages: true,
+      autoFirstPage: true,
+    });
+
+    const chunks: Buffer[] = [];
+    doc.on('data', (chunk: Buffer) => chunks.push(chunk));
+    doc.on('end', () => resolve(Buffer.concat(chunks)));
+    doc.on('error', (err: Error) => reject(err));
+
+    try {
+      const fonts = registerReportFonts(doc);
+      doc.font(fonts.regular);
+      buildFn(doc, fonts);
+      doc.end();
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+const PAGE_MARGIN = 36; // ~12.7mm
+const FOOTER_SAFE_Y = 786; // A4 height is 841.89pt
+
 /**
- * Draws the professional executive header onto the jsPDF document.
+ * Draws the professional executive header onto the PDFKit document.
+ * Returns the next available Y coordinate below the header.
  */
 function drawHeader(
-  doc: jsPDF,
+  doc: PDFKit.PDFDocument,
+  fonts: ResolvedFonts,
   settings: ShopSettings | undefined,
   title: string,
   subtitle: string,
   badgeText: string,
-  badgeColor: [number, number, number] = [79, 70, 229]
-) {
-  const pageWidth = doc.internal.pageSize.getWidth();
+  badgeHex = '#4F46E5'
+): number {
+  const pageWidth = doc.page.width;
   const shopName = settings?.shopName || 'Win Mobile & Gadgets';
   const shopTagline = settings?.tagline || 'Point of Sale & Inventory Management ERP';
   const phone = settings?.phone || '';
 
   // Top Dark Bar
-  doc.setFillColor(15, 23, 42); // slate-900
-  doc.rect(0, 0, pageWidth, 24, 'F');
+  doc.save();
+  doc.rect(0, 0, pageWidth, 66).fill('#0F172A');
+  // Colored Accent Stripe
+  doc.rect(0, 66, pageWidth, 4).fill(badgeHex);
 
-  // Colored Stripe
-  doc.setFillColor(badgeColor[0], badgeColor[1], badgeColor[2]);
-  doc.rect(0, 24, pageWidth, 2, 'F');
-
-  // Brand Name
-  doc.setTextColor(255, 255, 255);
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(13);
-  doc.text(shopName.toUpperCase(), 14, 10);
+  // Shop Name (preserves Burmese casing naturally; uppercase only if ASCII-only)
+  const displayShopName = /^[\x00-\x7F]+$/.test(shopName) ? shopName.toUpperCase() : shopName;
+  doc
+    .font(fonts.bold)
+    .fontSize(13)
+    .fillColor('#FFFFFF')
+    .text(displayShopName, PAGE_MARGIN, 16, {
+      width: pageWidth - PAGE_MARGIN * 2 - 170,
+      lineBreak: false,
+      ellipsis: true,
+    });
 
   // Tagline
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(7.5);
-  doc.setTextColor(148, 163, 184); // slate-400
-  doc.text(shopTagline, 14, 16);
+  doc
+    .font(fonts.regular)
+    .fontSize(8)
+    .fillColor('#94A3B8')
+    .text(shopTagline, PAGE_MARGIN, 38, {
+      width: pageWidth - PAGE_MARGIN * 2 - 170,
+      lineBreak: false,
+      ellipsis: true,
+    });
 
-  // Right-aligned contact & date
-  doc.setFontSize(7.5);
-  doc.setTextColor(203, 213, 225);
+  // Right-aligned contact & generation time
+  const rightColWidth = 170;
+  const rightColX = pageWidth - PAGE_MARGIN - rightColWidth;
+  doc.font(fonts.regular).fontSize(7.5).fillColor('#CBD5E1');
   if (phone) {
-    doc.text(`Tel: ${phone}`, pageWidth - 14, 10, { align: 'right' });
+    doc.text(`Tel: ${phone}`, rightColX, 18, {
+      width: rightColWidth,
+      align: 'right',
+      lineBreak: false,
+    });
   }
-  const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 19);
-  doc.text(`Generated: ${nowStr}`, pageWidth - 14, 16, { align: 'right' });
+  doc.text(`Generated: ${formatMyanmarTimestamp()}`, rightColX, 38, {
+    width: rightColWidth,
+    align: 'right',
+    lineBreak: false,
+  });
 
-  // Document Title
-  doc.setTextColor(15, 23, 42);
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(14);
-  doc.text(title, 14, 34);
+  // Badge Pill on the right below banner
+  doc.font(fonts.bold).fontSize(7.5);
+  const badgePaddingX = 10;
+  const badgeWidth = Math.max(78, doc.widthOfString(badgeText) + badgePaddingX * 2);
+  const badgeX = pageWidth - PAGE_MARGIN - badgeWidth;
+  const badgeY = 82;
+  doc.roundedRect(badgeX, badgeY, badgeWidth, 18, 4).fill(badgeHex);
+  doc
+    .fillColor('#FFFFFF')
+    .text(badgeText, badgeX, badgeY + 4, {
+      width: badgeWidth,
+      align: 'center',
+      lineBreak: false,
+    });
 
-  // Subtitle
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(8.5);
-  doc.setTextColor(100, 116, 139);
-  doc.text(subtitle, 14, 40);
+  // Document Title & Subtitle
+  const titleMaxWidth = pageWidth - PAGE_MARGIN * 2 - badgeWidth - 12;
+  doc
+    .font(fonts.bold)
+    .fontSize(13)
+    .fillColor('#0F172A')
+    .text(title, PAGE_MARGIN, 80, {
+      width: titleMaxWidth,
+      lineBreak: false,
+      ellipsis: true,
+    });
 
-  // Badge pill on the right
-  const badgeWidth = doc.getTextWidth(badgeText) + 8;
-  const badgeX = pageWidth - 14 - badgeWidth;
-  doc.setFillColor(badgeColor[0], badgeColor[1], badgeColor[2]);
-  doc.roundedRect(badgeX, 30, badgeWidth, 6.5, 2, 2, 'F');
-  doc.setTextColor(255, 255, 255);
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(7.5);
-  doc.text(badgeText, badgeX + 4, 34.5);
+  doc
+    .font(fonts.regular)
+    .fontSize(8.5)
+    .fillColor('#64748B')
+    .text(subtitle, PAGE_MARGIN, 100, {
+      width: pageWidth - PAGE_MARGIN * 2,
+      lineBreak: false,
+      ellipsis: true,
+    });
+
+  doc.restore();
+  return 122;
 }
 
 /**
- * Draws running footer and page numbers
+ * Draws KPI Stat Cards in a single horizontal row and returns the next Y position.
  */
-function drawFooter(doc: jsPDF, settings: ShopSettings | undefined, docTitle: string) {
-  const pageCount = (doc as any).internal.getNumberOfPages();
-  const pageWidth = doc.internal.pageSize.getWidth();
-  const pageHeight = doc.internal.pageSize.getHeight();
+function drawKpiCards(
+  doc: PDFKit.PDFDocument,
+  fonts: ResolvedFonts,
+  startY: number,
+  kpis: Array<{ label: string; value: string; color: string }>
+): number {
+  if (!kpis.length) return startY;
+  const contentWidth = doc.page.width - PAGE_MARGIN * 2;
+  const gap = 8;
+  const count = kpis.length;
+  const cardWidth = (contentWidth - gap * (count - 1)) / count;
+  const cardHeight = 42;
+
+  kpis.forEach((kpi, idx) => {
+    const x = PAGE_MARGIN + idx * (cardWidth + gap);
+    doc.save();
+    doc.roundedRect(x, startY, cardWidth, cardHeight, 4).fillAndStroke('#F8FAFC', '#E2E8F0');
+
+    doc
+      .font(fonts.bold)
+      .fontSize(6.5)
+      .fillColor('#64748B')
+      .text(kpi.label, x + 8, startY + 7, {
+        width: cardWidth - 16,
+        lineBreak: false,
+        ellipsis: true,
+      });
+
+    doc
+      .font(fonts.bold)
+      .fontSize(9.5)
+      .fillColor(kpi.color)
+      .text(kpi.value, x + 8, startY + 21, {
+        width: cardWidth - 16,
+        lineBreak: false,
+        ellipsis: true,
+      });
+    doc.restore();
+  });
+
+  return startY + cardHeight + 14;
+}
+
+interface TableColumn {
+  header: string;
+  width: number;
+  align?: 'left' | 'center' | 'right';
+  bold?: boolean;
+}
+
+interface RowStyle {
+  fillColor?: string;
+  textColor?: string;
+  bold?: boolean;
+}
+
+interface DrawTableOptions {
+  startY: number;
+  columns: TableColumn[];
+  rows: string[][];
+  headerBg?: string;
+  fontSize?: number;
+  headerFontSize?: number;
+  cellPadX?: number;
+  cellPadY?: number;
+  striped?: boolean;
+  bordered?: boolean;
+  getRowStyle?: (row: string[], rowIndex: number) => RowStyle | undefined;
+}
+
+/**
+ * Draws a multi-page table with Myanmar Unicode wrapping, proper line heights,
+ * and automatic header repetition on page breaks.
+ */
+function drawTable(
+  doc: PDFKit.PDFDocument,
+  fonts: ResolvedFonts,
+  opts: DrawTableOptions
+): number {
+  const {
+    columns,
+    rows,
+    headerBg = '#1E293B',
+    fontSize = 8,
+    headerFontSize = 8,
+    cellPadX = 6,
+    cellPadY = 5,
+    striped = true,
+    bordered = false,
+    getRowStyle,
+  } = opts;
+
+  const totalWidth = columns.reduce((sum, c) => sum + c.width, 0);
+  let y = opts.startY;
+
+  const renderHeaderRow = () => {
+    doc.font(fonts.bold).fontSize(headerFontSize);
+    let maxHeaderH = 14;
+    columns.forEach((col) => {
+      const h = doc.heightOfString(col.header, { width: Math.max(10, col.width - cellPadX * 2) });
+      if (h > maxHeaderH) maxHeaderH = h;
+    });
+    const headerHeight = maxHeaderH + cellPadY * 2;
+
+    doc.save();
+    doc.rect(PAGE_MARGIN, y, totalWidth, headerHeight).fill(headerBg);
+
+    let x = PAGE_MARGIN;
+    columns.forEach((col) => {
+      doc
+        .font(fonts.bold)
+        .fontSize(headerFontSize)
+        .fillColor('#FFFFFF')
+        .text(col.header, x + cellPadX, y + cellPadY, {
+          width: Math.max(10, col.width - cellPadX * 2),
+          align: col.align || 'left',
+        });
+      x += col.width;
+    });
+    doc.restore();
+    y += headerHeight;
+  };
+
+  renderHeaderRow();
+
+  rows.forEach((row, rowIndex) => {
+    const customStyle = getRowStyle ? getRowStyle(row, rowIndex) : undefined;
+    const isRowBold = Boolean(customStyle?.bold);
+
+    // Measure tallest cell in this row
+    let maxTextHeight = fontSize + 4;
+    columns.forEach((col, colIdx) => {
+      const text = String(row[colIdx] ?? '');
+      const useBold = isRowBold || Boolean(col.bold);
+      doc.font(useBold ? fonts.bold : fonts.regular).fontSize(fontSize);
+      const h = doc.heightOfString(text, {
+        width: Math.max(10, col.width - cellPadX * 2),
+      });
+      if (h > maxTextHeight) maxTextHeight = h;
+    });
+
+    const rowHeight = Math.max(18, maxTextHeight + cellPadY * 2);
+
+    // Page break if needed
+    if (y + rowHeight > FOOTER_SAFE_Y) {
+      doc.addPage();
+      y = PAGE_MARGIN;
+      renderHeaderRow();
+    }
+
+    const rowFill =
+      customStyle?.fillColor ||
+      (striped && rowIndex % 2 === 1 ? '#F8FAFC' : '#FFFFFF');
+    const rowTextColor = customStyle?.textColor || '#1E293B';
+
+    doc.save();
+    doc.rect(PAGE_MARGIN, y, totalWidth, rowHeight).fill(rowFill);
+
+    if (bordered) {
+      doc.lineWidth(0.5).strokeColor('#E2E8F0').rect(PAGE_MARGIN, y, totalWidth, rowHeight).stroke();
+    } else {
+      doc
+        .lineWidth(0.5)
+        .strokeColor('#E2E8F0')
+        .moveTo(PAGE_MARGIN, y + rowHeight)
+        .lineTo(PAGE_MARGIN + totalWidth, y + rowHeight)
+        .stroke();
+    }
+
+    let x = PAGE_MARGIN;
+    columns.forEach((col, colIdx) => {
+      const text = String(row[colIdx] ?? '');
+      const useBold = isRowBold || Boolean(col.bold);
+      if (bordered && colIdx > 0) {
+        doc
+          .lineWidth(0.5)
+          .strokeColor('#E2E8F0')
+          .moveTo(x, y)
+          .lineTo(x, y + rowHeight)
+          .stroke();
+      }
+      doc
+        .font(useBold ? fonts.bold : fonts.regular)
+        .fontSize(fontSize)
+        .fillColor(rowTextColor)
+        .text(text, x + cellPadX, y + cellPadY, {
+          width: Math.max(10, col.width - cellPadX * 2),
+          align: col.align || 'left',
+        });
+      x += col.width;
+    });
+
+    doc.restore();
+    y += rowHeight;
+  });
+
+  return y + 12;
+}
+
+/**
+ * Draws running footers and page numbers across all buffered pages.
+ */
+function drawFooter(
+  doc: PDFKit.PDFDocument,
+  fonts: ResolvedFonts,
+  settings: ShopSettings | undefined,
+  docTitle: string
+) {
+  const range = doc.bufferedPageRange();
+  const pageCount = range.count;
   const shopName = settings?.shopName || 'Win Mobile & Gadgets';
 
-  for (let i = 1; i <= pageCount; i++) {
-    doc.setPage(i);
-    doc.setDrawColor(226, 232, 240);
-    doc.setLineWidth(0.3);
-    doc.line(14, pageHeight - 12, pageWidth - 14, pageHeight - 12);
+  for (let i = range.start; i < range.start + pageCount; i++) {
+    doc.switchToPage(i);
+    const pageWidth = doc.page.width;
+    const pageHeight = doc.page.height;
+    const lineY = pageHeight - 36;
+    const textY = pageHeight - 28;
 
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7.5);
-    doc.setTextColor(148, 163, 184);
-    doc.text(`${shopName} • ${docTitle} • Confidential Internal Record`, 14, pageHeight - 7);
-    doc.text(`Page ${i} of ${pageCount}`, pageWidth - 14, pageHeight - 7, { align: 'right' });
+    doc.save();
+    doc
+      .lineWidth(0.6)
+      .strokeColor('#E2E8F0')
+      .moveTo(PAGE_MARGIN, lineY)
+      .lineTo(pageWidth - PAGE_MARGIN, lineY)
+      .stroke();
+
+    doc
+      .font(fonts.regular)
+      .fontSize(7.5)
+      .fillColor('#94A3B8')
+      .text(`${shopName} • ${docTitle} • Confidential Internal Record`, PAGE_MARGIN, textY, {
+        width: pageWidth - PAGE_MARGIN * 2 - 90,
+        lineBreak: false,
+        ellipsis: true,
+      });
+
+    doc.text(`Page ${i - range.start + 1} of ${pageCount}`, pageWidth - PAGE_MARGIN - 90, textY, {
+      width: 90,
+      align: 'right',
+      lineBreak: false,
+    });
+    doc.restore();
   }
 }
 
 /**
- * Generates Daily Statement of Profit & Loss PDF Buffer
+ * Generates Daily Statement of Profit & Loss PDF Buffer (with full Myanmar Unicode support)
  */
-export function generateDailyProfitStatementPdf(reportResult: any): Buffer {
-  const doc = new jsPDF({
-    orientation: 'portrait',
-    unit: 'mm',
-    format: 'a4',
-  });
+export async function generateDailyProfitStatementPdf(reportResult: any): Promise<Buffer> {
+  return createPdfBuffer((doc, fonts) => {
+    const { data, reportName = 'Daily Statement of Profit and Loss' } = reportResult;
+    const selectedDate = data?.selectedDate || new Date().toISOString().slice(0, 10);
+    const displayFormattedDate = data?.displayFormattedDate || selectedDate;
+    const financials = data?.dailyFinancials || {};
+    const expenses: any[] = data?.dailyExpenses || [];
+    const settings = data?.settings;
+    const currency = settings?.currencySymbol || 'Ks';
+    const contentWidth = doc.page.width - PAGE_MARGIN * 2;
 
-  const { data, reportName = 'Daily Statement of Profit and Loss' } = reportResult;
-  const selectedDate = data?.selectedDate || new Date().toISOString().slice(0, 10);
-  const displayFormattedDate = data?.displayFormattedDate || selectedDate;
-  const financials = data?.dailyFinancials || {};
-  const expenses: any[] = data?.dailyExpenses || [];
-  const settings = data?.settings;
-  const currency = settings?.currencySymbol || 'Ks';
-  const pageWidth = doc.internal.pageSize.getWidth();
+    let currentY = drawHeader(
+      doc,
+      fonts,
+      settings,
+      'DAILY STATEMENT OF PROFIT & LOSS',
+      `Settlement Date: ${displayFormattedDate} (${selectedDate}) • Store Management Report`,
+      'OFFICIAL P&L AUDIT',
+      '#10B981'
+    );
 
-  drawHeader(
-    doc,
-    settings,
-    'DAILY STATEMENT OF PROFIT & LOSS',
-    `Settlement Date: ${displayFormattedDate} (${selectedDate}) • Store Management Report`,
-    'OFFICIAL P&L AUDIT',
-    [16, 185, 129] // Emerald
-  );
+    currentY = drawKpiCards(doc, fonts, currentY, [
+      { label: 'GROSS REVENUE', value: formatCurrency(financials.grossRevenue || 0, currency), color: '#10B981' },
+      { label: 'COGS (STOCK COST)', value: formatCurrency(financials.totalCogs || 0, currency), color: '#EF4444' },
+      { label: 'GROSS PROFIT', value: formatCurrency(financials.grossProfit || 0, currency), color: '#3B82F6' },
+      { label: 'NET PROFIT', value: formatCurrency(financials.netOperatingProfit || 0, currency), color: '#9333EA' },
+    ]);
 
-  let currentY = 46;
+    const statementRows: string[][] = [
+      ['1. OPERATING SALES REVENUE', ''],
+      ['    Gross POS Counter Sales (Completed Invoices)', formatCurrency(financials.grossRevenue || 0, currency)],
+      ['    Less: Promotional & Store Discounts Given', `(${formatCurrency(financials.totalDiscountsGiven || 0, currency)})`],
+      ['    Less: Customer Refunds & Returns', `(${formatCurrency(financials.totalRefundsAmount || 0, currency)})`],
+      ['    NET SALES REVENUE', formatCurrency(financials.netSalesRevenue || 0, currency)],
+      ['2. COST OF GOODS SOLD (COGS)', ''],
+      [
+        `    Direct Inventory Acquisition Cost (${financials.serializedPhoneUnits || 0} phones, ${financials.accessoryUnits || 0} accessories)`,
+        `(${formatCurrency(financials.totalCogs || 0, currency)})`,
+      ],
+      ['    TOTAL COST OF GOODS SOLD', `(${formatCurrency(financials.totalCogs || 0, currency)})`],
+      ['3. DAILY GROSS PROFIT', ''],
+      [
+        `    Gross Margin: ${(financials.overallGrossMargin || 0).toFixed(1)}% | Markup: ${(financials.overallMarkupPercent || 0).toFixed(1)}%`,
+        formatCurrency(financials.grossProfit || 0, currency),
+      ],
+      ['4. OPERATING EXPENSES & DISBURSEMENTS', ''],
+    ];
 
-  // 4 Top KPI Stat Cards
-  const cardWidth = (pageWidth - 28 - 9) / 4;
-  const kpis = [
-    { label: 'GROSS REVENUE', value: formatCurrency(financials.grossRevenue || 0, currency), color: [16, 185, 129] },
-    { label: 'COGS (STOCK COST)', value: formatCurrency(financials.totalCogs || 0, currency), color: [239, 68, 68] },
-    { label: 'GROSS PROFIT', value: formatCurrency(financials.grossProfit || 0, currency), color: [59, 130, 246] },
-    { label: 'NET PROFIT', value: formatCurrency(financials.netOperatingProfit || 0, currency), color: [147, 51, 234] },
-  ];
+    if (expenses.length === 0) {
+      statementRows.push(['    No operating expenses logged for this settlement period', `0 ${currency}`]);
+    } else {
+      expenses.forEach((e) => {
+        const titleStr = String(e.title || e.description || 'Expense').trim();
+        const voucherStr = e.voucherNumber ? ` (${e.voucherNumber})` : '';
+        statementRows.push([`    ${titleStr}${voucherStr}`, `(${formatCurrency(e.amount || 0, currency)})`]);
+      });
+    }
 
-  kpis.forEach((kpi, idx) => {
-    const x = 14 + idx * (cardWidth + 3);
-    doc.setFillColor(248, 250, 252);
-    doc.setDrawColor(226, 232, 240);
-    doc.roundedRect(x, currentY, cardWidth, 14, 1.5, 1.5, 'FD');
+    statementRows.push([
+      '    TOTAL OPERATIONAL DISBURSEMENTS',
+      `(${formatCurrency(financials.operatingExpensesTotal || 0, currency)})`,
+    ]);
 
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(6.5);
-    doc.setTextColor(100, 116, 139);
-    doc.text(kpi.label, x + 3, currentY + 4.5);
+    statementRows.push([
+      '5. NET DAILY OPERATING PROFIT',
+      formatCurrency(financials.netOperatingProfit || 0, currency),
+    ]);
 
-    doc.setFontSize(9);
-    doc.setTextColor(kpi.color[0], kpi.color[1], kpi.color[2]);
-    doc.text(kpi.value, x + 3, currentY + 10.5);
-  });
-
-  currentY += 18;
-
-  // Statement Line Items Table
-  const statementRows: Array<[string, string]> = [
-    ['1. OPERATING SALES REVENUE', ''],
-    ['    Gross POS Counter Sales (Completed Invoices)', formatCurrency(financials.grossRevenue || 0, currency)],
-    ['    Less: Promotional & Store Discounts Given', `(${formatCurrency(financials.totalDiscountsGiven || 0, currency)})`],
-    ['    Less: Customer Refunds & Returns', `(${formatCurrency(financials.totalRefundsAmount || 0, currency)})`],
-    ['    NET SALES REVENUE', formatCurrency(financials.netSalesRevenue || 0, currency)],
-    ['2. COST OF GOODS SOLD (COGS)', ''],
-    [`    Direct Inventory Acquisition Cost (${financials.serializedPhoneUnits || 0} phones, ${financials.accessoryUnits || 0} accessories)`, `(${formatCurrency(financials.totalCogs || 0, currency)})`],
-    ['    TOTAL COST OF GOODS SOLD', `(${formatCurrency(financials.totalCogs || 0, currency)})`],
-    ['3. DAILY GROSS PROFIT', ''],
-    [`    Gross Margin: ${(financials.overallGrossMargin || 0).toFixed(1)}% | Markup: ${(financials.overallMarkupPercent || 0).toFixed(1)}%`, formatCurrency(financials.grossProfit || 0, currency)],
-    ['4. OPERATING EXPENSES & DISBURSEMENTS', ''],
-  ];
-
-  if (expenses.length === 0) {
-    statementRows.push(['    No operating expenses logged for this settlement period', `0 ${currency}`]);
-  } else {
-    expenses.forEach((e) => {
-      statementRows.push([`    ${e.title || 'Expense'} (${e.voucherNumber || 'Voucher'})`, `(${formatCurrency(e.amount || 0, currency)})`]);
-    });
-  }
-
-  statementRows.push([
-    '    TOTAL OPERATIONAL DISBURSEMENTS',
-    `(${formatCurrency(financials.operatingExpensesTotal || 0, currency)})`,
-  ]);
-
-  statementRows.push([
-    '5. NET DAILY OPERATING PROFIT',
-    formatCurrency(financials.netOperatingProfit || 0, currency),
-  ]);
-
-  const applyAutoTable = (autoTable as any).default || autoTable;
-  applyAutoTable(doc, {
-    startY: currentY,
-    margin: { left: 14, right: 14 },
-    head: [['Financial Statement Line Item', 'Amount']],
-    body: statementRows,
-    theme: 'striped',
-    headStyles: {
-      fillColor: [30, 41, 59],
-      textColor: [255, 255, 255],
-      fontStyle: 'bold',
-      fontSize: 8.5,
-    },
-    styles: {
-      font: 'helvetica',
+    currentY = drawTable(doc, fonts, {
+      startY: currentY,
+      columns: [
+        { header: 'Financial Statement Line Item', width: contentWidth - 150, align: 'left' },
+        { header: 'Amount', width: 150, align: 'right', bold: true },
+      ],
+      rows: statementRows,
+      headerBg: '#1E293B',
       fontSize: 8,
-      cellPadding: 2,
-      textColor: [30, 41, 59],
-    },
-    columnStyles: {
-      0: { cellWidth: 125 },
-      1: { cellWidth: 57, halign: 'right', fontStyle: 'bold' },
-    },
-    didParseCell: (hookData: any) => {
-      const rawText = String(hookData.cell.raw || '');
-      if (
-        rawText.startsWith('1.') ||
-        rawText.startsWith('2.') ||
-        rawText.startsWith('3.') ||
-        rawText.startsWith('4.') ||
-        rawText.startsWith('5.')
-      ) {
-        hookData.cell.styles.fontStyle = 'bold';
-        hookData.cell.styles.fillColor = [241, 245, 249];
-        hookData.cell.styles.textColor = [15, 23, 42];
+      headerFontSize: 8.5,
+      striped: true,
+      getRowStyle: (row) => {
+        const rawText = row[0] || '';
+        if (rawText.includes('NET DAILY OPERATING PROFIT')) {
+          return { fillColor: '#DCFCE7', textColor: '#166534', bold: true };
+        }
+        if (/^[1-5]\./.test(rawText)) {
+          return { fillColor: '#F1F5F9', textColor: '#0F172A', bold: true };
+        }
+        if (
+          rawText.includes('NET SALES REVENUE') ||
+          rawText.includes('TOTAL COST OF GOODS SOLD') ||
+          rawText.includes('TOTAL OPERATIONAL DISBURSEMENTS')
+        ) {
+          return { bold: true, textColor: '#0F172A' };
+        }
+        return undefined;
+      },
+    });
+
+    // Category Breakdown Table if available
+    const categoryRows = financials.categoryRows || [];
+    if (categoryRows.length > 0) {
+      if (currentY > FOOTER_SAFE_Y - 90) {
+        doc.addPage();
+        currentY = PAGE_MARGIN;
       }
-      if (rawText.includes('NET DAILY OPERATING PROFIT')) {
-        hookData.cell.styles.fontStyle = 'bold';
-        hookData.cell.styles.fillColor = [220, 252, 231]; // light green
-        hookData.cell.styles.textColor = [22, 101, 52];
-      }
-    },
+
+      doc
+        .font(fonts.bold)
+        .fontSize(9.5)
+        .fillColor('#0F172A')
+        .text('CATEGORY PERFORMANCE BREAKDOWN', PAGE_MARGIN, currentY);
+      currentY += 16;
+
+      currentY = drawTable(doc, fonts, {
+        startY: currentY,
+        columns: [
+          { header: 'Category', width: contentWidth - 360, align: 'left' },
+          { header: 'Units', width: 45, align: 'center' },
+          { header: 'Revenue', width: 85, align: 'right' },
+          { header: 'Stock Cost', width: 85, align: 'right' },
+          { header: 'Gross Profit', width: 85, align: 'right' },
+          { header: 'Margin %', width: 60, align: 'right' },
+        ],
+        rows: categoryRows.map((c: any) => [
+          String(c.name || 'General'),
+          String(c.units || 0),
+          formatCurrency(c.revenue || 0, currency),
+          formatCurrency(c.cogs || 0, currency),
+          formatCurrency(c.profit || 0, currency),
+          `${(c.margin || 0).toFixed(1)}%`,
+        ]),
+        headerBg: '#475569',
+        fontSize: 7.5,
+        headerFontSize: 7.5,
+        striped: false,
+        bordered: true,
+      });
+    }
+
+    // Sign-off verification block
+    if (currentY > FOOTER_SAFE_Y - 60) {
+      doc.addPage();
+      currentY = PAGE_MARGIN + 20;
+    }
+
+    const sigLineY = currentY + 28;
+    doc.save();
+    doc.lineWidth(0.75).strokeColor('#CBD5E1');
+    doc.moveTo(PAGE_MARGIN, sigLineY).lineTo(PAGE_MARGIN + 170, sigLineY).stroke();
+    doc
+      .moveTo(doc.page.width - PAGE_MARGIN - 170, sigLineY)
+      .lineTo(doc.page.width - PAGE_MARGIN, sigLineY)
+      .stroke();
+
+    doc.font(fonts.bold).fontSize(7.5).fillColor('#475569');
+    doc.text('Prepared By (Store POS / Cashier)', PAGE_MARGIN, sigLineY + 6, { width: 180 });
+    doc.text('Store Owner / Executive Sign-off', doc.page.width - PAGE_MARGIN - 170, sigLineY + 6, {
+      width: 170,
+    });
+    doc.restore();
+
+    drawFooter(doc, fonts, settings, reportName);
   });
+}
 
-  currentY = (doc as any).lastAutoTable.finalY + 8;
+/**
+ * Generates Annual Profit Statement PDF Buffer (with full Myanmar Unicode support)
+ */
+export async function generateAnnualProfitStatementPdf(reportResult: any): Promise<Buffer> {
+  return createPdfBuffer((doc, fonts) => {
+    const { data, reportName = 'Annual Statement of Profit and Loss' } = reportResult;
+    const selectedYear = data?.selectedYear || new Date().getFullYear();
+    const summary = data?.annualSummary || {};
+    const months: any[] = data?.months || [];
+    const settings = data?.settings;
+    const currency = settings?.currencySymbol || 'Ks';
+    const contentWidth = doc.page.width - PAGE_MARGIN * 2;
 
-  // Category Breakdown Table if available
-  const categoryRows = financials.categoryRows || [];
-  if (categoryRows.length > 0 && currentY < 230) {
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(9);
-    doc.setTextColor(15, 23, 42);
-    doc.text('CATEGORY PERFORMANCE BREAKDOWN', 14, currentY);
-    currentY += 3;
+    let currentY = drawHeader(
+      doc,
+      fonts,
+      settings,
+      `ANNUAL STATEMENT OF PROFIT & LOSS (${selectedYear})`,
+      'Fiscal Year Performance & Multi-Month Audit • Store Management Report',
+      'ANNUAL AUDIT',
+      '#4F46E5'
+    );
 
-    applyAutoTable(doc, {
+    currentY = drawKpiCards(doc, fonts, currentY, [
+      { label: 'ANNUAL REVENUE', value: formatCurrency(summary.grossSalesRevenue || 0, currency), color: '#10B981' },
+      { label: 'TOTAL COGS', value: formatCurrency(summary.totalCogs || 0, currency), color: '#EF4444' },
+      { label: 'GROSS PROFIT', value: formatCurrency(summary.grossProfit || 0, currency), color: '#3B82F6' },
+      { label: 'NET PROFIT', value: formatCurrency(summary.netOperatingProfit || 0, currency), color: '#9333EA' },
+    ]);
+
+    const numColW = Math.floor((contentWidth - 135) / 5);
+    const monthColW = contentWidth - 75 - numColW * 5;
+
+    drawTable(doc, fonts, {
       startY: currentY,
-      margin: { left: 14, right: 14 },
-      head: [['Category', 'Units', 'Revenue', 'Stock Cost', 'Gross Profit', 'Margin %']],
-      body: categoryRows.map((c: any) => [
-        c.name || 'General',
-        c.units || 0,
-        formatCurrency(c.revenue || 0, currency),
-        formatCurrency(c.cogs || 0, currency),
-        formatCurrency(c.profit || 0, currency),
-        `${(c.margin || 0).toFixed(1)}%`,
+      columns: [
+        { header: 'Month', width: monthColW, align: 'left' },
+        { header: 'Orders', width: 37, align: 'center' },
+        { header: 'Units', width: 38, align: 'center' },
+        { header: 'Revenue', width: numColW, align: 'right' },
+        { header: 'Stock Cost', width: numColW, align: 'right' },
+        { header: 'Gross Profit', width: numColW, align: 'right' },
+        { header: 'Expenses', width: numColW, align: 'right' },
+        { header: 'Net Profit', width: numColW, align: 'right', bold: true },
+      ],
+      rows: months.map((m: any) => [
+        String(m.monthName || ''),
+        String(m.ordersCount || 0),
+        String(m.unitsSold || 0),
+        formatCurrency(m.grossRevenue || 0, currency),
+        formatCurrency(m.cogs || 0, currency),
+        formatCurrency(m.grossProfit || 0, currency),
+        formatCurrency(m.operatingExpenses || 0, currency),
+        formatCurrency(m.netOperatingProfit || 0, currency),
       ]),
-      theme: 'grid',
-      headStyles: {
-        fillColor: [71, 85, 105],
-        textColor: [255, 255, 255],
-        fontStyle: 'bold',
-        fontSize: 7.5,
-      },
-      styles: {
-        font: 'helvetica',
-        fontSize: 7.5,
-        cellPadding: 1.8,
-      },
-      columnStyles: {
-        0: { cellWidth: 45 },
-        1: { cellWidth: 17, halign: 'center' },
-        2: { cellWidth: 30, halign: 'right' },
-        3: { cellWidth: 30, halign: 'right' },
-        4: { cellWidth: 30, halign: 'right' },
-        5: { cellWidth: 30, halign: 'right' },
-      },
-    });
-
-    currentY = (doc as any).lastAutoTable.finalY + 8;
-  }
-
-  // Sign-off verification block
-  if (currentY > 240) {
-    doc.addPage();
-    currentY = 30;
-  }
-  doc.setDrawColor(203, 213, 225);
-  doc.line(14, currentY + 12, 70, currentY + 12);
-  doc.line(pageWidth - 70, currentY + 12, pageWidth - 14, currentY + 12);
-
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(7.5);
-  doc.setTextColor(71, 85, 105);
-  doc.text('Prepared By (Aura Copilot / Cashier)', 14, currentY + 16);
-  doc.text('Store Owner / Executive Sign-off', pageWidth - 70, currentY + 16);
-
-  drawFooter(doc, settings, reportName);
-
-  const arrayBuffer = doc.output('arraybuffer');
-  return Buffer.from(arrayBuffer);
-}
-
-/**
- * Generates Annual Profit Statement PDF Buffer
- */
-export function generateAnnualProfitStatementPdf(reportResult: any): Buffer {
-  const doc = new jsPDF({
-    orientation: 'portrait',
-    unit: 'mm',
-    format: 'a4',
-  });
-
-  const { data, reportName = 'Annual Statement of Profit and Loss' } = reportResult;
-  const selectedYear = data?.selectedYear || new Date().getFullYear();
-  const summary = data?.annualSummary || {};
-  const months: any[] = data?.months || [];
-  const settings = data?.settings;
-  const currency = settings?.currencySymbol || 'Ks';
-  const pageWidth = doc.internal.pageSize.getWidth();
-
-  drawHeader(
-    doc,
-    settings,
-    `ANNUAL STATEMENT OF PROFIT & LOSS (${selectedYear})`,
-    `Fiscal Year Performance & Multi-Month Audit • Store Management Report`,
-    'ANNUAL AUDIT',
-    [79, 70, 229] // Indigo
-  );
-
-  let currentY = 46;
-
-  // 4 Top KPI Stat Cards
-  const cardWidth = (pageWidth - 28 - 9) / 4;
-  const kpis = [
-    { label: 'ANNUAL REVENUE', value: formatCurrency(summary.grossSalesRevenue || 0, currency), color: [16, 185, 129] },
-    { label: 'TOTAL COGS', value: formatCurrency(summary.totalCogs || 0, currency), color: [239, 68, 68] },
-    { label: 'GROSS PROFIT', value: formatCurrency(summary.grossProfit || 0, currency), color: [59, 130, 246] },
-    { label: 'NET PROFIT', value: formatCurrency(summary.netOperatingProfit || 0, currency), color: [147, 51, 234] },
-  ];
-
-  kpis.forEach((kpi, idx) => {
-    const x = 14 + idx * (cardWidth + 3);
-    doc.setFillColor(248, 250, 252);
-    doc.setDrawColor(226, 232, 240);
-    doc.roundedRect(x, currentY, cardWidth, 14, 1.5, 1.5, 'FD');
-
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(6.5);
-    doc.setTextColor(100, 116, 139);
-    doc.text(kpi.label, x + 3, currentY + 4.5);
-
-    doc.setFontSize(9);
-    doc.setTextColor(kpi.color[0], kpi.color[1], kpi.color[2]);
-    doc.text(kpi.value, x + 3, currentY + 10.5);
-  });
-
-  currentY += 18;
-
-  // Monthly breakdown table
-  const applyAutoTable = (autoTable as any).default || autoTable;
-  applyAutoTable(doc, {
-    startY: currentY,
-    margin: { left: 14, right: 14 },
-    head: [['Month', 'Orders', 'Units', 'Revenue', 'Stock Cost', 'Gross Profit', 'Expenses', 'Net Profit']],
-    body: months.map((m: any) => [
-      m.monthName || '',
-      m.ordersCount || 0,
-      m.unitsSold || 0,
-      formatCurrency(m.grossRevenue || 0, currency),
-      formatCurrency(m.cogs || 0, currency),
-      formatCurrency(m.grossProfit || 0, currency),
-      formatCurrency(m.operatingExpenses || 0, currency),
-      formatCurrency(m.netOperatingProfit || 0, currency),
-    ]),
-    theme: 'striped',
-    headStyles: {
-      fillColor: [30, 41, 59],
-      textColor: [255, 255, 255],
-      fontStyle: 'bold',
-      fontSize: 7.5,
-    },
-    styles: {
-      font: 'helvetica',
+      headerBg: '#1E293B',
       fontSize: 7,
-      cellPadding: 1.8,
-      textColor: [30, 41, 59],
-    },
-    columnStyles: {
-      0: { cellWidth: 20 },
-      1: { cellWidth: 14, halign: 'center' },
-      2: { cellWidth: 14, halign: 'center' },
-      3: { cellWidth: 28, halign: 'right' },
-      4: { cellWidth: 26, halign: 'right' },
-      5: { cellWidth: 28, halign: 'right' },
-      6: { cellWidth: 26, halign: 'right' },
-      7: { cellWidth: 26, halign: 'right', fontStyle: 'bold' },
-    },
+      headerFontSize: 7.5,
+      cellPadX: 4,
+      cellPadY: 5,
+      striped: true,
+    });
+
+    drawFooter(doc, fonts, settings, reportName);
   });
-
-  drawFooter(doc, settings, reportName);
-
-  const arrayBuffer = doc.output('arraybuffer');
-  return Buffer.from(arrayBuffer);
 }
 
 /**
- * Generates Tabular POS Audit Report (Z-Report, Stock Aging, Dead Stock, etc.)
+ * Generates Tabular POS Audit Report (Z-Report, Stock Aging, Dead Stock, IMEI Lifecycle, etc.)
  */
-export function generateGenericAuditPdf(reportResult: any): Buffer {
-  const doc = new jsPDF({
-    orientation: 'portrait',
-    unit: 'mm',
-    format: 'a4',
-  });
+export async function generateGenericAuditPdf(reportResult: any): Promise<Buffer> {
+  return createPdfBuffer((doc, fonts) => {
+    const opt = reportResult.exportPdfOptions || {};
+    const settings = reportResult.data?.settings;
+    const title = String(opt.title || reportResult.reportName || 'POS AUDIT REPORT');
+    const subtitle = String(opt.subtitle || `Generated: ${new Date().toISOString().slice(0, 10)}`);
+    const contentWidth = doc.page.width - PAGE_MARGIN * 2;
 
-  const opt = reportResult.exportPdfOptions || {};
-  const settings = reportResult.data?.settings;
-  const title = opt.title || reportResult.reportName || 'POS AUDIT REPORT';
-  const subtitle = opt.subtitle || `Generated: ${new Date().toISOString().slice(0, 10)}`;
+    let currentY = drawHeader(doc, fonts, settings, title, subtitle, 'OFFICIAL AUDIT', '#3B82F6');
 
-  drawHeader(doc, settings, title, subtitle, 'OFFICIAL AUDIT', [59, 130, 246]);
+    if (opt.summaryMetrics && Array.isArray(opt.summaryMetrics) && opt.summaryMetrics.length > 0) {
+      // Chunk summary cards to max 4 per row so text stays readable
+      const metrics: any[] = opt.summaryMetrics;
+      for (let i = 0; i < metrics.length; i += 4) {
+        const chunk = metrics.slice(i, i + 4).map((m: any) => ({
+          label: String(m.label || '').toUpperCase(),
+          value: String(m.value ?? ''),
+          color: '#0F172A',
+        }));
+        currentY = drawKpiCards(doc, fonts, currentY, chunk);
+      }
+    }
 
-  let currentY = 46;
+    if (opt.headers && Array.isArray(opt.headers) && opt.rows && Array.isArray(opt.rows)) {
+      const headers: string[] = opt.headers.map((h: any) => String(h ?? ''));
+      const colCount = Math.max(1, headers.length);
+      const colWidth = contentWidth / colCount;
 
-  if (opt.summaryMetrics && Array.isArray(opt.summaryMetrics) && opt.summaryMetrics.length > 0) {
-    const pageWidth = doc.internal.pageSize.getWidth();
-    const count = opt.summaryMetrics.length;
-    const cardWidth = Math.min(42, (pageWidth - 28 - (count - 1) * 3) / count);
+      const columns: TableColumn[] = headers.map((h, idx) => ({
+        header: h,
+        width: colWidth,
+        align:
+          idx > 0 && /(amount|price|cost|profit|revenue|total|qty|units|stock|margin|%|balance|value)/i.test(h)
+            ? 'right'
+            : 'left',
+      }));
 
-    opt.summaryMetrics.forEach((m: any, idx: number) => {
-      const x = 14 + idx * (cardWidth + 3);
-      doc.setFillColor(248, 250, 252);
-      doc.setDrawColor(226, 232, 240);
-      doc.roundedRect(x, currentY, cardWidth, 14, 1.5, 1.5, 'FD');
+      const stringRows: string[][] = opt.rows.map((r: any) =>
+        Array.isArray(r) ? r.map((cell: any) => String(cell ?? '')) : [String(r ?? '')]
+      );
 
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(6.5);
-      doc.setTextColor(100, 116, 139);
-      doc.text(String(m.label || '').toUpperCase(), x + 3, currentY + 4.5);
-
-      doc.setFontSize(8.5);
-      doc.setTextColor(15, 23, 42);
-      doc.text(String(m.value || ''), x + 3, currentY + 10.5);
-    });
-
-    currentY += 18;
-  }
-
-  if (opt.headers && opt.rows && Array.isArray(opt.rows)) {
-    autoTable(doc, {
-      startY: currentY,
-      head: [opt.headers],
-      body: opt.rows,
-      theme: 'grid',
-      headStyles: {
-        fillColor: [15, 23, 42],
-        textColor: [255, 255, 255],
-        fontStyle: 'bold',
-        fontSize: 8,
-      },
-      styles: {
+      drawTable(doc, fonts, {
+        startY: currentY,
+        columns,
+        rows: stringRows,
+        headerBg: '#0F172A',
         fontSize: 7.5,
-        cellPadding: 2,
-        font: 'helvetica',
-      },
-      margin: { left: 14, right: 14 },
-    });
-  }
+        headerFontSize: 8,
+        striped: false,
+        bordered: true,
+      });
+    }
 
-  drawFooter(doc, settings, title);
-
-  const arrayBuffer = doc.output('arraybuffer');
-  return Buffer.from(arrayBuffer);
+    drawFooter(doc, fonts, settings, title);
+  });
 }
 
 /**
- * Main dispatcher to render any report into a PDF Buffer
+ * Main dispatcher to render any report into a PDF Buffer (with Myanmar Unicode font shaping)
  */
-export function generateServerReportPdf(reportResult: any): GeneratePdfResult {
+export async function generateServerReportPdf(reportResult: any): Promise<GeneratePdfResult> {
   const reportType = reportResult.reportType || 'daily_profit_statement';
   const rawDate =
     reportResult.date ||
@@ -500,11 +769,11 @@ export function generateServerReportPdf(reportResult: any): GeneratePdfResult {
 
   let buffer: Buffer;
   if (reportResult.exportPdfOptions) {
-    buffer = generateGenericAuditPdf(reportResult);
+    buffer = await generateGenericAuditPdf(reportResult);
   } else if (reportType.startsWith('annual_')) {
-    buffer = generateAnnualProfitStatementPdf(reportResult);
+    buffer = await generateAnnualProfitStatementPdf(reportResult);
   } else {
-    buffer = generateDailyProfitStatementPdf(reportResult);
+    buffer = await generateDailyProfitStatementPdf(reportResult);
   }
 
   return {

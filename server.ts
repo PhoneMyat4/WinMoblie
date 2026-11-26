@@ -3112,6 +3112,11 @@ Ensure all numbers are integers without commas.`;
     }
   });
 
+  // Defense-in-depth: never publicly serve temporary AI Studio chat attachments
+  app.use('/assets/aistudio', (_req, res) => {
+    return res.status(404).type('text/plain').send('Not Found');
+  });
+
   // Vite middleware in dev or static files in production
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({

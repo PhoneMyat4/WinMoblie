@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import { collection, getDocs, doc, getDoc, setDoc, runTransaction } from 'firebase/firestore';
+import { collection, getDocs, doc, getDoc, setDoc, runTransaction, query, where, type QueryConstraint } from 'firebase/firestore';
 import {
   signInWithEmailAndPassword,
 } from 'firebase/auth';
@@ -112,14 +112,66 @@ export async function fetchGlobalSettings(forceRefresh = false): Promise<ShopSet
   return cachedGlobalSettings;
 }
 
+export interface FetchPosDataOptions {
+  /**
+   * Number of days of historical sales/expenses/purchases to read from Firestore via where('date', '>=', ...).
+   * Defaults to 95 days (covers daily, weekly, monthly, and 90-day velocity/aging reports without scanning years of history).
+   * Pass `null` to query full history (e.g. IMEI lifecycle trace or multi-year queries).
+   */
+  salesDays?: number | null;
+  /** Optional explicit inclusive start date (YYYY-MM-DD or ISO string). Overrides salesDays lower bound when provided. */
+  startDate?: string;
+  /** Optional explicit inclusive end date (YYYY-MM-DD or ISO string). */
+  endDate?: string;
+  /** Toggle individual collections to avoid unnecessary Firestore reads (all default to true). */
+  includeProducts?: boolean;
+  includeSales?: boolean;
+  includeExpenses?: boolean;
+  includePurchases?: boolean;
+}
+
+function buildDateRangeQuery(colName: string, options: FetchPosDataOptions) {
+  const colRef = collection(db, colName);
+  const constraints: QueryConstraint[] = [];
+
+  if (options.startDate) {
+    const startMs = new Date(options.startDate).getTime();
+    const startBound = !isNaN(startMs)
+      ? new Date(Math.max(0, startMs - 24 * 3600 * 1000)).toISOString().slice(0, 10)
+      : options.startDate.slice(0, 10);
+    constraints.push(where('date', '>=', startBound));
+  } else if (options.salesDays !== null) {
+    const days = typeof options.salesDays === 'number' && options.salesDays > 0 ? options.salesDays : 95;
+    // Pad by +1 day so Myanmar Time (UTC+6:30) and YYYY-MM-DD strings at the boundary are always included
+    const cutoffBound = new Date(Date.now() - (days + 1) * 24 * 3600 * 1000).toISOString().slice(0, 10);
+    constraints.push(where('date', '>=', cutoffBound));
+  }
+
+  if (options.endDate) {
+    const endMs = new Date(options.endDate).getTime();
+    const endBound = !isNaN(endMs)
+      ? new Date(endMs + 24 * 3600 * 1000).toISOString()
+      : `${options.endDate.slice(0, 10)}T23:59:59.999Z`;
+    constraints.push(where('date', '<=', endBound));
+  }
+
+  return constraints.length > 0 ? query(colRef, ...constraints) : colRef;
+}
+
 /**
  * Fetches current POS and inventory state directly from the Firestore database
  * to construct a fresh PosDataContext for report and inventory evaluation.
+ * Uses indexed Firestore `where('date', ...)` filters on sales/expenses/purchases to prevent unbounded full-collection scans.
  * R12: If Firestore reads fail and no authenticated snapshot is available, marks dataUnavailable=true
  * so callers report "data unavailable" instead of silently answering "0 sales".
  */
-export async function fetchPosDataContext(): Promise<PosDataContext> {
+export async function fetchPosDataContext(options: FetchPosDataOptions = {}): Promise<PosDataContext> {
   const authedUser = await ensureAuth();
+
+  const includeProducts = options.includeProducts !== false;
+  const includeSales = options.includeSales !== false;
+  const includeExpenses = options.includeExpenses !== false;
+  const includePurchases = options.includePurchases !== false;
 
   let products: Product[] = [];
   let sales: Sale[] = [];
@@ -141,52 +193,54 @@ export async function fetchPosDataContext(): Promise<PosDataContext> {
       settingsSnap,
       cashDrawerSnap,
     ] = await Promise.allSettled([
-      getDocs(collection(db, 'products')),
-      getDocs(collection(db, 'sales')),
-      getDocs(collection(db, 'expenses')),
-      getDocs(collection(db, 'purchases')),
+      includeProducts ? getDocs(collection(db, 'products')) : Promise.resolve(null),
+      includeSales ? getDocs(buildDateRangeQuery('sales', options)) : Promise.resolve(null),
+      includeExpenses ? getDocs(buildDateRangeQuery('expenses', options)) : Promise.resolve(null),
+      includePurchases ? getDocs(buildDateRangeQuery('purchases', options)) : Promise.resolve(null),
       getDoc(doc(db, 'settings', 'global')),
-      getDoc(doc(db, 'cashDrawer', 'current')),
+      includeSales ? getDoc(doc(db, 'cashDrawer', 'current')) : Promise.resolve(null),
     ]);
 
     if (productsSnap.status === 'fulfilled') {
-      productsSnap.value.forEach((d) => {
+      productsSnap.value?.forEach((d) => {
         products.push({ id: d.id, ...(d.data() as any) });
       });
-    } else {
+    } else if (includeProducts) {
       firestoreReadFailed = true;
       firestoreFailureReason = productsSnap.reason?.message || String(productsSnap.reason || 'Products read denied');
     }
 
     if (salesSnap.status === 'fulfilled') {
-      salesSnap.value.forEach((d) => {
+      salesSnap.value?.forEach((d) => {
         const data = d.data() as any;
         if (data && !data.archived && data.status !== 'voided') {
           sales.push({ id: d.id, ...data });
         }
       });
-    } else {
+    } else if (includeSales) {
       firestoreReadFailed = true;
       firestoreFailureReason = salesSnap.reason?.message || String(salesSnap.reason || 'Sales read denied');
     }
 
     if (expensesSnap.status === 'fulfilled') {
-      expensesSnap.value.forEach((d) => {
+      expensesSnap.value?.forEach((d) => {
         expenses.push({ id: d.id, ...(d.data() as any) });
       });
     }
 
     if (purchasesSnap.status === 'fulfilled') {
-      purchasesSnap.value.forEach((d) => {
+      purchasesSnap.value?.forEach((d) => {
         purchases.push({ id: d.id, ...(d.data() as any) });
       });
     }
 
     if (settingsSnap.status === 'fulfilled' && settingsSnap.value.exists()) {
       settings = settingsSnap.value.data() as ShopSettings;
+      cachedGlobalSettings = settings;
+      cachedGlobalSettingsFetchedAt = Date.now();
     }
 
-    if (cashDrawerSnap.status === 'fulfilled' && cashDrawerSnap.value.exists()) {
+    if (cashDrawerSnap.status === 'fulfilled' && cashDrawerSnap.value?.exists()) {
       cashDrawer = cashDrawerSnap.value.data() as CashDrawerRecord;
     }
   }

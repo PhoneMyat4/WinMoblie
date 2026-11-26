@@ -12,6 +12,7 @@ export interface PosDataContext {
   stockAdjustments?: StockAdjustment[];
   currencySymbol?: string;
   settings?: ShopSettings;
+  isAdmin?: boolean;
   dataUnavailable?: boolean;
   dataUnavailableReason?: string;
 }

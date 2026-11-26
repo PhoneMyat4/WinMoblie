@@ -1,4 +1,4 @@
-import { collection, getDocs, writeBatch, doc } from 'firebase/firestore';
+import { collection, getDocs, writeBatch, doc, query, where, type QueryConstraint } from 'firebase/firestore';
 import { ref, uploadString, getDownloadURL, listAll, getMetadata } from 'firebase/storage';
 import { Parser } from 'json2csv';
 import { db, storage } from '../src/lib/firebase';
@@ -183,9 +183,22 @@ export async function archiveSalesData(options: ArchiveRequestOptions): Promise<
 
   console.log(`[ArchiveService] Querying sales to archive from ${startStr || 'earliest'} to ${endStr}...`);
 
-  // 2. Query all sales from Firestore
+  // 2. Query only sales within the target date window using Firestore's built-in single-field `date` index.
+  // Pad bounds by ±1 day so UTC ISO strings and YYYY-MM-DD strings across Myanmar Time (UTC+6:30) are never missed,
+  // then apply exact millisecond MMT filtering below.
   const salesColRef = collection(db, 'sales');
-  const snapshot = await getDocs(salesColRef);
+  const constraints: QueryConstraint[] = [];
+  if (startTime > 0) {
+    const startBound = new Date(Math.max(0, startTime - 24 * 3600 * 1000)).toISOString().slice(0, 10);
+    constraints.push(where('date', '>=', startBound));
+  }
+  if (Number.isFinite(endTime)) {
+    const endBound = new Date(endTime + 24 * 3600 * 1000).toISOString();
+    constraints.push(where('date', '<=', endBound));
+  }
+
+  const salesQuery = constraints.length > 0 ? query(salesColRef, ...constraints) : salesColRef;
+  const snapshot = await getDocs(salesQuery);
 
   const matchingDocs: Array<{ id: string; ref: any; data: Sale; timestamp: number }> = [];
 
