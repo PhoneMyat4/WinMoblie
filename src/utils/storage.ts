@@ -1,5 +1,6 @@
 import { 
   Product, 
+  ImeiPair,
   Sale, 
   PurchaseRecord, 
   PurchaseItem,
@@ -100,6 +101,7 @@ export const STORAGE_KEYS = {
   CUSTOMERS: 'mobileshop_customers_v2',
   SUPPLIERS: 'mobileshop_suppliers_v2',
   CASH_DRAWER: 'mobileshop_cash_drawer_v2',
+  CASH_DRAWER_SHIFTS: 'mobileshop_cash_drawer_shifts_v2',
   PRE_ORDERS: 'mobileshop_preorders_v2',
   ANNOUNCEMENTS: 'mobileshop_announcements_v2',
   CHAT_CHANNELS: 'mobileshop_chat_channels_v2',
@@ -278,8 +280,10 @@ export interface StorageChangeHandler {
   onPurchaseDelete?: (id: string) => void;
   onCustomerUpsert?: (customer: Customer) => void;
   onCustomersBatch?: (customers: Customer[]) => void;
+  onCustomerDelete?: (id: string) => void;
   onSupplierUpsert?: (supplier: Supplier) => void;
   onSuppliersBatch?: (suppliers: Supplier[]) => void;
+  onSupplierDelete?: (id: string) => void;
   onExpenseUpsert?: (expense: ExpenseRecord) => void;
   onExpensesBatch?: (expenses: ExpenseRecord[]) => void;
   onExpenseDelete?: (id: string) => void;
@@ -300,6 +304,21 @@ export interface StorageChangeHandler {
   onStockAdjustmentUpsert?: (adjustment: StockAdjustment) => void;
   onStockAdjustmentsBatch?: (adjustments: StockAdjustment[]) => void;
   onStockAdjustmentDelete?: (id: string) => void;
+  onStockAuditUpsert?: (audit: StockAuditSession) => void;
+  onStockAuditDelete?: (id: string) => void;
+  onStockAuditReconcile?: (params: {
+    audit: StockAuditSession;
+    adjustments: StockAdjustment[];
+    productUpdates: Array<{
+      product: Product;
+      branchId: string;
+      branchOnHand: number;
+      branchReserved: number;
+      deltaStock: number;
+      addedImeis: string[];
+      removedImeis: string[];
+    }>;
+  }) => void;
   onProductPriceUpdate?: (productId: string, sellingPrice: number, costPrice?: number) => void;
   onMonthlyCapitalSnapshotUpsert?: (snapshot: MonthlyCapitalSnapshot) => void;
   onCashTransfersBatch?: (transfers: CapitalCashTransfer[]) => void;
@@ -316,19 +335,40 @@ export interface StorageChangeHandler {
   }) => void;
   onAuditLogUpsert?: (entry: AuditLogEntry) => void;
   onCashDrawerShiftClosed?: (shift: CashDrawerRecord) => void;
+  onCashDrawerShiftOpened?: (shift: CashDrawerRecord) => void;
   onCashDrawerEntryAdded?: (params: {
     shiftId: string;
     entry: {
       id: string;
       timestamp: string;
       type: 'in' | 'out';
-      entryType: 'manual' | 'sale' | 'expense' | 'refund';
+      entryType: 'manual' | 'sale' | 'expense' | 'refund' | 'credit_repayment';
       description: string;
       amount: number;
       cashierId: string;
       terminalId: string;
     };
     isSaleCash?: boolean;
+  }) => void;
+  onCreditRepaymentRecorded?: (params: {
+    repayment: CreditRepaymentRecord;
+    creditSale: CreditSaleRecord;
+    customer?: Customer;
+    cashDrawerShiftId?: string;
+    cashTxEntry?: {
+      id: string;
+      timestamp: string;
+      type: 'in';
+      entryType: 'credit_repayment';
+      description: string;
+      amount: number;
+      cashierId: string;
+      terminalId: string;
+    };
+  }) => void;
+  onCreditSaleStatusUpdated?: (params: {
+    creditSale: CreditSaleRecord;
+    customer?: Customer;
   }) => void;
   onSocialMarketingStateUpsert?: (state: SocialMarketingState) => void;
 }
@@ -811,6 +851,19 @@ export const StorageService = {
   },
   saveProduct: (product: Product, changedByStaff?: string, triggerSync = true) => {
     StorageService.unrecordDeletedProductId(product.id);
+    const activeLocId = StorageService.getActiveLocationId();
+    const activeLocName = StorageService.getLocations().find(l => l.id === activeLocId)?.name || 'Main Store';
+    const nowIso = product.updatedAt || new Date().toISOString();
+
+    const stampedPairs = Array.isArray(product.imeiPairs)
+      ? product.imeiPairs.map(pair => ({
+          ...pair,
+          status: pair.status || 'In Stock',
+          locationId: pair.locationId || activeLocId,
+          locationName: pair.locationName || activeLocName,
+        }))
+      : product.imeiPairs;
+
     const stampedProduct: Product = {
       ...product,
       costPrice: Math.round(Number(product.costPrice) || 0),
@@ -819,10 +872,13 @@ export const StorageService = {
       storage: product.storage || product.rom || '',
       childCategory: product.childCategory || product.variant || '',
       variant: product.variant || product.childCategory || '',
-      updatedAt: product.updatedAt || new Date().toISOString(),
+      ...(stampedPairs !== undefined ? { imeiPairs: stampedPairs } : {}),
+      updatedAt: nowIso,
     };
     const products = StorageService.getProducts();
     const index = products.findIndex(p => p.id === stampedProduct.id);
+    let pendingBranchEntry: BranchInventory | null = null;
+
     if (index >= 0) {
       const existing = products[index];
 
@@ -858,9 +914,14 @@ export const StorageService = {
         StorageService.recordPriceChange(priceRecord);
       }
 
-      // Automatically capture stock adjustments if stock was modified directly
+      // Automatically capture stock adjustments & compute branch_inventory delta BEFORE overwriting products[]
       if (existing.stock !== stampedProduct.stock) {
         const diff = stampedProduct.stock - existing.stock;
+        const oldImeiSet = new Set((existing.imeiList || []).map(im => String(im).trim()));
+        const newImeiSet = new Set((stampedProduct.imeiList || []).map(im => String(im).trim()));
+        const changedImeis = diff > 0
+          ? Array.from(newImeiSet).filter(im => !oldImeiSet.has(im))
+          : Array.from(oldImeiSet).filter(im => !newImeiSet.has(im));
         const adjRecord: StockAdjustment = {
           id: `adj-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
           productId: stampedProduct.id,
@@ -869,19 +930,48 @@ export const StorageService = {
           quantityChange: diff,
           previousStock: existing.stock,
           newStock: stampedProduct.stock,
-          reason: 'correction',
+          reason: diff > 0 ? 'restock' : 'correction',
           reasonNotes: `Direct inventory level adjustment via product editor (${diff > 0 ? '+' : ''}${diff} units)`,
           timestamp: new Date().toISOString(),
           adjustedBy: changedByStaff || 'Authorized Staff',
+          ...(changedImeis.length > 0 ? { imeiList: changedImeis } : {}),
         };
         StorageService.recordStockAdjustment(adjRecord);
+
+        // Read current branch stock BEFORE mutating products[] so legacy fallback does not double-count
+        const currentBranch = StorageService.getBranchProductStock(stampedProduct.id, activeLocId);
+        const nextOnHand = Math.max(0, (currentBranch.onHandStock || 0) + diff);
+        pendingBranchEntry = {
+          ...currentBranch,
+          onHandStock: nextOnHand,
+          availableStock: Math.max(0, nextOnHand - (currentBranch.reservedStock || 0)),
+          minThreshold: stampedProduct.minStockAlert ?? currentBranch.minThreshold,
+          localSellingPrice: stampedProduct.sellingPrice ?? currentBranch.localSellingPrice,
+          updatedAt: nowIso,
+        };
       }
 
       products[index] = stampedProduct;
     } else {
       products.unshift(stampedProduct);
+      const initialQty = Math.max(0, Number(stampedProduct.stock) || 0);
+      pendingBranchEntry = {
+        id: `${stampedProduct.id}_${activeLocId}`,
+        productId: stampedProduct.id,
+        locationId: activeLocId,
+        onHandStock: initialQty,
+        reservedStock: 0,
+        availableStock: initialQty,
+        minThreshold: stampedProduct.minStockAlert || 2,
+        localSellingPrice: stampedProduct.sellingPrice,
+        updatedAt: nowIso,
+      };
     }
     StorageService.saveProducts(products, false);
+
+    if (pendingBranchEntry) {
+      StorageService.saveBranchInventory(pendingBranchEntry, triggerSync);
+    }
 
     if (triggerSync && activeStorageSyncHandler?.onProductUpsert) {
       activeStorageSyncHandler.onProductUpsert(stampedProduct);
@@ -891,8 +981,27 @@ export const StorageService = {
     if (!newProducts || !Array.isArray(newProducts) || newProducts.length === 0) return;
     const existing = StorageService.getProducts();
     const currentList = [...existing];
+    const activeLocId = StorageService.getActiveLocationId();
+    const activeLocName = StorageService.getLocations().find(l => l.id === activeLocId)?.name || 'Main Store';
+    const nowIso = new Date().toISOString();
 
-    newProducts.filter(p => p && typeof p === 'object' && p.id).forEach(newProd => {
+    // Track exact branch inventory changes BEFORE saving currentList so legacy fallbacks stay accurate
+    const branchUpdates = new Map<string, BranchInventory>();
+
+    newProducts.filter(p => p && typeof p === 'object' && p.id).forEach(rawProd => {
+      const stampedNewPairs = Array.isArray(rawProd.imeiPairs)
+        ? rawProd.imeiPairs.map(pair => ({
+            ...pair,
+            status: pair.status || 'In Stock',
+            locationId: pair.locationId || activeLocId,
+            locationName: pair.locationName || activeLocName,
+          }))
+        : rawProd.imeiPairs;
+      const newProd: Product = {
+        ...rawProd,
+        ...(stampedNewPairs !== undefined ? { imeiPairs: stampedNewPairs } : {}),
+      };
+
       if (mergeDuplicates) {
         // Match exact variant
         const exactMatchIndex = currentList.findIndex(p =>
@@ -902,7 +1011,8 @@ export const StorageService = {
         if (exactMatchIndex >= 0) {
           const match = currentList[exactMatchIndex];
           const isPhone = isPhoneCategory(match.category);
-          
+          const prevStock = Number(match.stock) || 0;
+
           // Merge IMEIs
           const mergedPairs = [...(match.imeiPairs || [])];
           (newProd.imeiPairs || []).forEach(p => {
@@ -916,17 +1026,33 @@ export const StorageService = {
             if (im) mergedFlatList.add(im);
           });
 
-          currentList[exactMatchIndex] = {
+          const nextStock = isPhone && mergedPairs.length > 0
+            ? mergedPairs.length
+            : (typeof newProd.stock === 'number' ? newProd.stock : match.stock);
+
+          const updatedMatch: Product = {
             ...match,
             costPrice: newProd.costPrice > 0 ? newProd.costPrice : match.costPrice,
             sellingPrice: newProd.sellingPrice > 0 ? newProd.sellingPrice : match.sellingPrice,
-            stock: isPhone && mergedPairs.length > 0 ? mergedPairs.length : (typeof newProd.stock === 'number' ? newProd.stock : match.stock),
+            stock: nextStock,
             imeiPairs: isPhone && mergedPairs.length > 0 ? mergedPairs : match.imeiPairs,
             imeiList: isPhone && mergedFlatList.size > 0 ? Array.from(mergedFlatList) : match.imeiList,
-            lastRestockedAt: newProd.lastRestockedAt || match.lastRestockedAt || new Date().toISOString(),
+            lastRestockedAt: newProd.lastRestockedAt || match.lastRestockedAt || nowIso,
             isGiftItem: newProd.isGiftItem !== undefined ? newProd.isGiftItem : match.isGiftItem,
             focType: newProd.focType || match.focType,
           };
+          currentList[exactMatchIndex] = updatedMatch;
+
+          const stockDelta = nextStock - prevStock;
+          const prevBranch = branchUpdates.get(match.id) || StorageService.getBranchProductStock(match.id, activeLocId);
+          const nextOnHand = Math.max(0, (prevBranch.onHandStock || 0) + stockDelta);
+          branchUpdates.set(match.id, {
+            ...prevBranch,
+            onHandStock: nextOnHand,
+            availableStock: Math.max(0, nextOnHand - (prevBranch.reservedStock || 0)),
+            localSellingPrice: updatedMatch.sellingPrice,
+            updatedAt: nowIso,
+          });
           return;
         }
       }
@@ -934,27 +1060,60 @@ export const StorageService = {
       // Check if product with identical ID exists
       const idIndex = currentList.findIndex(p => p && p.id === newProd.id);
       if (idIndex >= 0) {
+        const prevStock = Number(currentList[idIndex].stock) || 0;
+        const nextStock = Math.max(0, Number(newProd.stock) || 0);
+        const stockDelta = nextStock - prevStock;
+        const prevBranch = branchUpdates.get(newProd.id) || StorageService.getBranchProductStock(newProd.id, activeLocId);
+        const nextOnHand = Math.max(0, (prevBranch.onHandStock || 0) + stockDelta);
+        branchUpdates.set(newProd.id, {
+          ...prevBranch,
+          onHandStock: nextOnHand,
+          availableStock: Math.max(0, nextOnHand - (prevBranch.reservedStock || 0)),
+          localSellingPrice: newProd.sellingPrice,
+          updatedAt: nowIso,
+        });
         currentList[idIndex] = newProd;
       } else {
+        const initialQty = Math.max(0, Number(newProd.stock) || 0);
+        branchUpdates.set(newProd.id, {
+          id: `${newProd.id}_${activeLocId}`,
+          productId: newProd.id,
+          locationId: activeLocId,
+          onHandStock: initialQty,
+          reservedStock: 0,
+          availableStock: initialQty,
+          minThreshold: newProd.minStockAlert || 2,
+          localSellingPrice: newProd.sellingPrice,
+          updatedAt: nowIso,
+        });
         currentList.unshift(newProd);
       }
     });
 
     StorageService.saveProducts(currentList, false);
+
+    // Apply all tracked branch_inventory updates atomically to local list & optionally sync
+    if (branchUpdates.size > 0) {
+      const branchList = [...StorageService.getBranchInventoryList()];
+      branchUpdates.forEach((entry) => {
+        const idx = branchList.findIndex(
+          i => i.id === entry.id || (i.productId === entry.productId && i.locationId === entry.locationId)
+        );
+        if (idx >= 0) {
+          branchList[idx] = entry;
+        } else {
+          branchList.push(entry);
+        }
+      });
+      StorageService.saveBranchInventoryList(branchList, triggerSync);
+    }
+
     if (triggerSync) {
       if (activeStorageSyncHandler?.onProductsBatch) {
         activeStorageSyncHandler.onProductsBatch(currentList);
       } else if (activeStorageSyncHandler?.onProductUpsert) {
         newProducts.forEach(np => activeStorageSyncHandler?.onProductUpsert?.(np));
       }
-
-      // Also ensure branch inventory is created/updated for imported products at the active branch
-      const activeLocId = StorageService.getActiveLocationId();
-      newProducts.forEach(np => {
-        const prodInList = currentList.find(p => p.id === np.id) || np;
-        StorageService.updateBranchStock(prodInList.id, activeLocId, 0, 0, false);
-      });
-      StorageService.saveBranchInventoryList(StorageService.getBranchInventoryList(), true);
     }
   },
   deleteProduct: (id: string, triggerSync = true) => {
@@ -1075,37 +1234,96 @@ export const StorageService = {
     }
   },
   adjustStock: (adjustment: StockAdjustment, triggerSync = true) => {
-    StorageService.recordStockAdjustment(adjustment, triggerSync);
+    const activeLocId = adjustment.locationId || StorageService.getActiveLocationId();
+    const activeLocName = adjustment.locationName || StorageService.getLocations().find(l => l.id === activeLocId)?.name || 'Main Store';
+    const nowIso = new Date().toISOString();
+
     const products = StorageService.getProducts();
     const prod = products.find(p => p.id === adjustment.productId);
-    if (prod) {
-      const prevStock = prod.stock || 0;
-      prod.stock = Math.max(0, adjustment.newStock);
+    const currentBranch = prod ? StorageService.getBranchProductStock(prod.id, activeLocId) : null;
 
-      // Maintain serialized device IMEIs if specific IMEIs are affected
-      if (adjustment.imeiList && adjustment.imeiList.length > 0) {
-        if (adjustment.type === 'reduce' || adjustment.reason === 'damaged' || adjustment.reason === 'return_supplier' || adjustment.reason === 'sample') {
-          const removedSet = new Set(adjustment.imeiList);
+    const rawDelta = Number(adjustment.quantityChange || 0);
+    const curBranchOnHand = Math.max(0, Number(currentBranch?.onHandStock) || 0);
+    const curBranchReserved = Math.max(0, Number(currentBranch?.reservedStock) || 0);
+    const nextOnHand = Math.max(curBranchReserved, curBranchOnHand + rawDelta);
+    const appliedDelta = currentBranch ? (nextOnHand - curBranchOnHand) : rawDelta;
+
+    const stampedAdjustment: StockAdjustment = {
+      ...adjustment,
+      quantityChange: appliedDelta,
+      locationId: activeLocId,
+      locationName: activeLocName,
+    };
+
+    StorageService.recordStockAdjustment(stampedAdjustment, triggerSync);
+
+    if (prod && currentBranch) {
+      prod.stock = Math.max(0, (Number(prod.stock) || 0) + appliedDelta);
+      prod.updatedAt = nowIso;
+
+      // Maintain serialized device IMEIs (both imeiList and imeiPairs strictly in sync)
+      if (stampedAdjustment.imeiList && stampedAdjustment.imeiList.length > 0) {
+        const cleanedImeis = Array.from(new Set(stampedAdjustment.imeiList.map(im => String(im || '').trim()).filter(Boolean)));
+        const isReduction =
+          appliedDelta < 0 ||
+          stampedAdjustment.type === 'reduce' ||
+          stampedAdjustment.reason === 'damaged' ||
+          stampedAdjustment.reason === 'return_supplier' ||
+          stampedAdjustment.reason === 'sample';
+
+        if (isReduction) {
+          const removedSet = new Set(cleanedImeis);
           if (prod.imeiList) {
-            prod.imeiList = prod.imeiList.filter(im => !removedSet.has(im));
+            prod.imeiList = prod.imeiList.filter(im => !removedSet.has(String(im).trim()));
           }
           if (prod.imeiPairs) {
-            prod.imeiPairs = prod.imeiPairs.filter(pair => !removedSet.has(pair.imei1) && (!pair.imei2 || !removedSet.has(pair.imei2)));
+            prod.imeiPairs = prod.imeiPairs.filter(
+              pair => !removedSet.has(String(pair.imei1).trim()) && (!pair.imei2 || !removedSet.has(String(pair.imei2).trim()))
+            );
           }
-        } else if (adjustment.type === 'add' || adjustment.reason === 'restock') {
-          const existingImeis = new Set(prod.imeiList || []);
-          const toAdd = adjustment.imeiList.filter(im => !existingImeis.has(im));
+        } else if (appliedDelta > 0 || stampedAdjustment.type === 'add' || stampedAdjustment.reason === 'restock') {
+          const existingImeis = new Set((prod.imeiList || []).map(im => String(im).trim()));
+          const toAdd = cleanedImeis.filter(im => !existingImeis.has(im));
           if (!prod.imeiList) prod.imeiList = [];
           prod.imeiList.push(...toAdd);
+
+          const existingPairs = Array.isArray(prod.imeiPairs) ? [...prod.imeiPairs] : [];
+          const existingPairKeys = new Set<string>();
+          existingPairs.forEach(p => {
+            if (p.imei1) existingPairKeys.add(String(p.imei1).trim());
+            if (p.imei2) existingPairKeys.add(String(p.imei2).trim());
+          });
+          toAdd.forEach(im => {
+            if (!existingPairKeys.has(im)) {
+              existingPairs.push({
+                imei1: im,
+                status: 'In Stock',
+                costPrice: prod.costPrice,
+                sellingPrice: prod.sellingPrice,
+                receivedDate: nowIso,
+                locationId: activeLocId,
+                locationName: activeLocName,
+              });
+              existingPairKeys.add(im);
+            }
+          });
+          prod.imeiPairs = existingPairs;
         }
       }
 
       StorageService.saveProducts(products, false);
 
-      // Update localized branch inventory for this product at the active branch
-      const activeLocId = StorageService.getActiveLocationId();
-      const deltaStock = adjustment.newStock - prevStock;
-      StorageService.updateBranchStock(prod.id, activeLocId, deltaStock);
+      // Update localized branch inventory for this product at the target branch (cloud sync handled atomically by syncStockAdjustment)
+      StorageService.saveBranchInventory(
+        {
+          ...currentBranch,
+          onHandStock: nextOnHand,
+          availableStock: Math.max(0, nextOnHand - curBranchReserved),
+          updatedAt: nowIso,
+        },
+        false
+      );
+      StorageService.touchLastUpdated();
     }
   },
 
@@ -1183,85 +1401,324 @@ export const StorageService = {
   // Physical Stock Audits & Stock Taking Sessions
   getStockAudits: (): StockAuditSession[] => getItem(STORAGE_KEYS.STOCK_AUDITS, initialStockAudits),
   saveStockAudits: (audits: StockAuditSession[], triggerSync = true) => setItem(STORAGE_KEYS.STOCK_AUDITS, audits, triggerSync),
-  saveStockAudit: (audit: StockAuditSession) => {
+  saveStockAudit: (audit: StockAuditSession, triggerSync = true) => {
+    const activeLocId = audit.locationId || StorageService.getActiveLocationId();
+    const activeLocName = audit.locationName || StorageService.getLocations().find(l => l.id === activeLocId)?.name || 'Main Store';
+    const stampedAudit: StockAuditSession = {
+      ...audit,
+      locationId: activeLocId,
+      locationName: activeLocName,
+    };
     const audits = StorageService.getStockAudits();
-    const index = audits.findIndex(a => a.id === audit.id);
+    const index = audits.findIndex(a => a.id === stampedAudit.id);
     if (index >= 0) {
-      audits[index] = audit;
+      audits[index] = stampedAudit;
     } else {
-      audits.unshift(audit);
+      audits.unshift(stampedAudit);
     }
-    StorageService.saveStockAudits(audits);
+    StorageService.saveStockAudits(audits, true);
+    if (triggerSync && activeStorageSyncHandler?.onStockAuditUpsert) {
+      activeStorageSyncHandler.onStockAuditUpsert(stampedAudit);
+    }
   },
-  deleteStockAudit: (id: string) => {
-    const audits = StorageService.getStockAudits().filter(a => a.id !== id);
-    StorageService.saveStockAudits(audits);
+  deleteStockAudit: (id: string, triggerSync = true): { success: boolean; error?: string } => {
+    const allAudits = StorageService.getStockAudits();
+    const target = allAudits.find(a => a.id === id);
+    if (!target) {
+      return { success: false, error: 'Stock audit record not found.' };
+    }
+    // Odoo @api.ondelete guard: never delete validated/reconciled inventory audit documents
+    if (target.reconciled || target.status === 'completed') {
+      return {
+        success: false,
+        error: `Cannot delete reconciled audit ${target.auditNumber}. Reconciled audit records are locked for financial & stock traceability.`,
+      };
+    }
+    const audits = allAudits.filter(a => a.id !== id);
+    StorageService.saveStockAudits(audits, true);
+    if (triggerSync && activeStorageSyncHandler?.onStockAuditDelete) {
+      activeStorageSyncHandler.onStockAuditDelete(id);
+    }
+    return { success: true };
   },
-  reconcileStockAudit: (auditId: string, staffName: string = 'Admin') => {
+  reconcileStockAudit: (
+    auditId: string,
+    staffName: string = 'Admin',
+    options?: { includeUncounted?: boolean }
+  ): { success: boolean; error?: string; adjustedCount?: number } => {
     const audits = StorageService.getStockAudits();
     const auditIndex = audits.findIndex(a => a.id === auditId);
-    if (auditIndex === -1) return;
+    if (auditIndex === -1) {
+      return { success: false, error: 'Audit session not found.' };
+    }
 
     const audit = audits[auditIndex];
+    // Idempotency lock: prevent double-reconciliation of already completed/reconciled/cancelled audits
+    if (audit.reconciled || audit.status === 'completed' || audit.status === 'cancelled') {
+      return {
+        success: false,
+        error: `Audit ${audit.auditNumber} is already ${audit.reconciled ? 'reconciled' : audit.status} and cannot be applied again.`,
+      };
+    }
+
+    const includeUncounted = Boolean(options?.includeUncounted);
     const products = StorageService.getProducts();
     const adjustments = StorageService.getStockAdjustments();
     const now = new Date().toISOString();
 
-    const changedProducts: Product[] = [];
-    const activeLocId = StorageService.getActiveLocationId();
+    const auditLocId = audit.locationId || StorageService.getActiveLocationId();
+    const auditLocName = audit.locationName || StorageService.getLocations().find(l => l.id === auditLocId)?.name || 'Main Store';
+    const pendingBranchUpdates: BranchInventory[] = [];
+    const newAdjustments: StockAdjustment[] = [];
+    const productUpdates: Array<{
+      product: Product;
+      branchId: string;
+      branchOnHand: number;
+      branchReserved: number;
+      deltaStock: number;
+      addedImeis: string[];
+      removedImeis: string[];
+    }> = [];
+
+    const NON_SELLABLE_STATUSES = new Set([
+      'Quarantined',
+      'Pending RMA',
+      'Written-Off',
+      'In Transit',
+      'Reserved',
+      'Sold',
+      'RMA Resolved',
+    ]);
 
     audit.items.forEach(item => {
+      if (!includeUncounted && item.status === 'uncounted') {
+        return;
+      }
+
       const prod = products.find(p => p.id === item.productId);
       if (!prod) return;
 
-      if (item.variance !== 0) {
-        const prevStock = prod.stock || 0;
-        // Record adjustment
+      const currentBranch = StorageService.getBranchProductStock(prod.id, auditLocId);
+      const curReserved = Math.max(0, Number(currentBranch.reservedStock) || 0);
+      const curOnHand = Math.max(0, Number(currentBranch.onHandStock) || 0);
+      const curAvailable = Math.max(0, curOnHand - curReserved);
+
+      const targetCounted = Math.max(0, Number(item.countedStock) || 0);
+      const rawDelta = targetCounted - curAvailable;
+      const nextOnHand = Math.max(curReserved, curOnHand + rawDelta);
+      const appliedDelta = nextOnHand - curOnHand;
+
+      const addedImeis: string[] = [];
+      const removedImeis: string[] = [];
+
+      const hasTrackedImeis =
+        (item.systemImeis && item.systemImeis.length > 0) ||
+        (item.scannedImeis && item.scannedImeis.length > 0) ||
+        (item.extraImeis && item.extraImeis.length > 0);
+      const shouldReconcileImeis =
+        hasTrackedImeis &&
+        ((item.scannedImeis && item.scannedImeis.length > 0) ||
+          (item.extraImeis && item.extraImeis.length > 0) ||
+          targetCounted === 0);
+
+      if (shouldReconcileImeis) {
+        const cleanedScanned = Array.from(
+          new Set(
+            [...(item.scannedImeis || []), ...(item.extraImeis || [])]
+              .map(im => String(im || '').trim())
+              .filter(Boolean)
+          )
+        );
+        const scannedSet = new Set(cleanedScanned);
+        const quarantinedSet = new Set(
+          (prod.quarantinedImeis || []).map(im => String(im || '').trim()).filter(Boolean)
+        );
+
+        const existingPairs = Array.isArray(prod.imeiPairs) ? prod.imeiPairs : [];
+        const preservedPairs: ImeiPair[] = [];
+        const branchSellablePairs: ImeiPair[] = [];
+
+        existingPairs.forEach(pair => {
+          if (!pair || !pair.imei1) return;
+          const im1 = String(pair.imei1).trim();
+          const im2 = pair.imei2 ? String(pair.imei2).trim() : '';
+          const isOtherBranch = Boolean(pair.locationId && pair.locationId !== auditLocId);
+          const isNonSellable =
+            Boolean(pair.status && NON_SELLABLE_STATUSES.has(pair.status)) ||
+            quarantinedSet.has(im1) ||
+            Boolean(im2 && quarantinedSet.has(im2));
+
+          if (isOtherBranch || isNonSellable) {
+            preservedPairs.push(pair);
+          } else {
+            branchSellablePairs.push(pair);
+          }
+        });
+
+        const branchPairByImei = new Map<string, ImeiPair>();
+        branchSellablePairs.forEach(pair => {
+          if (pair.imei1) branchPairByImei.set(String(pair.imei1).trim(), pair);
+          if (pair.imei2) branchPairByImei.set(String(pair.imei2).trim(), pair);
+        });
+
+        const preservedImeiKeys = new Set<string>();
+        preservedPairs.forEach(p => {
+          if (p.imei1) preservedImeiKeys.add(String(p.imei1).trim());
+          if (p.imei2) preservedImeiKeys.add(String(p.imei2).trim());
+        });
+
+        const syncedScannedPairs: ImeiPair[] = [];
+        const seenScannedPrimary = new Set<string>();
+        const activeScannedKeys = new Set<string>();
+
+        cleanedScanned.forEach(im => {
+          const existingMatch = branchPairByImei.get(im);
+          if (existingMatch) {
+            const prim = String(existingMatch.imei1).trim();
+            if (!seenScannedPrimary.has(prim)) {
+              syncedScannedPairs.push({
+                ...existingMatch,
+                status: 'In Stock',
+                locationId: existingMatch.locationId || auditLocId,
+                locationName: existingMatch.locationName || auditLocName,
+              });
+              seenScannedPrimary.add(prim);
+              activeScannedKeys.add(prim);
+              if (existingMatch.imei2) activeScannedKeys.add(String(existingMatch.imei2).trim());
+            }
+          } else if (!seenScannedPrimary.has(im) && !preservedImeiKeys.has(im)) {
+            syncedScannedPairs.push({
+              imei1: im,
+              status: 'In Stock',
+              costPrice: prod.costPrice,
+              sellingPrice: prod.sellingPrice,
+              receivedDate: now,
+              locationId: auditLocId,
+              locationName: auditLocName,
+            });
+            seenScannedPrimary.add(im);
+            activeScannedKeys.add(im);
+            addedImeis.push(im);
+          }
+        });
+
+        // Any branch-sellable pair not verified in scannedSet is a missing unit from this branch
+        branchSellablePairs.forEach(pair => {
+          const im1 = String(pair.imei1).trim();
+          const im2 = pair.imei2 ? String(pair.imei2).trim() : '';
+          if (!activeScannedKeys.has(im1) && (!im2 || !activeScannedKeys.has(im2))) {
+            removedImeis.push(im1);
+            if (im2) removedImeis.push(im2);
+          }
+        });
+
+        // Also handle legacy products that had imeiList without imeiPairs
+        if (existingPairs.length === 0 && Array.isArray(prod.imeiList)) {
+          const prevBranchLegacy = (item.systemImeis || []).map(s => String(s).trim()).filter(Boolean);
+          prevBranchLegacy.forEach(im => {
+            if (!scannedSet.has(im) && !quarantinedSet.has(im)) {
+              removedImeis.push(im);
+            }
+          });
+          cleanedScanned.forEach(im => {
+            if (!prevBranchLegacy.includes(im) && !quarantinedSet.has(im)) {
+              addedImeis.push(im);
+            }
+          });
+        }
+
+        prod.imeiPairs = [...preservedPairs, ...syncedScannedPairs];
+
+        // Keep imeiList synchronized with all active/available/reserved/in-transit pairs (excluding quarantined/written-off/sold)
+        const activeListImeis = new Set<string>();
+        prod.imeiPairs.forEach(p => {
+          const st = p.status || 'In Stock';
+          if (st !== 'Quarantined' && st !== 'Pending RMA' && st !== 'Written-Off' && st !== 'Sold' && st !== 'RMA Resolved') {
+            if (p.imei1) activeListImeis.add(String(p.imei1).trim());
+            if (p.imei2) activeListImeis.add(String(p.imei2).trim());
+          }
+        });
+        prod.imeiList = Array.from(activeListImeis);
+        prod.updatedAt = now;
+      }
+
+      if (appliedDelta !== 0) {
+        const adjImeis = appliedDelta < 0 ? removedImeis : addedImeis;
         const adj: StockAdjustment = {
-          id: `adj-aud-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+          id: `adj-aud-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
           productId: prod.id,
           productName: prod.name,
-          type: item.variance > 0 ? 'add' : 'reduce',
-          quantityChange: item.variance,
-          previousStock: prod.stock,
-          newStock: item.countedStock,
+          type: appliedDelta > 0 ? 'add' : 'reduce',
+          quantityChange: appliedDelta,
+          previousStock: curAvailable,
+          newStock: Math.max(0, curAvailable + appliedDelta),
           reason: 'physical_audit',
-          reasonNotes: item.notes || `Stock reconciled via Physical Audit #${audit.auditNumber} (Counted: ${item.countedStock}, System: ${item.bookStock})`,
+          reasonNotes:
+            item.notes ||
+            `Stock reconciled via Physical Audit #${audit.auditNumber} [${auditLocName}] (Counted: ${targetCounted}, Book: ${curAvailable})`,
           timestamp: now,
           adjustedBy: staffName,
           auditSessionId: audit.id,
+          locationId: auditLocId,
+          locationName: auditLocName,
+          ...(adjImeis.length > 0 ? { imeiList: adjImeis } : {}),
         };
         adjustments.unshift(adj);
-        prod.stock = item.countedStock;
-        changedProducts.push(prod);
-
-        // Update branch inventory
-        StorageService.updateBranchStock(prod.id, activeLocId, item.countedStock - prevStock);
+        newAdjustments.push(adj);
+        prod.stock = Math.max(0, (Number(prod.stock) || 0) + appliedDelta);
+        prod.updatedAt = now;
       }
 
-      // Sync IMEI list if scanned
-      if (item.scannedImeis && item.scannedImeis.length > 0) {
-        prod.imeiList = [...item.scannedImeis];
-        if (!changedProducts.includes(prod)) changedProducts.push(prod);
+      if (appliedDelta !== 0 || shouldReconcileImeis) {
+        pendingBranchUpdates.push({
+          ...currentBranch,
+          onHandStock: nextOnHand,
+          reservedStock: curReserved,
+          availableStock: Math.max(0, nextOnHand - curReserved),
+          updatedAt: now,
+        });
+        productUpdates.push({
+          product: { ...prod },
+          branchId: auditLocId,
+          branchOnHand: nextOnHand,
+          branchReserved: curReserved,
+          deltaStock: appliedDelta,
+          addedImeis: Array.from(new Set(addedImeis)),
+          removedImeis: Array.from(new Set(removedImeis)),
+        });
       }
     });
 
-    audit.reconciled = true;
-    audit.reconciledAt = now;
-    audit.reconciledBy = staffName;
-    audit.status = 'completed';
-    audit.completedAt = audit.completedAt || now;
+    pendingBranchUpdates.forEach(entry => StorageService.saveBranchInventory(entry, false));
 
-    audits[auditIndex] = audit;
+    const finalizedAudit: StockAuditSession = {
+      ...audit,
+      locationId: auditLocId,
+      locationName: auditLocName,
+      reconciled: true,
+      reconciledAt: now,
+      reconciledBy: staffName,
+      status: 'completed',
+      completedAt: audit.completedAt || now,
+    };
+
+    audits[auditIndex] = finalizedAudit;
 
     StorageService.saveProducts(products, false);
-    StorageService.saveStockAdjustments(adjustments);
-    StorageService.saveStockAudits(audits);
+    StorageService.saveStockAdjustments(adjustments, false);
+    StorageService.saveStockAudits(audits, true);
 
-    // Sync all changed products to Firestore
-    if (activeStorageSyncHandler?.onProductUpsert) {
-      changedProducts.forEach(p => activeStorageSyncHandler?.onProductUpsert?.(p));
+    if (activeStorageSyncHandler?.onStockAuditReconcile) {
+      activeStorageSyncHandler.onStockAuditReconcile({
+        audit: finalizedAudit,
+        adjustments: newAdjustments,
+        productUpdates,
+      });
+    } else if (activeStorageSyncHandler?.onStockAuditUpsert) {
+      activeStorageSyncHandler.onStockAuditUpsert(finalizedAudit);
     }
+
+    return { success: true, adjustedCount: newAdjustments.length };
   },
 
   // Sales
@@ -1526,10 +1983,28 @@ export const StorageService = {
   },
 
   generateNextCreditReceiptNumber: (): string => {
+    const existingCredits = StorageService.getCreditSales();
+    const existingReceipts = new Set<string>();
+    existingCredits.forEach(c => {
+      (c.repayments || []).forEach(r => {
+        if (r.receiptVoucherNumber) existingReceipts.add(r.receiptVoucherNumber.trim().toUpperCase());
+      });
+    });
+
     const yyyymmdd = StorageService.getMyanmarDateCompact(new Date());
     const locCode = StorageService.getBranchCode();
-    const rand = Math.floor(1000 + Math.random() * 9000);
-    return `CR-REC-${locCode}-${yyyymmdd}-${rand}`;
+    let candidate = '';
+    let attempts = 0;
+    do {
+      const rand = Math.floor(1000 + Math.random() * 9000);
+      candidate = `CR-REC-${locCode}-${yyyymmdd}-${rand}`;
+      attempts++;
+      if (attempts > 50) {
+        candidate = `CR-REC-${locCode}-${yyyymmdd}-${Date.now().toString().slice(-5)}`;
+        break;
+      }
+    } while (existingReceipts.has(candidate.toUpperCase()));
+    return candidate;
   },
 
   deductStockForSale: (
@@ -1580,7 +2055,7 @@ export const StorageService = {
         };
       }
 
-      // Check serialized IMEIs
+      // Check serialized IMEIs (status + branch isolation)
       if (item.selectedImei) {
         if (currentProd.quarantinedImeis?.includes(item.selectedImei)) {
           return {
@@ -1589,8 +2064,30 @@ export const StorageService = {
             updatedProducts: currentProducts,
           };
         }
-        const hasImei1 = currentProd.imeiList?.includes(item.selectedImei) ||
-          currentProd.imeiPairs?.some(p => p.imei1 === item.selectedImei && p.status !== 'Quarantined' && p.status !== 'Pending RMA' && p.status !== 'Written-Off');
+        const matchedPair1 = currentProd.imeiPairs?.find(p => p.imei1 === item.selectedImei);
+        if (matchedPair1) {
+          if (
+            matchedPair1.status === 'In Transit' ||
+            matchedPair1.status === 'Quarantined' ||
+            matchedPair1.status === 'Pending RMA' ||
+            matchedPair1.status === 'Written-Off' ||
+            matchedPair1.status === 'Sold'
+          ) {
+            return {
+              success: false,
+              error: `IMEI Conflict: IMEI "${item.selectedImei}" for "${currentProd.name}" is currently "${matchedPair1.status}" and cannot be sold!`,
+              updatedProducts: currentProducts,
+            };
+          }
+          if (matchedPair1.locationId && targetLocId && matchedPair1.locationId !== targetLocId) {
+            return {
+              success: false,
+              error: `Branch Conflict: IMEI "${item.selectedImei}" belongs to ${matchedPair1.locationName || matchedPair1.locationId}, not the active branch.`,
+              updatedProducts: currentProducts,
+            };
+          }
+        }
+        const hasImei1 = currentProd.imeiList?.includes(item.selectedImei) || Boolean(matchedPair1);
         if (!hasImei1) {
           return {
             success: false,
@@ -1601,8 +2098,22 @@ export const StorageService = {
       }
 
       if (item.selectedImei2) {
-        const hasImei2 = currentProd.imeiList?.includes(item.selectedImei2) ||
-          currentProd.imeiPairs?.some(p => p.imei2 === item.selectedImei2);
+        const matchedPair2 = currentProd.imeiPairs?.find(p => p.imei2 === item.selectedImei2);
+        if (matchedPair2 && (
+          matchedPair2.status === 'In Transit' ||
+          matchedPair2.status === 'Quarantined' ||
+          matchedPair2.status === 'Pending RMA' ||
+          matchedPair2.status === 'Written-Off' ||
+          matchedPair2.status === 'Sold' ||
+          (matchedPair2.locationId && targetLocId && matchedPair2.locationId !== targetLocId)
+        )) {
+          return {
+            success: false,
+            error: `IMEI Conflict: Secondary IMEI "${item.selectedImei2}" is unavailable at this branch (${matchedPair2.status || matchedPair2.locationName}).`,
+            updatedProducts: currentProducts,
+          };
+        }
+        const hasImei2 = currentProd.imeiList?.includes(item.selectedImei2) || Boolean(matchedPair2);
         if (!hasImei2) {
           return {
             success: false,
@@ -1741,6 +2252,7 @@ export const StorageService = {
     refundMethod: string;
     digitalChannel?: string;
     restockItems: boolean;
+    quarantineDefectiveItems?: boolean;
     totalRefundAmount: number;
     staffName: string;
     notes?: string;
@@ -1830,12 +2342,37 @@ export const StorageService = {
                 }
               }
 
-              // Update imeiPairs if exists
-              if (prod.imeiPairs) {
-                const pair = prod.imeiPairs.find(p => p.imei1 === refundReq.imei);
-                if (pair) {
-                  pair.status = 'In Stock';
+              // Restore or reconstruct imeiPairs entry with original Hybrid Cost & branch location
+              const cleanImei = String(refundReq.imei).trim();
+              const cleanImei2 = String(refundReq.imei2 || targetSaleItem.imei2 || '').trim() || undefined;
+              const unitCostFromSale =
+                Number((targetSaleItem as any).unitCost) > 0
+                  ? Number((targetSaleItem as any).unitCost)
+                  : Number((targetSaleItem as any).costPrice) > 0
+                    ? Number((targetSaleItem as any).costPrice)
+                    : prod.costPrice;
+              prod.imeiPairs = prod.imeiPairs || [];
+              const existingPair = prod.imeiPairs.find(p => p.imei1 === cleanImei || p.imei2 === cleanImei);
+              if (existingPair) {
+                existingPair.status = 'Available';
+                existingPair.locationId = targetLocId;
+                if (!existingPair.costPrice && unitCostFromSale > 0) {
+                  existingPair.costPrice = unitCostFromSale;
                 }
+              } else {
+                prod.imeiPairs.push({
+                  imei1: cleanImei,
+                  ...(cleanImei2 ? { imei2: cleanImei2 } : {}),
+                  status: 'Available',
+                  locationId: targetLocId,
+                  costPrice: unitCostFromSale,
+                  receivedDate: new Date().toISOString(),
+                });
+              }
+              if (prod.quarantinedImeis) {
+                prod.quarantinedImeis = prod.quarantinedImeis.filter(
+                  im => im !== cleanImei && (!cleanImei2 || im !== cleanImei2)
+                );
               }
             }
           }
@@ -1846,11 +2383,62 @@ export const StorageService = {
           } catch (branchRestockErr) {
             console.warn('Failed to restock branch inventory on refund:', branchRestockErr);
           }
+        } else if (params.quarantineDefectiveItems) {
+          // Odoo Defective Refund -> Route returned unit directly into Damage Quarantine instead of sellable POS stock
+          const prod = products.find(p => p.id === refundReq.productId);
+          if (prod) {
+            prod.quarantinedStock = (prod.quarantinedStock || 0) + actualRefundQty;
+            const cleanImei = refundReq.imei ? String(refundReq.imei).trim() : undefined;
+            const cleanImei2 = String(refundReq.imei2 || targetSaleItem.imei2 || '').trim() || undefined;
+            if (cleanImei) {
+              const qSet = new Set(prod.quarantinedImeis || []);
+              qSet.add(cleanImei);
+              if (cleanImei2) qSet.add(cleanImei2);
+              prod.quarantinedImeis = Array.from(qSet);
+            }
+            const unitCostFromSale =
+              Number((targetSaleItem as any).unitCost) > 0
+                ? Number((targetSaleItem as any).unitCost)
+                : Number((targetSaleItem as any).costPrice) > 0
+                  ? Number((targetSaleItem as any).costPrice)
+                  : prod.costPrice;
+            const nowIso = new Date().toISOString();
+            const dmgLog: DamageLog = {
+              id: `dmg-ref-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+              logNumber: `DMG-${new Date().getFullYear()}-${String(StorageService.getDamageLogs().length + 1).padStart(4, '0')}`,
+              productId: prod.id,
+              productName: prod.name,
+              brand: prod.brand || '',
+              category: prod.category,
+              subCategory: prod.subCategory,
+              sku: prod.sku || '',
+              barcode: prod.barcode || '',
+              serialOrImei: cleanImei,
+              imei2: cleanImei2,
+              costImpact: Math.round(unitCostFromSale * actualRefundQty),
+              originalSellingPrice: Math.round((targetSaleItem.unitPrice || prod.sellingPrice) * actualRefundQty),
+              quarantinedQuantity: actualRefundQty,
+              locationId: targetLocId,
+              status: 'Quarantined',
+              phase: 'quarantine',
+              damageReason: 'Customer return defect',
+              reportedAt: nowIso,
+              reportedBy: params.staffName || 'Cashier',
+              quarantineNotes: `Auto-quarantined from Sales Refund #${sale.invoiceNumber}. Reason: ${params.reason}${params.notes ? ` — ${params.notes}` : ''}`,
+              isCustomerReturn: true,
+              customerId: sale.customerId,
+              customerName: sale.customerName,
+              customerPhone: sale.customerPhone,
+              originalInvoiceNumber: sale.invoiceNumber,
+              sourceRefundSaleId: sale.id,
+            };
+            StorageService.addDamageLog(dmgLog);
+          }
         }
       }
     });
 
-    if (params.restockItems) {
+    if (params.restockItems || params.quarantineDefectiveItems) {
       StorageService.saveProducts(products);
     }
 
@@ -2031,22 +2619,68 @@ export const StorageService = {
     });
   },
 
-  deleteSale: (saleId: string, options?: { restockItems?: boolean; staffName?: string }, triggerSync = true) => {
+  isSaleDeletable: (sale: Sale): boolean => {
+    const MOCK_IDS = new Set(['sale-1', 'sale-2', 'sale-3', 'sale-4', 'sale-5', 'sale-6']);
+    if (MOCK_IDS.has(sale.id) || sale.soldBy?.includes('Ko Min Thu')) return true;
+    return (
+      sale.status === 'refunded' ||
+      sale.status === 'voided' ||
+      sale.syncState === 'conflict'
+    );
+  },
+
+  deleteSale: (
+    saleId: string,
+    options?: { restockItems?: boolean; staffName?: string; forceBypassGuard?: boolean },
+    triggerSync = true
+  ): { success: boolean; deletedIds: string[]; blockedInvoices: string[]; error?: string } => {
     const sales = StorageService.getSales();
     const target = sales.find(s => s.id === saleId);
-    if (!target) return;
+    if (!target) return { success: false, deletedIds: [], blockedInvoices: [], error: 'Sale record not found.' };
 
-    if (options?.restockItems && target.items) {
+    // Odoo @api.ondelete guard: Never allow hard-deleting active posted invoices (must be refunded/voided first)
+    if (!options?.forceBypassGuard && !StorageService.isSaleDeletable(target)) {
+      return {
+        success: false,
+        deletedIds: [],
+        blockedInvoices: [target.invoiceNumber],
+        error: `Cannot delete active posted invoice #${target.invoiceNumber} (${target.status}). Please process a full Refund first to preserve inventory & cash/credit reconciliation.`,
+      };
+    }
+
+    // Never double-restock already refunded/voided sales; only restock un-refunded remainder if explicitly requested on a non-refunded record
+    if (options?.restockItems && target.items && target.status !== 'refunded' && target.status !== 'voided') {
       const allProducts = StorageService.getProducts();
+      const targetLocId = target.locationId || StorageService.getActiveLocationId();
       target.items.forEach(item => {
-        if (item.productId) {
+        const remainingQty = Math.max(0, (item.quantity || 1) - (item.refundedQuantity || 0));
+        if (item.productId && remainingQty > 0) {
           const product = allProducts.find(p => p.id === item.productId);
           if (product) {
-            product.stock += item.quantity || 1;
-            if (item.imei && product.imeiList && !product.imeiList.includes(item.imei)) {
-              product.imeiList.push(item.imei);
+            product.stock += remainingQty;
+            if (item.imei && !(item.refundedImeis || []).includes(item.imei)) {
+              product.imeiList = product.imeiList || [];
+              if (!product.imeiList.includes(item.imei)) {
+                product.imeiList.push(item.imei);
+              }
+              product.imeiPairs = product.imeiPairs || [];
+              if (!product.imeiPairs.some(p => p.imei1 === item.imei || p.imei2 === item.imei)) {
+                product.imeiPairs.push({
+                  imei1: item.imei,
+                  ...(item.imei2 ? { imei2: item.imei2 } : {}),
+                  status: 'Available',
+                  locationId: targetLocId,
+                  costPrice: Number((item as any).unitCost) || product.costPrice,
+                  receivedDate: new Date().toISOString(),
+                });
+              }
             }
             StorageService.saveProduct(product, options?.staffName || 'System', false);
+            try {
+              StorageService.updateBranchStock(product.id, targetLocId, remainingQty, 0, true);
+            } catch {
+              // ignore branch stock fallback error
+            }
           }
         }
       });
@@ -2063,6 +2697,7 @@ export const StorageService = {
         activeStorageSyncHandler.onSalesDelete([saleId]);
       }
     }
+    return { success: true, deletedIds: [saleId], blockedInvoices: [] };
   },
 
   // Standalone FOC Gifts / Promotions Distribution
@@ -2104,24 +2739,72 @@ export const StorageService = {
     return candidate;
   },
 
-  deleteSales: (saleIds: string[], options?: { restockItems?: boolean; staffName?: string }, triggerSync = true) => {
-    if (!saleIds || saleIds.length === 0) return;
+  deleteSales: (
+    saleIds: string[],
+    options?: { restockItems?: boolean; staffName?: string; forceBypassGuard?: boolean },
+    triggerSync = true
+  ): { success: boolean; deletedIds: string[]; blockedInvoices: string[]; error?: string } => {
+    if (!saleIds || saleIds.length === 0) {
+      return { success: true, deletedIds: [], blockedInvoices: [] };
+    }
     const idSet = new Set(saleIds);
     const sales = StorageService.getSales();
 
+    const allowedIds: string[] = [];
+    const blockedInvoices: string[] = [];
+    sales.forEach(sale => {
+      if (!idSet.has(sale.id)) return;
+      if (options?.forceBypassGuard || StorageService.isSaleDeletable(sale)) {
+        allowedIds.push(sale.id);
+      } else {
+        blockedInvoices.push(sale.invoiceNumber);
+      }
+    });
+
+    if (allowedIds.length === 0) {
+      return {
+        success: false,
+        deletedIds: [],
+        blockedInvoices,
+        error: `Blocked deletion of ${blockedInvoices.length} active posted invoice(s) (${blockedInvoices.slice(0, 3).join(', ')}). Process Refunds first before purging records.`,
+      };
+    }
+
+    const allowedSet = new Set(allowedIds);
     if (options?.restockItems) {
       const allProducts = StorageService.getProducts();
       sales.forEach(sale => {
-        if (idSet.has(sale.id) && sale.items) {
+        if (allowedSet.has(sale.id) && sale.items && sale.status !== 'refunded' && sale.status !== 'voided') {
+          const targetLocId = sale.locationId || StorageService.getActiveLocationId();
           sale.items.forEach(item => {
-            if (item.productId) {
+            const remainingQty = Math.max(0, (item.quantity || 1) - (item.refundedQuantity || 0));
+            if (item.productId && remainingQty > 0) {
               const product = allProducts.find(p => p.id === item.productId);
               if (product) {
-                product.stock += item.quantity || 1;
-                if (item.imei && product.imeiList && !product.imeiList.includes(item.imei)) {
-                  product.imeiList.push(item.imei);
+                product.stock += remainingQty;
+                if (item.imei && !(item.refundedImeis || []).includes(item.imei)) {
+                  product.imeiList = product.imeiList || [];
+                  if (!product.imeiList.includes(item.imei)) {
+                    product.imeiList.push(item.imei);
+                  }
+                  product.imeiPairs = product.imeiPairs || [];
+                  if (!product.imeiPairs.some(p => p.imei1 === item.imei || p.imei2 === item.imei)) {
+                    product.imeiPairs.push({
+                      imei1: item.imei,
+                      ...(item.imei2 ? { imei2: item.imei2 } : {}),
+                      status: 'Available',
+                      locationId: targetLocId,
+                      costPrice: Number((item as any).unitCost) || product.costPrice,
+                      receivedDate: new Date().toISOString(),
+                    });
+                  }
                 }
                 StorageService.saveProduct(product, options?.staffName || 'System', false);
+                try {
+                  StorageService.updateBranchStock(product.id, targetLocId, remainingQty, 0, true);
+                } catch {
+                  // ignore branch stock fallback error
+                }
               }
             }
           });
@@ -2129,16 +2812,26 @@ export const StorageService = {
       });
     }
 
-    const filtered = sales.filter(s => !idSet.has(s.id));
+    const filtered = sales.filter(s => !allowedSet.has(s.id));
     setItem(STORAGE_KEYS.SALES, filtered);
 
     if (triggerSync) {
       if (activeStorageSyncHandler?.onSalesDelete) {
-        activeStorageSyncHandler.onSalesDelete(saleIds);
+        activeStorageSyncHandler.onSalesDelete(allowedIds);
       } else if (activeStorageSyncHandler?.onSaleDelete) {
-        saleIds.forEach(id => activeStorageSyncHandler?.onSaleDelete?.(id));
+        allowedIds.forEach(id => activeStorageSyncHandler?.onSaleDelete?.(id));
       }
     }
+
+    return {
+      success: true,
+      deletedIds: allowedIds,
+      blockedInvoices,
+      error:
+        blockedInvoices.length > 0
+          ? `Deleted ${allowedIds.length} record(s). Skipped ${blockedInvoices.length} active posted invoice(s) — refund them first.`
+          : undefined,
+    };
   },
 
   // Purchases (Supplier Orders & Stock In)
@@ -2247,17 +2940,23 @@ export const StorageService = {
           const oldCost = targetProduct.costPrice || 0;
           const oldSelling = targetProduct.sellingPrice || 0;
 
-          // Restock existing variant with exact supplier unit cost and target retail price
-          const previousStock = targetProduct.stock;
-          targetProduct.stock += item.quantity;
-          if (item.isFoc && (item.focType === 'supplier_bonus' || item.unitCost === 0)) {
-            // Weighted Average Cost (WAC) recalculation for FOC bonus stock
-            if (previousStock > 0 && oldCost > 0) {
-              const newAvgCost = Math.round((previousStock * oldCost + item.quantity * 0) / (previousStock + item.quantity));
-              targetProduct.costPrice = newAvgCost;
+          // Restock existing variant with Moving Weighted Average Cost (AVCO) and target retail price
+          const previousStock = Math.max(0, Number(targetProduct.stock) || 0);
+          const itemQty = Math.max(0, Number(item.quantity) || 0);
+          const incomingUnitCost =
+            item.isFoc && (item.focType === 'supplier_bonus' || item.focType === 'shop_funded_expensed' || item.unitCost === 0)
+              ? 0
+              : Math.max(0, Number(item.unitCost) || 0);
+
+          targetProduct.stock = previousStock + itemQty;
+          if (itemQty > 0) {
+            if (previousStock > 0 && oldCost >= 0) {
+              targetProduct.costPrice = Math.round(
+                (previousStock * oldCost + itemQty * incomingUnitCost) / (previousStock + itemQty)
+              );
+            } else {
+              targetProduct.costPrice = Math.round(incomingUnitCost);
             }
-          } else if (item.unitCost > 0) {
-            targetProduct.costPrice = item.unitCost;
           }
           if (item.sellingPrice > 0) {
             targetProduct.sellingPrice = item.sellingPrice;
@@ -2276,11 +2975,19 @@ export const StorageService = {
           if (item.description) targetProduct.description = item.description;
           if (item.minStockAlert !== undefined) targetProduct.minStockAlert = item.minStockAlert;
           
-          // Merge IMEIs without duplicates
+          // Merge IMEIs without duplicates and stamp per-IMEI exact costPrice
           if (item.imeiPairs && item.imeiPairs.length > 0) {
             const existingPairs = targetProduct.imeiPairs || [];
             const existingImei1Set = new Set(existingPairs.map(p => p.imei1));
-            const newPairsToAdd = item.imeiPairs.filter(p => !existingImei1Set.has(p.imei1));
+            const newPairsToAdd = item.imeiPairs
+              .filter(p => !existingImei1Set.has(p.imei1))
+              .map(p => ({
+                ...p,
+                costPrice: p.costPrice ?? incomingUnitCost,
+                ...(item.sellingPrice > 0 ? { sellingPrice: p.sellingPrice ?? item.sellingPrice } : {}),
+                receivedDate: p.receivedDate || purchase.receivedAt || purchase.date,
+                status: p.status || ('In Stock' as const),
+              }));
             targetProduct.imeiPairs = [...existingPairs, ...newPairsToAdd];
           }
           if (item.imeiList && item.imeiList.length > 0) {
@@ -2290,9 +2997,9 @@ export const StorageService = {
           }
 
           // Record price change history if cost or selling price was revised
-          if ((item.sellingPrice > 0 && item.sellingPrice !== oldSelling) || (item.unitCost > 0 && item.unitCost !== oldCost)) {
+          if ((item.sellingPrice > 0 && item.sellingPrice !== oldSelling) || (targetProduct.costPrice !== oldCost)) {
             const newSelling = item.sellingPrice > 0 ? item.sellingPrice : oldSelling;
-            const newCost = item.unitCost > 0 ? item.unitCost : oldCost;
+            const newCost = targetProduct.costPrice;
             const priceDelta = newSelling - oldSelling;
             const pctChange = oldSelling > 0 ? Number(((priceDelta / oldSelling) * 100).toFixed(1)) : 0;
             const oldMargin = oldSelling > 0 ? Number((((oldSelling - oldCost) / oldSelling) * 100).toFixed(1)) : 0;
@@ -2345,7 +3052,17 @@ export const StorageService = {
             storage: item.storage,
             color: item.color,
             batteryHealth: item.batteryHealth,
-            imeiPairs: item.imeiPairs || [],
+            imeiPairs: (item.imeiPairs || []).map(p => ({
+              ...p,
+              costPrice:
+                p.costPrice ??
+                (item.isFoc && (item.focType === 'supplier_bonus' || item.focType === 'shop_funded_expensed')
+                  ? 0
+                  : item.unitCost),
+              ...(item.sellingPrice > 0 ? { sellingPrice: p.sellingPrice ?? item.sellingPrice } : {}),
+              receivedDate: p.receivedDate || purchase.receivedAt || purchase.date,
+              status: p.status || ('In Stock' as const),
+            })),
             dualImei: item.dualImei ?? true,
             imeiList: item.imeiList || [],
             supplierId: purchase.supplierId,
@@ -2702,6 +3419,36 @@ export const StorageService = {
     });
 
     StorageService.saveProducts(products);
+
+    // Also remove any auto-generated delivery expense linked to this purchase
+    const expenses = StorageService.getExpenses().filter(
+      e => e.purchaseId !== purchase.id && e.id !== `exp-deliv-${purchase.id}`
+    );
+    StorageService.saveExpenses(expenses);
+
+    // Also revert any Pre-Orders linked to this rolled-back PO back to 'Pending'
+    const preOrders = StorageService.getPreOrders();
+    let preOrdersChanged = false;
+    const updatedPreOrders = preOrders.map(po => {
+      if (po.allocatedPurchaseOrderId === purchase.id && po.status === 'Stock Arrived') {
+        preOrdersChanged = true;
+        return {
+          ...po,
+          status: 'Pending' as const,
+          allocatedImei: undefined,
+          allocatedImei2: undefined,
+          allocatedCostPrice: undefined,
+          allocatedPurchaseOrderId: undefined,
+          allocatedPurchaseOrderNumber: undefined,
+          allocatedAt: undefined,
+          allocatedBy: undefined,
+        };
+      }
+      return po;
+    });
+    if (preOrdersChanged) {
+      StorageService.savePreOrders(updatedPreOrders);
+    }
   },
   updatePurchaseRecord: (updatedPurchase: PurchaseRecord) => {
     const purchases = StorageService.getPurchases();
@@ -2743,7 +3490,7 @@ export const StorageService = {
     const expenseDate = purchase.receivedAt || purchase.date || new Date().toISOString();
     const poNumber = purchase.purchaseOrderNumber || purchase.id;
 
-    if (deliveryFee > 0) {
+    if (purchase.status === 'received' && deliveryFee > 0) {
       const deliveryExpense: ExpenseRecord = {
         id: `exp-deliv-${purchase.id}`,
         voucherNumber: `EXP-DELIV-${poNumber.replace(/[^A-Za-z0-9]/g, '')}`,
@@ -2854,12 +3601,41 @@ export const StorageService = {
     });
     setItem(STORAGE_KEYS.EXPENSES, merged);
   },
-  deleteExpense: (id: string, triggerSync = true) => {
-    const expenses = StorageService.getExpenses().filter(e => e.id !== id);
-    StorageService.saveExpenses(expenses);
+  deleteExpense: (id: string, triggerSync = true): { success: boolean; error?: string } => {
+    const allExpenses = StorageService.getExpenses();
+    const target = allExpenses.find(e => e.id === id);
+    if (!target) {
+      return { success: false, error: 'Expense voucher not found.' };
+    }
+
+    const wasCashDrawerDeduction =
+      target.fundingSource === 'cash_drawer' ||
+      (target.fundingSource !== 'revenue_cash' && target.deductFromCashDrawer);
+
+    if (wasCashDrawerDeduction && target.amount > 0) {
+      const drawer = StorageService.getCashDrawer();
+      const recordedInCurrentDrawer =
+        drawer.status !== 'closed' &&
+        (Boolean(drawer.transactions?.some(t => t.id === `tx-exp-${target.id}`)) ||
+          (target.date || '').slice(0, 10) === drawer.date);
+      if (recordedInCurrentDrawer) {
+        StorageService.recordCashTransaction(
+          'in',
+          target.amount,
+          `[Expense Reversal] Deleted Voucher #${target.voucherNumber}: ${target.title}`,
+          triggerSync,
+          `tx-exp-rev-${target.id}-${Date.now()}`,
+          'expense'
+        );
+      }
+    }
+
+    const expenses = allExpenses.filter(e => e.id !== id);
+    StorageService.saveExpenses(expenses, false);
     if (triggerSync && activeStorageSyncHandler?.onExpenseDelete) {
       activeStorageSyncHandler.onExpenseDelete(id);
     }
+    return { success: true };
   },
 
   // Expense Categories (Customizable, with "Transport & Stock Delivery" Protected & Permanent)
@@ -2961,6 +3737,35 @@ export const StorageService = {
       activeStorageSyncHandler.onCustomerUpsert(customer);
     }
   },
+  deleteCustomer: (id: string, triggerSync = true): { success: boolean; error?: string } => {
+    const sales = StorageService.getSales().filter(s => s.customerId === id && s.status !== 'voided');
+    if (sales.length > 0) {
+      return {
+        success: false,
+        error: `Cannot delete customer: ${sales.length} linked sale invoice(s) exist. Archive or preserve customer for financial audit history.`,
+      };
+    }
+    const credits = StorageService.getCreditSales().filter(c => c.customerId === id && c.status !== 'cancelled');
+    if (credits.length > 0) {
+      return {
+        success: false,
+        error: `Cannot delete customer: ${credits.length} credit contract(s) are linked to this profile.`,
+      };
+    }
+    const preOrders = StorageService.getPreOrders().filter(po => po.customerId === id && po.status !== 'Cancelled');
+    if (preOrders.length > 0) {
+      return {
+        success: false,
+        error: `Cannot delete customer: ${preOrders.length} active/completed pre-order(s) are linked to this profile.`,
+      };
+    }
+    const remaining = StorageService.getCustomers().filter(c => c.id !== id);
+    StorageService.saveCustomers(remaining, false);
+    if (triggerSync && activeStorageSyncHandler?.onCustomerDelete) {
+      activeStorageSyncHandler.onCustomerDelete(id);
+    }
+    return { success: true };
+  },
   bulkSaveCustomers: (remoteCustomers: Customer[], triggerSync = false) => {
     if (!remoteCustomers || remoteCustomers.length === 0) return;
     const currentCustomers = StorageService.getCustomers();
@@ -2992,6 +3797,31 @@ export const StorageService = {
       activeStorageSyncHandler.onSupplierUpsert(supplier);
     }
   },
+  deleteSupplier: (id: string, triggerSync = true): { success: boolean; error?: string } => {
+    const target = StorageService.getSuppliers().find(s => s.id === id);
+    const purchases = StorageService.getPurchases().filter(
+      p => (p.supplierId === id || (target && p.supplierName === target.name)) && p.status !== 'cancelled'
+    );
+    if (purchases.length > 0) {
+      return {
+        success: false,
+        error: `Cannot delete supplier: ${purchases.length} linked purchase order(s) exist in history.`,
+      };
+    }
+    const bal = Number(target?.balanceDue ?? target?.balancePayable ?? 0);
+    if (bal > 0) {
+      return {
+        success: false,
+        error: `Cannot delete supplier with outstanding payable balance (${bal.toLocaleString()} Ks). Settle balance first.`,
+      };
+    }
+    const remaining = StorageService.getSuppliers().filter(s => s.id !== id);
+    StorageService.saveSuppliers(remaining, false);
+    if (triggerSync && activeStorageSyncHandler?.onSupplierDelete) {
+      activeStorageSyncHandler.onSupplierDelete(id);
+    }
+    return { success: true };
+  },
   bulkSaveSuppliers: (remoteSuppliers: Supplier[], triggerSync = false) => {
     if (!remoteSuppliers || remoteSuppliers.length === 0) return;
     const currentSuppliers = StorageService.getSuppliers();
@@ -3012,13 +3842,20 @@ export const StorageService = {
     return raw || initialCashDrawer;
   },
   saveCashDrawer: (drawer: CashDrawerRecord, triggerSync = true) => setItem(STORAGE_KEYS.CASH_DRAWER, drawer, triggerSync),
+  getCashDrawerShifts: (): CashDrawerRecord[] => {
+    const raw = getItem<CashDrawerRecord[]>(STORAGE_KEYS.CASH_DRAWER_SHIFTS, []);
+    return (Array.isArray(raw) ? raw : []).filter(s => s && !isMockCashDrawer(s));
+  },
+  saveCashDrawerShifts: (shifts: CashDrawerRecord[], triggerSync = false) => {
+    setItem(STORAGE_KEYS.CASH_DRAWER_SHIFTS, shifts, triggerSync);
+  },
   recordCashTransaction: (
     type: string,
     amount: number,
     description: string,
     triggerSync = true,
     customTxId?: string,
-    explicitEntryType?: 'manual' | 'sale' | 'expense' | 'refund'
+    explicitEntryType?: 'manual' | 'sale' | 'expense' | 'refund' | 'credit_repayment'
   ) => {
     const drawer = StorageService.getCashDrawer();
     if (!drawer.transactions) drawer.transactions = [];
@@ -3026,15 +3863,23 @@ export const StorageService = {
       return;
     }
     const roundedAmount = Math.round(Number(amount) || 0);
+    if (roundedAmount <= 0) return;
     const now = new Date().toISOString();
-    const isIn = type === 'in' || type === 'sale_cash';
+    const isIn = type === 'in' || type === 'sale_cash' || type === 'credit_repayment';
     const settings = StorageService.getSettings();
     const cashierId = settings.currentStaffId || settings.currentStaffName || 'staff';
     const terminalId = StorageService.getTerminalId();
-    const inferredEntryType: 'manual' | 'sale' | 'expense' | 'refund' =
+    const activeLocId = StorageService.getActiveLocationId();
+    const activeLocName = StorageService.getLocations().find(l => l.id === activeLocId)?.name || 'Main Store';
+    if (!drawer.locationId) drawer.locationId = activeLocId;
+    if (!drawer.locationName) drawer.locationName = activeLocName;
+
+    const inferredEntryType: 'manual' | 'sale' | 'expense' | 'refund' | 'credit_repayment' =
       explicitEntryType ||
       (type === 'sale_cash' || customTxId?.startsWith('tx-sale-')
         ? 'sale'
+        : type === 'credit_repayment' || customTxId?.startsWith('tx-cr-')
+        ? 'credit_repayment'
         : customTxId?.startsWith('tx-exp-') || customTxId?.startsWith('tx-po-') || description.startsWith('[Daily Sales Cash Deduction]')
         ? 'expense'
         : customTxId?.startsWith('tx-ref-') || description.startsWith('Refund Invoice #')
@@ -3080,24 +3925,82 @@ export const StorageService = {
       });
     }
   },
-  closeCashDrawerShift: (actualCounted: number, notes: string) => {
-    const drawer = StorageService.getCashDrawer();
+  closeCashDrawerShift: (actualCounted: number, notes: string): { success: boolean; error?: string; drawer?: CashDrawerRecord } => {
+    const drawer = { ...StorageService.getCashDrawer() };
+    if (drawer.status === 'closed') {
+      return { success: false, error: 'This cash drawer shift is already closed. Open a new shift first.' };
+    }
     const roundedCounted = Math.round(Number(actualCounted) || 0);
     const settings = StorageService.getSettings();
-    drawer.status = 'closed';
-    drawer.closedAt = new Date().toISOString();
-    drawer.closedBy = settings.currentStaffName || settings.currentStaffId || drawer.openedBy || 'Manager';
-    drawer.actualCounted = roundedCounted;
-    drawer.variance = Math.round(roundedCounted - Math.round(drawer.expectedInDrawer || 0));
-    drawer.closingNotes = notes;
+    const activeLocId = StorageService.getActiveLocationId();
+    const activeLocName = StorageService.getLocations().find(l => l.id === activeLocId)?.name || 'Main Store';
+    const shiftId = drawer.id || `shift-${drawer.date || new Date().toISOString().slice(0, 10)}-${Date.now()}`;
+    const closedShift: CashDrawerRecord = {
+      ...drawer,
+      id: shiftId,
+      locationId: drawer.locationId || activeLocId,
+      locationName: drawer.locationName || activeLocName,
+      status: 'closed',
+      closedAt: new Date().toISOString(),
+      closedBy: settings.currentStaffName || settings.currentStaffId || drawer.openedBy || 'Manager',
+      actualCounted: roundedCounted,
+      variance: Math.round(roundedCounted - Math.round(drawer.expectedInDrawer || 0)),
+      closingNotes: notes,
+    };
+
     // R9: Save local copy with triggerSync=false and let onCashDrawerShiftClosed commit the closure atomically
-    StorageService.saveCashDrawer(drawer, false);
+    StorageService.saveCashDrawer(closedShift, false);
+    const shifts = StorageService.getCashDrawerShifts().filter(s => s.id !== shiftId);
+    StorageService.saveCashDrawerShifts([closedShift, ...shifts], false);
+
     if (activeStorageSyncHandler?.onCashDrawerShiftClosed) {
-      activeStorageSyncHandler.onCashDrawerShiftClosed({
-        ...drawer,
-        id: drawer.id || `shift-${drawer.date || new Date().toISOString().slice(0, 10)}-${Date.now()}`,
-      });
+      activeStorageSyncHandler.onCashDrawerShiftClosed(closedShift);
     }
+    return { success: true, drawer: closedShift };
+  },
+  openNewCashDrawerShift: (
+    openingFloat: number,
+    openedBy?: string
+  ): { success: boolean; error?: string; drawer?: CashDrawerRecord } => {
+    const current = StorageService.getCashDrawer();
+    if (current.status !== 'closed') {
+      return {
+        success: false,
+        error: 'Current shift is still open. Please reconcile and close the current shift before opening a new one.',
+      };
+    }
+    const roundedFloat = Math.max(0, Math.round(Number(openingFloat) || 0));
+    const settings = StorageService.getSettings();
+    const activeLocId = StorageService.getActiveLocationId();
+    const activeLocName = StorageService.getLocations().find(l => l.id === activeLocId)?.name || 'Main Store';
+    const nowIso = new Date().toISOString();
+    const newShift: CashDrawerRecord = {
+      id: `shift-${Date.now()}`,
+      date: nowIso.slice(0, 10),
+      locationId: activeLocId,
+      locationName: activeLocName,
+      openedAt: nowIso,
+      openedBy: openedBy || settings.currentStaffName || settings.currentStaffId || 'Cashier',
+      status: 'open',
+      openingFloat: roundedFloat,
+      openingBalance: roundedFloat,
+      cashSales: 0,
+      cashInManual: [],
+      cashOutManual: [],
+      totalCashIn: 0,
+      totalCashOut: 0,
+      expectedInDrawer: roundedFloat,
+      transactions: [],
+    };
+
+    StorageService.saveCashDrawer(newShift, false);
+    const shifts = StorageService.getCashDrawerShifts().filter(s => s.id !== newShift.id);
+    StorageService.saveCashDrawerShifts([newShift, ...shifts], false);
+
+    if (activeStorageSyncHandler?.onCashDrawerShiftOpened) {
+      activeStorageSyncHandler.onCashDrawerShiftOpened(newShift);
+    }
+    return { success: true, drawer: newShift };
   },
 
   // Monthly Capital Snapshots
@@ -3300,6 +4203,14 @@ export const StorageService = {
       fulfilledInvoiceNumber?: string; 
       fulfilledBy?: string;
       notes?: string;
+      depositRefunded?: boolean;
+      depositRefundAmount?: number;
+      depositRefundedAt?: string;
+      depositRefundMethod?: PaymentMethod;
+      cancellationReason?: string;
+      cancelledAt?: string;
+      depositAmount?: number;
+      remainingBalance?: number;
     },
     triggerSync = true
   ) => {
@@ -3315,7 +4226,15 @@ export const StorageService = {
           fulfilledInvoiceNumber: fulfillmentData?.fulfilledInvoiceNumber,
           fulfilledBy: fulfillmentData?.fulfilledBy || 'Cashier',
         } : {}),
-        ...(fulfillmentData?.notes ? { notes: fulfillmentData.notes } : {})
+        ...(fulfillmentData?.notes !== undefined ? { notes: fulfillmentData.notes } : {}),
+        ...(fulfillmentData?.depositRefunded !== undefined ? { depositRefunded: fulfillmentData.depositRefunded } : {}),
+        ...(fulfillmentData?.depositRefundAmount !== undefined ? { depositRefundAmount: fulfillmentData.depositRefundAmount } : {}),
+        ...(fulfillmentData?.depositRefundedAt !== undefined ? { depositRefundedAt: fulfillmentData.depositRefundedAt } : {}),
+        ...(fulfillmentData?.depositRefundMethod !== undefined ? { depositRefundMethod: fulfillmentData.depositRefundMethod } : {}),
+        ...(fulfillmentData?.cancellationReason !== undefined ? { cancellationReason: fulfillmentData.cancellationReason } : {}),
+        ...(fulfillmentData?.cancelledAt !== undefined ? { cancelledAt: fulfillmentData.cancelledAt } : {}),
+        ...(fulfillmentData?.depositAmount !== undefined ? { depositAmount: fulfillmentData.depositAmount } : {}),
+        ...(fulfillmentData?.remainingBalance !== undefined ? { remainingBalance: fulfillmentData.remainingBalance } : {}),
       };
       StorageService.savePreOrders(orders, triggerSync);
     }
@@ -3367,6 +4286,8 @@ export const StorageService = {
         productName: undefined,
         allocatedImei: undefined,
         allocatedImei2: undefined,
+        allocatedImeis: undefined,
+        allocatedImeiPairs: undefined,
         allocatedBarcode: undefined,
         allocatedSku: undefined,
         allocatedCostPrice: undefined,
@@ -3378,9 +4299,39 @@ export const StorageService = {
       StorageService.savePreOrders(orders);
     }
   },
-  deletePreOrder: (id: string) => {
-    const orders = StorageService.getPreOrders().filter(o => o.id !== id);
+  canDeletePreOrder: (order: PreOrder): { allowed: boolean; reason?: string } => {
+    if (order.status === 'Completed' || order.fulfilledSaleId || order.fulfilledInvoiceNumber) {
+      return {
+        allowed: false,
+        reason: `Pre-Order #${order.preOrderNumber} is already Completed${order.fulfilledInvoiceNumber ? ` (linked to Invoice #${order.fulfilledInvoiceNumber})` : ''} and must remain in the audit trail.`,
+      };
+    }
+    if (order.status === 'Stock Arrived' || order.allocatedImei || (order.allocatedImeis && order.allocatedImeis.length > 0)) {
+      return {
+        allowed: false,
+        reason: `Pre-Order #${order.preOrderNumber} has allocated physical inventory (${order.allocatedImei || 'linked stock'}). Cancel the pre-order first to release the reserved IMEI.`,
+      };
+    }
+    if (order.status === 'Pending' && (order.depositAmount || 0) > 0 && !order.depositRefunded) {
+      return {
+        allowed: false,
+        reason: `Pre-Order #${order.preOrderNumber} holds an active customer deposit of ${(order.depositAmount || 0).toLocaleString()} Ks. Cancel the pre-order and handle the deposit refund/forfeiture first.`,
+      };
+    }
+    return { allowed: true };
+  },
+  deletePreOrder: (id: string): { deleted: boolean; reason?: string } => {
+    const existingOrders = StorageService.getPreOrders();
+    const target = existingOrders.find(o => o.id === id);
+    if (target) {
+      const check = StorageService.canDeletePreOrder(target);
+      if (!check.allowed) {
+        return { deleted: false, reason: check.reason };
+      }
+    }
+    const orders = existingOrders.filter(o => o.id !== id);
     StorageService.savePreOrders(orders);
+    return { deleted: true };
   },
 
   // ==========================================
@@ -3602,36 +4553,66 @@ export const StorageService = {
       });
     }
   },
-  recordCreditRepayment: (repayment: CreditRepaymentRecord) => {
+  recordCreditRepayment: (
+    repayment: CreditRepaymentRecord,
+    triggerSync = true
+  ): { success: boolean; error?: string; creditSale?: CreditSaleRecord; customer?: Customer } => {
     const list = StorageService.getCreditSales();
     const index = list.findIndex(c => c.id === repayment.creditSaleId);
-    if (index === -1) return;
+    if (index === -1) {
+      return { success: false, error: 'Credit contract record not found.' };
+    }
 
     const creditSale = { ...list[index] };
+    if (creditSale.status === 'cancelled' || creditSale.status === 'bad_debt') {
+      return {
+        success: false,
+        error: `Cannot collect repayment while contract status is "${creditSale.status.replace(/_/g, ' ')}". Reactivate the contract first.`,
+      };
+    }
+
+    if (
+      (creditSale.repayments || []).some(
+        r => r.id === repayment.id || (repayment.receiptVoucherNumber && r.receiptVoucherNumber === repayment.receiptVoucherNumber)
+      )
+    ) {
+      return { success: false, error: 'Duplicate repayment receipt detected.' };
+    }
+
     const prevBalance = Math.round(Number(creditSale.remainingBalance) || 0);
+    if (prevBalance <= 0 || creditSale.status === 'paid') {
+      return { success: false, error: 'This credit contract is already fully settled.' };
+    }
+
     const repayAmt = Math.round(Number(repayment.amount) || 0);
     if (repayAmt <= 0) {
-      throw new Error('Repayment amount must be greater than 0 Ks.');
+      return { success: false, error: 'Repayment amount must be greater than 0 Ks.' };
     }
     if (repayAmt > prevBalance) {
-      throw new Error(`Repayment amount (${repayAmt.toLocaleString()} Ks) exceeds remaining balance (${prevBalance.toLocaleString()} Ks).`);
+      return {
+        success: false,
+        error: `Repayment amount (${repayAmt.toLocaleString()} Ks) exceeds remaining balance (${prevBalance.toLocaleString()} Ks).`,
+      };
     }
-    repayment.amount = repayAmt;
+
+    const sanitizedRepayment: CreditRepaymentRecord = {
+      ...repayment,
+      amount: repayAmt,
+      previousBalance: prevBalance,
+      newBalance: prevBalance - repayAmt,
+      recordedInCashDrawer: repayment.paymentMethod === 'cash',
+    };
+
     const newRemaining = prevBalance - repayAmt;
     const newTotalPaid = Math.round((creditSale.totalPaid || 0) + repayAmt);
 
-    repayment.previousBalance = prevBalance;
-    repayment.newBalance = newRemaining;
-
-    // Add repayment record
-    const updatedRepayments = [repayment, ...(creditSale.repayments || [])];
-    creditSale.repayments = updatedRepayments;
+    creditSale.repayments = [sanitizedRepayment, ...(creditSale.repayments || [])];
     creditSale.remainingBalance = newRemaining;
     creditSale.totalPaid = newTotalPaid;
 
     // Update installments if applicable
     if (creditSale.installments && creditSale.installments.length > 0) {
-      let remainingPaymentToAllocate = repayment.amount;
+      let remainingPaymentToAllocate = repayAmt;
       creditSale.installments = creditSale.installments.map(inst => {
         if (remainingPaymentToAllocate <= 0) return inst;
         const unpaidOnInst = Math.max(0, inst.amountDue - (inst.amountPaid || 0));
@@ -3652,7 +4633,6 @@ export const StorageService = {
       });
     }
 
-    // Determine new status
     if (newRemaining <= 0) {
       creditSale.status = 'paid';
       creditSale.settledAt = new Date().toISOString();
@@ -3661,21 +4641,55 @@ export const StorageService = {
     }
 
     list[index] = creditSale;
-    StorageService.saveCreditSales(list);
+    StorageService.saveCreditSales(list, false);
 
-    // If collected in cash, record in cash drawer
-    if (repayment.paymentMethod === 'cash') {
-      repayment.recordedInCashDrawer = true;
+    let cashTxEntry:
+      | {
+          id: string;
+          timestamp: string;
+          type: 'in';
+          entryType: 'credit_repayment';
+          description: string;
+          amount: number;
+          cashierId: string;
+          terminalId: string;
+        }
+      | undefined;
+    let cashDrawerShiftId: string | undefined;
+
+    // If collected in cash, record locally in cash drawer with deterministic ID & triggerSync=false (atomic cloud sync handles drawer write)
+    if (sanitizedRepayment.paymentMethod === 'cash') {
+      const txId = `tx-cr-${sanitizedRepayment.id}`;
+      const drawerBefore = StorageService.getCashDrawer();
+      cashDrawerShiftId = drawerBefore.id || `shift-${drawerBefore.date || new Date().toISOString().slice(0, 10)}`;
       StorageService.recordCashTransaction(
-        'sale_cash',
-        repayment.amount,
-        `Credit Debt Collection #${repayment.receiptVoucherNumber} (${creditSale.customerName})`
+        'in',
+        sanitizedRepayment.amount,
+        `Credit Debt Collection #${sanitizedRepayment.receiptVoucherNumber} (${creditSale.customerName})`,
+        false,
+        txId,
+        'credit_repayment'
       );
+      const drawerAfter = StorageService.getCashDrawer();
+      const createdTx = (drawerAfter.transactions || []).find(t => t.id === txId);
+      if (createdTx) {
+        cashTxEntry = {
+          id: createdTx.id,
+          timestamp: createdTx.timestamp,
+          type: 'in',
+          entryType: 'credit_repayment',
+          description: createdTx.description,
+          amount: createdTx.amount,
+          cashierId: createdTx.cashierId || sanitizedRepayment.collectedById || sanitizedRepayment.collectedBy || 'Cashier',
+          terminalId: createdTx.terminalId || StorageService.getTerminalId(),
+        };
+      }
     }
 
-    // Update customer outstanding balance
+    // Update customer outstanding balance locally (cloud transaction updates customer atomically)
+    let updatedCustomer: Customer | undefined;
     if (creditSale.customerId) {
-      StorageService.recalculateCustomerCreditBalance(creditSale.customerId);
+      updatedCustomer = StorageService.recalculateCustomerCreditBalance(creditSale.customerId, false);
     }
 
     // Record audit log
@@ -3683,75 +4697,135 @@ export const StorageService = {
       actionType: 'CREDIT_REPAYMENT_COLLECTED',
       category: 'sales',
       severity: 'success',
-      summary: `Collected credit installment repayment ${repayment.receiptVoucherNumber}: ${repayment.amount.toLocaleString()} Ks from ${repayment.customerName}`,
+      summary: `Collected credit installment repayment ${sanitizedRepayment.receiptVoucherNumber}: ${sanitizedRepayment.amount.toLocaleString()} Ks from ${sanitizedRepayment.customerName}`,
       details: {
-        targetId: repayment.creditSaleId,
-        invoiceNumber: repayment.invoiceNumber,
-        customerName: repayment.customerName,
-        amount: repayment.amount,
-        paymentMethod: repayment.paymentMethod,
+        targetId: sanitizedRepayment.creditSaleId,
+        invoiceNumber: sanitizedRepayment.invoiceNumber,
+        customerName: sanitizedRepayment.customerName,
+        amount: sanitizedRepayment.amount,
+        paymentMethod: sanitizedRepayment.paymentMethod,
         previousValue: prevBalance,
         newValue: newRemaining,
-        notes: repayment.notes
+        notes: sanitizedRepayment.notes,
       },
-      staffId: repayment.collectedById || 'staff-cashier',
-      staffName: repayment.collectedBy || 'Cashier Staff',
-      staffRole: 'Cashier'
+      staffId: sanitizedRepayment.collectedById || 'staff-cashier',
+      staffName: sanitizedRepayment.collectedBy || 'Cashier Staff',
+      staffRole: 'Cashier',
     });
-  },
-  updateCreditSaleStatus: (id: string, status: CreditSaleStatus, notes?: string) => {
-    const list = StorageService.getCreditSales();
-    const index = list.findIndex(c => c.id === id);
-    if (index >= 0) {
-      list[index] = {
-        ...list[index],
-        status,
-        ...(notes ? { notes: `${list[index].notes ? list[index].notes + ' | ' : ''}${notes}` } : {})
-      };
-      StorageService.saveCreditSales(list);
-      if (list[index].customerId) {
-        StorageService.recalculateCustomerCreditBalance(list[index].customerId);
-      }
 
-      StorageService.addAuditLog({
-        actionType: 'CREDIT_STATUS_CHANGED',
-        category: 'sales',
-        severity: status === 'bad_debt' ? 'danger' : 'warning',
-        summary: `Credit sale #${list[index].creditNumber} status updated to ${status.toUpperCase()}`,
-        details: {
-          targetId: id,
-          invoiceNumber: list[index].invoiceNumber,
-          customerName: list[index].customerName,
-          notes
-        },
-        staffId: 'staff-admin',
-        staffName: 'Store Manager',
-        staffRole: 'Manager'
+    if (triggerSync && activeStorageSyncHandler?.onCreditRepaymentRecorded) {
+      activeStorageSyncHandler.onCreditRepaymentRecorded({
+        repayment: sanitizedRepayment,
+        creditSale,
+        customer: updatedCustomer,
+        cashDrawerShiftId,
+        cashTxEntry,
       });
     }
+
+    return { success: true, creditSale, customer: updatedCustomer };
   },
-  recalculateCustomerCreditBalance: (customerId: string, triggerSync = true) => {
+  updateCreditSaleStatus: (
+    id: string,
+    status: CreditSaleStatus,
+    notes?: string,
+    staffUser?: StaffUser | null,
+    triggerSync = true
+  ): { success: boolean; error?: string; creditSale?: CreditSaleRecord } => {
+    const list = StorageService.getCreditSales();
+    const index = list.findIndex(c => c.id === id);
+    if (index < 0) {
+      return { success: false, error: 'Credit record not found.' };
+    }
+    const existing = list[index];
+    if (existing.status === 'paid' && status !== 'paid') {
+      return { success: false, error: 'Fully paid credit contract cannot be changed.' };
+    }
+
+    const resolvedStatus: CreditSaleStatus =
+      status === 'active' && (existing.totalPaid || 0) > (existing.downPayment || 0) && existing.remainingBalance > 0
+        ? 'partially_paid'
+        : status;
+
+    const updatedCredit: CreditSaleRecord = {
+      ...existing,
+      status: resolvedStatus,
+      ...(notes ? { notes: `${existing.notes ? existing.notes + ' | ' : ''}${notes}` } : {}),
+    };
+    list[index] = updatedCredit;
+    StorageService.saveCreditSales(list, false);
+
+    let updatedCustomer: Customer | undefined;
+    if (updatedCredit.customerId) {
+      updatedCustomer = StorageService.recalculateCustomerCreditBalance(updatedCredit.customerId, false);
+    }
+
+    const activeSettings = StorageService.getSettings();
+    const staffName = staffUser?.name || activeSettings.currentStaffName || 'Store Manager';
+    const staffId = staffUser?.id || activeSettings.currentStaffId || 'staff-admin';
+    const staffRole = staffUser?.role || activeSettings.currentStaffRole || 'Manager';
+
+    StorageService.addAuditLog({
+      actionType: 'CREDIT_STATUS_CHANGED',
+      category: 'sales',
+      severity: resolvedStatus === 'bad_debt' || resolvedStatus === 'cancelled' ? 'danger' : 'warning',
+      summary: `Credit sale #${updatedCredit.creditNumber} status updated to ${resolvedStatus.toUpperCase()}`,
+      details: {
+        targetId: id,
+        invoiceNumber: updatedCredit.invoiceNumber,
+        customerName: updatedCredit.customerName,
+        previousValue: existing.status,
+        newValue: resolvedStatus,
+        notes,
+      },
+      staffId,
+      staffName,
+      staffRole,
+    });
+
+    if (triggerSync && activeStorageSyncHandler?.onCreditSaleStatusUpdated) {
+      activeStorageSyncHandler.onCreditSaleStatusUpdated({
+        creditSale: updatedCredit,
+        customer: updatedCustomer,
+      });
+    }
+    return { success: true, creditSale: updatedCredit };
+  },
+  recalculateCustomerCreditBalance: (customerId: string, triggerSync = true): Customer | undefined => {
     const customers = StorageService.getCustomers();
     const custIdx = customers.findIndex(c => c.id === customerId);
-    if (custIdx === -1) return;
+    if (custIdx === -1) return undefined;
+
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
 
     const creditSales = StorageService.getCreditSales();
-    const customerCredits = creditSales.filter(c => c.customerId === customerId && c.status !== 'cancelled' && c.status !== 'bad_debt');
+    const customerCredits = creditSales.filter(
+      c => c.customerId === customerId && c.status !== 'cancelled' && c.status !== 'bad_debt'
+    );
     const totalOutstanding = customerCredits.reduce((sum, c) => sum + (c.remainingBalance || 0), 0);
-    const hasOverdue = customerCredits.some(c => c.status === 'overdue' || (c.remainingBalance > 0 && new Date(c.dueDate) < new Date()));
+    const hasOverdue = customerCredits.some(c => {
+      if (c.status === 'overdue') return true;
+      if ((c.remainingBalance || 0) <= 0 || !c.dueDate) return false;
+      const due = new Date(c.dueDate);
+      return due < startOfToday;
+    });
 
-    const customer = customers[custIdx];
+    const customer = { ...customers[custIdx] };
     customer.outstandingCreditBalance = totalOutstanding;
-    if (hasOverdue) {
-      customer.creditStatus = 'warning';
-    } else if (customer.creditLimit && totalOutstanding >= customer.creditLimit) {
-      customer.creditStatus = 'warning';
-    } else if (customer.creditStatus !== 'blocked') {
-      customer.creditStatus = 'allowed';
+    if (customer.creditStatus !== 'blocked') {
+      if (hasOverdue) {
+        customer.creditStatus = 'warning';
+      } else if (customer.creditLimit && totalOutstanding >= customer.creditLimit) {
+        customer.creditStatus = 'warning';
+      } else {
+        customer.creditStatus = 'allowed';
+      }
     }
 
     customers[custIdx] = customer;
     StorageService.saveCustomers(customers, triggerSync);
+    return customer;
   },
 
   // ==========================================
@@ -4815,9 +5889,16 @@ export const StorageService = {
       return existing;
     }
 
-    // Default entry if not yet recorded (pure synthesized read, never write to storage during render)
+    // Default entry if not yet recorded (pure synthesized read, never write to storage during render).
+    // Odoo multi-branch isolation rule: ONLY fall back to global product.stock for the primary/default branch
+    // when no branch_inventory record exists for this product yet — never leak global stock into secondary branches.
     const product = StorageService.getProducts().find(p => p.id === productId);
-    const fallbackStock = locId === StorageService.getActiveLocationId() ? (product?.stock || 0) : 0;
+    const locations = StorageService.getLocations();
+    const primaryLoc = locations.find(l => l.isDefault) || locations[0];
+    const hasAnyBranchRecordForProduct = list.some(item => item.productId === productId);
+    const isPrimaryLocation =
+      locId === primaryLoc?.id || locId === 'loc_br_yangon_01' || locId === 'loc_main_default';
+    const fallbackStock = !hasAnyBranchRecordForProduct && isPrimaryLocation ? (product?.stock || 0) : 0;
     const newEntry: BranchInventory = {
       id: `${productId}_${locId}`,
       productId,
@@ -4874,6 +5955,8 @@ export const StorageService = {
     const locations = StorageService.getLocations();
     const inventoryList = StorageService.getBranchInventoryList();
     const product = StorageService.getProducts().find(p => p.id === productId);
+    const primaryLoc = locations.find(l => l.isDefault) || locations[0];
+    const hasAnyBranchRecordForProduct = inventoryList.some(i => i.productId === productId);
 
     return locations.map(loc => {
       const entry = inventoryList.find(i => i.productId === productId && i.locationId === loc.id);
@@ -4886,9 +5969,9 @@ export const StorageService = {
           localPrice: entry.localSellingPrice,
         };
       }
-      // If no branch entry yet, default branch has product stock, others 0
-      const isDefault = loc.isDefault || loc.id === 'loc_br_yangon_01';
-      const onHand = isDefault ? (product?.stock || 0) : 0;
+      // If no branch entry exists anywhere for this product yet, default branch owns legacy global stock; others 0
+      const isDefault = loc.isDefault || loc.id === primaryLoc?.id || loc.id === 'loc_br_yangon_01';
+      const onHand = !hasAnyBranchRecordForProduct && isDefault ? (product?.stock || 0) : 0;
       return {
         location: loc,
         onHand,
@@ -5060,8 +6143,10 @@ export const StorageService = {
     const totalDispatchedQty = updatedItems.reduce((sum, i) => sum + i.dispatchedQty, 0);
 
     // Atomic rule on Dispatch:
-    // Deduct onHandStock and release reservedStock from origin branch
+    // Deduct onHandStock, release reservedStock from origin branch, and mark dispatched IMEI pairs as 'In Transit'
     const allDispatchedImeis: string[] = [];
+    const localProductsForDispatch = StorageService.getProducts();
+    let productsMutatedOnDispatch = false;
     for (const item of updatedItems) {
       StorageService.updateBranchStock(
         item.productId,
@@ -5071,7 +6156,21 @@ export const StorageService = {
       );
       if (item.imeiList && item.imeiList.length > 0) {
         allDispatchedImeis.push(...item.imeiList);
+        const prod = localProductsForDispatch.find(p => p.id === item.productId);
+        if (prod && Array.isArray(prod.imeiPairs) && prod.imeiPairs.length > 0) {
+          const dispSet = new Set(item.imeiList.map(im => String(im).trim()));
+          prod.imeiPairs = prod.imeiPairs.map(pair =>
+            dispSet.has(String(pair.imei1).trim()) || (pair.imei2 && dispSet.has(String(pair.imei2).trim()))
+              ? { ...pair, status: 'In Transit' as const, activeTransferId: transfer.id }
+              : pair
+          );
+          prod.updatedAt = new Date().toISOString();
+          productsMutatedOnDispatch = true;
+        }
       }
+    }
+    if (productsMutatedOnDispatch) {
+      StorageService.saveProducts(localProductsForDispatch, true);
     }
 
     const dateStr = new Date().toISOString();
@@ -5133,18 +6232,41 @@ export const StorageService = {
 
     const totalReceivedQty = updatedItems.reduce((sum, i) => sum + i.receivedQty, 0);
 
-    // Atomic rule on Receive: Increment onHandStock at destination branch
+    // Atomic rule on Receive: Increment onHandStock at destination branch and relocate verified IMEI pairs
     const allReceivedImeis: string[] = [];
     const allMissingImeis: string[] = [];
+    const localProductsForReceive = StorageService.getProducts();
+    let receivedPairsMutated = false;
+
     for (const item of updatedItems) {
       StorageService.updateBranchStock(item.productId, transfer.toLocationId, item.receivedQty);
       if (item.receivedImeiList && item.receivedImeiList.length > 0) {
         allReceivedImeis.push(...item.receivedImeiList);
+        const prod = localProductsForReceive.find(p => p.id === item.productId);
+        if (prod && Array.isArray(prod.imeiPairs) && prod.imeiPairs.length > 0) {
+          const recvSet = new Set(item.receivedImeiList.map(im => String(im).trim()));
+          prod.imeiPairs = prod.imeiPairs.map(pair =>
+            recvSet.has(String(pair.imei1).trim()) || (pair.imei2 && recvSet.has(String(pair.imei2).trim()))
+              ? {
+                  ...pair,
+                  status: 'In Stock' as const,
+                  locationId: transfer.toLocationId,
+                  locationName: transfer.toLocationName,
+                  activeTransferId: undefined,
+                }
+              : pair
+          );
+          prod.updatedAt = new Date().toISOString();
+          receivedPairsMutated = true;
+        }
       }
       if (item.imeiList && item.imeiList.length > 0) {
         const missing = item.imeiList.filter(im => !(item.receivedImeiList || []).includes(im));
         allMissingImeis.push(...missing);
       }
+    }
+    if (receivedPairsMutated) {
+      StorageService.saveProducts(localProductsForReceive, true);
     }
 
     let damageLogCreated: DamageLog | undefined = undefined;
@@ -5177,7 +6299,7 @@ export const StorageService = {
             if (prod.imeiPairs) {
               prod.imeiPairs = prod.imeiPairs.map(pair =>
                 missingItemImeis.includes(pair.imei1) || (pair.imei2 && missingItemImeis.includes(pair.imei2))
-                  ? { ...pair, status: 'Quarantined' }
+                  ? { ...pair, status: 'Quarantined', activeTransferId: undefined }
                   : pair
               );
             }

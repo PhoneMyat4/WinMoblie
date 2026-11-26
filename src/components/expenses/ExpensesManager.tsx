@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { 
   Receipt, 
   Plus, 
@@ -10,7 +10,7 @@ import {
   CheckCircle2, 
   X, 
   FileText, 
-  Printer, 
+  FileDown, 
   SlidersHorizontal, 
   Sparkles,
   Truck,
@@ -23,7 +23,17 @@ import {
   ArrowRightLeft,
   AlertTriangle
 } from 'lucide-react';
-import { ExpenseRecord, ExpenseCategoryItem, PaymentMethod, ShopSettings } from '../../types';
+import jsPDF from 'jspdf';
+import autoTable from 'jspdf-autotable';
+import {
+  ExpenseRecord,
+  ExpenseCategoryItem,
+  PaymentMethod,
+  ShopSettings,
+  StaffUser,
+  StaffRole,
+  RolePermissions,
+} from '../../types';
 import { 
   formatCurrency, 
   formatDate, 
@@ -33,12 +43,16 @@ import {
 } from '../../utils/formatters';
 import { StorageService } from '../../utils/storage';
 import { calculateRunningCapital } from '../../utils/capitalUtils';
+import { checkUserPermission } from '../../utils/permissionUtils';
+import { drawExecutiveHeader, drawExecutiveFooter } from '../../utils/pdfLayoutStyles';
 import { ExpenseCategoryModal, renderCategoryIcon } from './ExpenseCategoryModal';
 
 interface ExpensesManagerProps {
   expenses: ExpenseRecord[];
   settings: ShopSettings;
   categories?: ExpenseCategoryItem[];
+  currentStaffUser?: StaffUser | null;
+  rolePermissions?: Record<StaffRole, RolePermissions>;
   onSaveExpense: (expense: ExpenseRecord) => void;
   onDeleteExpense: (id: string) => void;
   onSaveCategory?: (category: ExpenseCategoryItem) => void;
@@ -51,6 +65,8 @@ export const ExpensesManager: React.FC<ExpensesManagerProps> = ({
   expenses,
   settings,
   categories: propCategories,
+  currentStaffUser,
+  rolePermissions,
   onSaveExpense,
   onDeleteExpense,
   onSaveCategory: propOnSaveCategory,
@@ -61,6 +77,20 @@ export const ExpensesManager: React.FC<ExpensesManagerProps> = ({
   // Local state for categories (synced with storage)
   const [categories, setCategories] = useState<ExpenseCategoryItem[]>(() => 
     propCategories || StorageService.getExpenseCategories()
+  );
+  const [dataTick, setDataTick] = useState<number>(0);
+
+  useEffect(() => {
+    const onDataUpdate = () => setDataTick(t => t + 1);
+    window.addEventListener('mobileshop_data_updated', onDataUpdate);
+    return () => window.removeEventListener('mobileshop_data_updated', onDataUpdate);
+  }, []);
+
+  const canRecordExpenses = checkUserPermission(currentStaffUser, 'canRecordExpenses', rolePermissions);
+  const canDeleteRecords = Boolean(
+    checkUserPermission(currentStaffUser, 'canDeleteRecords', rolePermissions) ||
+      currentStaffUser?.role === 'Owner' ||
+      currentStaffUser?.role === 'Manager'
   );
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -82,9 +112,18 @@ export const ExpensesManager: React.FC<ExpensesManagerProps> = ({
   const [notes, setNotes] = useState('');
   const [expenseDate, setExpenseDate] = useState(new Date().toISOString().split('T')[0]);
   const [transferNotice, setTransferNotice] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [expenseBanner, setExpenseBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [pendingDeleteExpense, setPendingDeleteExpense] = useState<ExpenseRecord | null>(null);
+
+  const liveDrawer = React.useMemo(() => {
+    void dataTick;
+    return StorageService.getCashDrawer();
+  }, [dataTick, transferNotice, expenses]);
 
   // Live Capital Calculation for Digital Pool deficit checks
   const liveCapital = React.useMemo(() => {
+    void dataTick;
     const prods = StorageService.getProducts();
     const drawer = StorageService.getCashDrawer();
     const credits = StorageService.getCreditSales();
@@ -92,15 +131,21 @@ export const ExpensesManager: React.FC<ExpensesManagerProps> = ({
     const sls = StorageService.getSales();
     const pur = StorageService.getPurchases();
     return calculateRunningCapital(prods, drawer, credits, exps, sls, undefined, pur);
-  }, [transferNotice, expenses]);
+  }, [dataTick, transferNotice, expenses]);
 
   const availableDigital = liveCapital.digitalBankBalances || 0;
-  const availableDrawer = liveCapital.cashInDrawer || 0;
+  const availableDrawer = Math.max(0, liveDrawer.expectedInDrawer ?? liveCapital.cashInDrawer ?? 0);
+  const isDrawerClosed = liveDrawer.status === 'closed';
   const isDigitalExpense = fundingSource === 'revenue_cash';
   const hasDigitalDeficit = isDigitalExpense && (amount || 0) > availableDigital;
   const digitalDeficit = hasDigitalDeficit ? (amount || 0) - availableDigital : 0;
 
   const handleQuickTransferFromDrawer = (amountToTransfer: number) => {
+    setFormError(null);
+    if (isDrawerClosed) {
+      setFormError('Cash drawer shift is closed. Open a new shift before transferring cash.');
+      return;
+    }
     try {
       StorageService.recordCapitalCashTransfer({
         from: 'cash_drawer',
@@ -108,12 +153,12 @@ export const ExpensesManager: React.FC<ExpensesManagerProps> = ({
         amount: amountToTransfer,
         digitalChannel: revenueChannel,
         reasonNotes: `Automated transfer for expense: ${title.trim() || 'Shop Expense'}`,
-        performedBy: 'Store Cashier'
+        performedBy: currentStaffUser?.name || settings.currentStaffName || 'Store Staff'
       });
       setTransferNotice(`Transferred ${formatCurrency(amountToTransfer, settings.currencySymbol)} from Cash Drawer to Digital Cash Pool successfully!`);
       setTimeout(() => setTransferNotice(null), 4000);
     } catch (err: any) {
-      alert(err?.message || 'Transfer failed');
+      setFormError(err?.message || 'Transfer failed');
     }
   };
 
@@ -216,33 +261,66 @@ export const ExpensesManager: React.FC<ExpensesManagerProps> = ({
 
   const handleCreateExpense = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!title || amount <= 0) {
-      alert('Please enter a valid expense title and amount.');
+    setFormError(null);
+
+    if (!canRecordExpenses) {
+      setFormError('Your role does not have permission to record shop expenses.');
+      return;
+    }
+
+    if (!title.trim() || amount <= 0) {
+      setFormError('Please enter a valid expense title and an amount greater than 0.');
       return;
     }
 
     const isCashDrawer = fundingSource === 'cash_drawer';
+    if (isCashDrawer) {
+      const latestDrawer = StorageService.getCashDrawer();
+      if (latestDrawer.status === 'closed') {
+        setFormError('Cash drawer shift is closed. Open a new shift in Cash Drawer Manager or select Digital Cash Pool.');
+        return;
+      }
+      const drawerBalance = Math.max(0, latestDrawer.expectedInDrawer || 0);
+      if (amount > drawerBalance) {
+        setFormError(
+          `Cash Drawer has ${formatCurrency(drawerBalance, settings.currencySymbol)}, which is less than this expense (${formatCurrency(amount, settings.currencySymbol)}). Use Digital Cash Pool or record Cash In float first.`
+        );
+        return;
+      }
+    }
+
     const effectivePaymentMethod: PaymentMethod = isCashDrawer ? 'cash' : (revenueChannel as PaymentMethod);
+    const activeLocId = StorageService.getActiveLocationId();
+    const activeLocName = StorageService.getLocations().find(l => l.id === activeLocId)?.name || 'Main Store';
+    const voucherNum = `${settings.expensePrefix || 'EXP-'}${Date.now().toString().slice(-6)}`;
 
     const newExpense: ExpenseRecord = {
       id: `exp-${Date.now()}`,
-      voucherNumber: `${settings.expensePrefix || 'EXP-'}${Date.now().toString().slice(-6)}`,
+      voucherNumber: voucherNum,
       date: new Date(expenseDate).toISOString(),
-      title,
+      title: title.trim(),
       category,
-      amount,
+      amount: Math.round(amount),
       paymentMethod: effectivePaymentMethod,
       fundingSource,
       revenueCashChannel: isCashDrawer ? undefined : revenueChannel,
-      paidTo: paidTo || undefined,
-      paymentRef: paymentRef || undefined,
-      recordedBy: settings.currentStaffName,
+      paidTo: paidTo.trim() || undefined,
+      paymentRef: paymentRef.trim() || undefined,
+      recordedBy: currentStaffUser?.name || settings.currentStaffName || 'Staff',
+      recordedById: currentStaffUser?.id || settings.currentStaffId,
+      locationId: activeLocId,
+      locationName: activeLocName,
       deductFromCashDrawer: isCashDrawer,
-      notes: notes || undefined,
+      notes: notes.trim() || undefined,
     };
 
     onSaveExpense(newExpense);
     setIsNewExpenseModalOpen(false);
+    setFormError(null);
+    setExpenseBanner({
+      type: 'success',
+      text: `Expense voucher #${voucherNum} (${formatCurrency(newExpense.amount, settings.currencySymbol)}) recorded successfully.`,
+    });
 
     // Reset Form
     setTitle('');
@@ -254,8 +332,98 @@ export const ExpensesManager: React.FC<ExpensesManagerProps> = ({
     setNotes('');
   };
 
+  const handleConfirmDeleteExpense = () => {
+    if (!pendingDeleteExpense) return;
+    if (!canDeleteRecords) {
+      setExpenseBanner({ type: 'error', text: 'Permission denied: Manager or Owner authorization required to delete vouchers.' });
+      setPendingDeleteExpense(null);
+      return;
+    }
+    const target = pendingDeleteExpense;
+    onDeleteExpense(target.id);
+    setPendingDeleteExpense(null);
+    setExpenseBanner({
+      type: 'success',
+      text: `Deleted expense voucher #${target.voucherNumber}${
+        target.fundingSource === 'cash_drawer' ? ' and reconciled active Cash Drawer if applicable.' : '.'
+      }`,
+    });
+  };
+
+  const handleExportVoucherPdf = (voucher: ExpenseRecord) => {
+    const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+    const catInfo = getExpenseCategoryInfo(voucher.category, categories);
+    drawExecutiveHeader(
+      doc,
+      settings,
+      'EXPENSE PAYMENT VOUCHER',
+      `Voucher #${voucher.voucherNumber} • ${formatDateTime(voucher.date)}`,
+      voucher.fundingSource === 'revenue_cash' ? 'DIGITAL POOL' : 'CASH DRAWER',
+      voucher.fundingSource === 'revenue_cash' ? [79, 70, 229] : [217, 119, 6]
+    );
+
+    autoTable(doc, {
+      startY: 48,
+      head: [['Voucher Field', 'Details']],
+      body: [
+        ['Voucher Number', `#${voucher.voucherNumber}`],
+        ['Date & Time', formatDateTime(voucher.date)],
+        ['Particulars / Title', voucher.title],
+        ['Category', catInfo.label],
+        ['Paid To (Vendor / Payee)', voucher.paidTo || 'N/A'],
+        [
+          'Funding Source',
+          voucher.fundingSource === 'revenue_cash'
+            ? 'Digital Cash Pool (Remaining Reserves)'
+            : 'Cash Drawer (Physical Counter Register)',
+        ],
+        ['Method / Channel', (voucher.revenueCashChannel || getPaymentMethodInfo(voucher.paymentMethod).label).toUpperCase()],
+        ['Transaction Reference', voucher.paymentRef || '—'],
+        ['Authorized / Recorded By', voucher.recordedBy || 'Staff'],
+        ['Branch / Location', voucher.locationName || 'Main Store'],
+        ['Notes', voucher.notes || '—'],
+        ['TOTAL DISBURSED', formatCurrency(voucher.amount, settings.currencySymbol)],
+      ],
+      theme: 'grid',
+      headStyles: { fillColor: [15, 23, 42], textColor: 255, fontSize: 9, fontStyle: 'bold' },
+      bodyStyles: { fontSize: 9 },
+      columnStyles: { 0: { fontStyle: 'bold', cellWidth: 60 } },
+      margin: { left: 14, right: 14, bottom: 24 },
+    });
+
+    drawExecutiveFooter(doc, settings, `Expense Voucher #${voucher.voucherNumber}`);
+    doc.save(`expense_voucher_${voucher.voucherNumber}.pdf`);
+  };
+
   return (
     <div id="expenses-manager-screen" className="max-w-7xl mx-auto p-4 sm:p-6 lg:p-8 space-y-6">
+      
+      {/* Inline Action Banner */}
+      {expenseBanner && (
+        <div
+          className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 text-xs font-semibold ${
+            expenseBanner.type === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+              : 'bg-rose-50 border-rose-200 text-rose-900'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            {expenseBanner.type === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+            )}
+            <span>{expenseBanner.text}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setExpenseBanner(null)}
+            className="p-1 rounded-lg hover:bg-black/5 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
       
       {/* Financial Module Navigation Switcher */}
       {onNavigateToDailyProfit && (
@@ -343,10 +511,15 @@ export const ExpensesManager: React.FC<ExpensesManagerProps> = ({
           <div className="flex flex-col gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => setIsNewExpenseModalOpen(true)}
-              className="px-3.5 py-2 bg-white hover:bg-rose-50 text-rose-900 text-xs font-bold rounded-xl shadow-xs transition-all cursor-pointer flex items-center justify-center gap-1.5"
+              disabled={!canRecordExpenses}
+              onClick={() => {
+                setFormError(null);
+                setIsNewExpenseModalOpen(true);
+              }}
+              className="px-3.5 py-2 bg-white hover:bg-rose-50 disabled:opacity-50 disabled:cursor-not-allowed text-rose-900 text-xs font-bold rounded-xl shadow-xs transition-all cursor-pointer flex items-center justify-center gap-1.5"
+              title={!canRecordExpenses ? 'Restricted: Requires Record Expenses permission' : 'Record a new expense voucher'}
             >
-              <Plus className="w-3.5 h-3.5" />
+              {canRecordExpenses ? <Plus className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
               <span>Record Expense</span>
             </button>
             <button
@@ -587,18 +760,16 @@ export const ExpensesManager: React.FC<ExpensesManagerProps> = ({
                           >
                             <FileText className="w-3.5 h-3.5" />
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (confirm(`Delete voucher ${exp.voucherNumber}?`)) {
-                                onDeleteExpense(exp.id);
-                              }
-                            }}
-                            className="p-1.5 text-rose-500 hover:bg-rose-50 rounded-md cursor-pointer"
-                            title="Delete"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          {canDeleteRecords && (
+                            <button
+                              type="button"
+                              onClick={() => setPendingDeleteExpense(exp)}
+                              className="p-1.5 text-rose-500 hover:bg-rose-50 rounded-md cursor-pointer"
+                              title="Delete Voucher"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -635,6 +806,12 @@ export const ExpensesManager: React.FC<ExpensesManagerProps> = ({
             </div>
 
             <form onSubmit={handleCreateExpense} className="p-6 space-y-4 text-xs">
+              {formError && (
+                <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-rose-800 font-semibold flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <span>{formError}</span>
+                </div>
+              )}
               
               <div>
                 <label className="block font-bold text-slate-700 mb-1">Expense Title / Description *</label>
@@ -831,12 +1008,26 @@ export const ExpensesManager: React.FC<ExpensesManagerProps> = ({
               )}
 
               {fundingSource === 'cash_drawer' && (
-                <div className="p-3 bg-amber-50/80 border border-amber-200 rounded-xl flex items-start gap-2.5 text-xs text-amber-900">
-                  <CheckCircle2 className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <div className={`p-3 rounded-xl border flex items-start gap-2.5 text-xs ${
+                  isDrawerClosed
+                    ? 'bg-rose-50 border-rose-200 text-rose-900'
+                    : 'bg-amber-50/80 border-amber-200 text-amber-900'
+                }`}>
+                  {isDrawerClosed ? (
+                    <Lock className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  )}
                   <div>
-                    <p className="font-bold">Deducts directly from Today's Live Cash Drawer</p>
-                    <p className="text-[11px] text-amber-700 mt-0.5">
-                      Will deduct from daily sales revenue and generate an immediate register cash-out transaction.
+                    <p className="font-bold">
+                      {isDrawerClosed
+                        ? 'Cash Drawer Shift is Closed'
+                        : `Deducts directly from Today's Live Cash Drawer (Avail: ${formatCurrency(availableDrawer, settings.currencySymbol)})`}
+                    </p>
+                    <p className={`text-[11px] mt-0.5 ${isDrawerClosed ? 'text-rose-700' : 'text-amber-700'}`}>
+                      {isDrawerClosed
+                        ? 'Open a new cash drawer shift first or choose Digital Cash Pool to record this expense.'
+                        : 'Will deduct from daily sales revenue and generate an immediate register cash-out transaction.'}
                     </p>
                   </div>
                 </div>
@@ -989,10 +1180,10 @@ export const ExpensesManager: React.FC<ExpensesManagerProps> = ({
               <div className="pt-4 flex justify-between">
                 <button
                   type="button"
-                  onClick={() => window.print()}
-                  className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold rounded-lg cursor-pointer flex items-center gap-1.5"
+                  onClick={() => handleExportVoucherPdf(viewingVoucher)}
+                  className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg cursor-pointer flex items-center gap-1.5"
                 >
-                  <Printer className="w-4 h-4" /> Print Voucher
+                  <FileDown className="w-4 h-4" /> Download Voucher PDF
                 </button>
                 <button
                   type="button"
@@ -1000,6 +1191,59 @@ export const ExpensesManager: React.FC<ExpensesManagerProps> = ({
                   className="px-5 py-2 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-lg cursor-pointer"
                 >
                   Close
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Expense Confirmation Modal */}
+      {pendingDeleteExpense && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-modal-backdrop">
+          <div className="bg-white rounded-2xl shadow-2xl max-w-md w-full overflow-hidden border border-slate-200 animate-modal-content">
+            <div className="px-6 py-4 border-b border-slate-200 bg-rose-50 flex items-center justify-between">
+              <div className="flex items-center gap-2 text-rose-900">
+                <AlertTriangle className="w-5 h-5 text-rose-600" />
+                <h3 className="text-sm font-black">Delete Expense Voucher?</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingDeleteExpense(null)}
+                className="text-slate-400 hover:text-slate-600 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-6 space-y-3 text-xs text-slate-700">
+              <p>
+                Are you sure you want to delete voucher{' '}
+                <strong className="font-mono text-slate-900">#{pendingDeleteExpense.voucherNumber}</strong> (
+                <strong>{pendingDeleteExpense.title}</strong> —{' '}
+                <strong className="text-rose-700">
+                  {formatCurrency(pendingDeleteExpense.amount, settings.currencySymbol)}
+                </strong>
+                )?
+              </p>
+              {pendingDeleteExpense.fundingSource !== 'revenue_cash' && (
+                <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-xl text-amber-900 text-[11px]">
+                  If this voucher was deducted from today&apos;s open Cash Drawer shift, deleting it will automatically post a reversal inflow back into the active register.
+                </div>
+              )}
+              <div className="pt-3 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPendingDeleteExpense(null)}
+                  className="px-4 py-2 text-slate-600 font-semibold hover:bg-slate-100 rounded-xl cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmDeleteExpense}
+                  className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-xl shadow-xs cursor-pointer"
+                >
+                  Confirm Delete
                 </button>
               </div>
             </div>

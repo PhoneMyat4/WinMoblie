@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { 
   DollarSign, 
   Smartphone, 
@@ -18,7 +18,6 @@ import {
   Calendar,
   AlertTriangle
 } from 'lucide-react';
-import confetti from 'canvas-confetti';
 import { PaymentMethod, Customer, ShopSettings, CreditInstallmentPlan } from '../../types';
 import { formatCurrency, formatDate, getPaymentMethodInfo } from '../../utils/formatters';
 import { useLanguage } from '../../context/LanguageContext';
@@ -35,6 +34,7 @@ interface PaymentModalProps {
     depositAmount: number;
     fullPrice: number;
   } | null;
+  canApproveCreditSale?: boolean;
   isProcessing?: boolean;
   onClose: () => void;
   onConfirmSale: (paymentInfo: {
@@ -100,6 +100,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
   customer,
   settings,
   preOrderFulfillment,
+  canApproveCreditSale = false,
   isProcessing = false,
   onClose,
   onConfirmSale,
@@ -128,14 +129,25 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
   const [creditCollateral, setCreditCollateral] = useState<string>('');
   const [creditNotes, setCreditNotes] = useState<string>('');
 
-  // Loyalty points
+  // Loyalty points & Inline validation banner
   const [usePoints, setUsePoints] = useState<boolean>(false);
+  const [validationError, setValidationError] = useState<string | null>(null);
   const maxRedeemablePoints = customer ? Math.min(customer.loyaltyPoints, Math.floor(grandTotal * 0.1)) : 0;
   const pointsDiscountValue = usePoints ? maxRedeemablePoints : 0; // 1 pt = 1 Ks
 
-  const finalPayable = Math.max(0, grandTotal - pointsDiscountValue);
+  const finalPayable = Math.max(0, Math.round(grandTotal - pointsDiscountValue));
   const cashChange = Math.max(0, cashTendered - finalPayable);
   const cashShortage = Math.max(0, finalPayable - cashTendered);
+
+  // Keep tendered & split amounts synchronized whenever finalPayable changes (e.g., toggling loyalty points)
+  useEffect(() => {
+    setCashTendered(finalPayable);
+    const half = Math.round(finalPayable / 2);
+    setSplitCash(half);
+    setSplitDigitalAmount(Math.max(0, finalPayable - half));
+    setCreditDownPayment(prev => Math.min(Math.max(0, prev), finalPayable));
+    setValidationError(null);
+  }, [finalPayable]);
 
   const pointsEarned = Math.floor(finalPayable * settings.loyaltyPointsPerDollar);
 
@@ -182,11 +194,13 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
     return plans;
   }, [creditInstallmentCount, creditPrincipal, creditDueDate, creditInstallmentFrequency]);
 
-  // Credit Limit check
+  // Credit Limit & Block status check
   const customerCreditLimit = customer?.creditLimit || 5000000;
   const currentCreditBalance = customer?.outstandingCreditBalance || 0;
   const projectedCreditTotal = currentCreditBalance + creditPrincipal;
-  const isCreditLimitExceeded = customer && projectedCreditTotal > customerCreditLimit;
+  const isCreditBlocked = Boolean(customer && customer.creditStatus === 'blocked');
+  const isCreditLimitExceeded = Boolean(customer && projectedCreditTotal > customerCreditLimit);
+  const creditNeedsManagerOverride = Boolean(isCreditLimitExceeded && !canApproveCreditSale);
 
   // Quick preset suggestions for MMK notes (e.g. 5,000, 10,000, 50,000, 100,000 increments)
   const quickCashPresets = [
@@ -197,24 +211,53 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
   ].filter((v, idx, arr) => v >= finalPayable && arr.indexOf(v) === idx).slice(0, 4);
 
   const handleComplete = () => {
-    if (method === 'credit' && !customer) {
-      alert('Please select or create a Customer before finalizing a Credit Sale.');
+    setValidationError(null);
+
+    if (method === 'cash' && cashShortage > 0) {
+      setValidationError(`Cash tendered is short by ${formatCurrency(cashShortage, settings.currencySymbol)}. Please enter full cash or choose Credit Sale.`);
       return;
     }
 
-    if (method === 'split' && (splitCash + splitDigitalAmount) !== finalPayable) {
-      alert(`Split payment total (${(splitCash + splitDigitalAmount).toLocaleString()} ${settings.currencySymbol}) must equal the total payable amount (${finalPayable.toLocaleString()} ${settings.currencySymbol}). For partial payments, please select Credit Sale.`);
-      return;
+    if (method === 'credit') {
+      if (!customer) {
+        setValidationError('Please select or create a registered Customer before finalizing a Credit Sale.');
+        return;
+      }
+      if (isCreditBlocked) {
+        setValidationError(`Credit sales are blocked for ${customer.name}. Please collect full Cash/Digital payment or ask an authorized Manager to update customer credit status in CRM.`);
+        return;
+      }
+      if (creditDownPayment < 0) {
+        setValidationError('Down payment cannot be negative.');
+        return;
+      }
+      if (creditDownPayment > finalPayable) {
+        setValidationError(`Down payment (${formatCurrency(creditDownPayment, settings.currencySymbol)}) cannot exceed payable total (${formatCurrency(finalPayable, settings.currencySymbol)}).`);
+        return;
+      }
+      if (creditPrincipal <= 0) {
+        setValidationError('Down payment covers the entire bill (0 credit principal). Please use Cash, Digital, or Split Payment instead.');
+        return;
+      }
+      if (creditNeedsManagerOverride) {
+        setValidationError(
+          `Credit Limit Exceeded: Projected balance (${formatCurrency(projectedCreditTotal, settings.currencySymbol)}) exceeds customer limit (${formatCurrency(customerCreditLimit, settings.currencySymbol)}). Manager/Owner credit approval permission is required.`
+        );
+        return;
+      }
     }
 
-    try {
-      confetti({
-        particleCount: 65,
-        spread: 60,
-        origin: { y: 0.7 },
-      });
-    } catch {
-      // ignore
+    if (method === 'split') {
+      if (splitCash < 0 || splitDigitalAmount < 0) {
+        setValidationError('Split payment portions cannot be negative.');
+        return;
+      }
+      if (Math.round(splitCash + splitDigitalAmount) !== Math.round(finalPayable)) {
+        setValidationError(
+          `Split payment total (${formatCurrency(splitCash + splitDigitalAmount, settings.currencySymbol)}) must equal the payable amount (${formatCurrency(finalPayable, settings.currencySymbol)}). For partial payments, select Credit Sale.`
+        );
+        return;
+      }
     }
 
     let paymentDetails: any = {};
@@ -300,6 +343,12 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
 
         {/* Modal Body */}
         <div className="p-6 space-y-5">
+          {validationError && (
+            <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs font-bold text-rose-800 flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <span>{validationError}</span>
+            </div>
+          )}
           
           {/* Total Payable Box */}
           <div className="bg-slate-900 text-white p-5 rounded-2xl shadow-md flex items-center justify-between">
@@ -400,6 +449,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
                     type="button"
                     onClick={() => {
                       setMethod(chan.id);
+                      setValidationError(null);
                       if (chan.id === 'cash') {
                         setCashTendered(finalPayable);
                       }
@@ -518,7 +568,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
                     onFocus={(e) => e.target.select()}
                     onClick={(e) => e.currentTarget.select()}
                     onChange={(e) => {
-                      const c = e.target.value === '' ? 0 : parseFloat(e.target.value) || 0;
+                      const c = Math.max(0, e.target.value === '' ? 0 : parseFloat(e.target.value) || 0);
                       setSplitCash(c);
                       setSplitDigitalAmount(Math.max(0, finalPayable - c));
                     }}
@@ -552,7 +602,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
                   onFocus={(e) => e.target.select()}
                   onClick={(e) => e.currentTarget.select()}
                   onChange={(e) => {
-                    const d = e.target.value === '' ? 0 : parseFloat(e.target.value) || 0;
+                    const d = Math.max(0, e.target.value === '' ? 0 : parseFloat(e.target.value) || 0);
                     setSplitDigitalAmount(d);
                     setSplitCash(Math.max(0, finalPayable - d));
                   }}
@@ -597,12 +647,29 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
                 </div>
               )}
 
-              {/* Credit Limit Alert */}
-              {isCreditLimitExceeded && (
-                <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-lg text-rose-800 text-[11px] flex items-center gap-2">
-                  <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0" />
+              {/* Customer Blocked Status Alert */}
+              {isCreditBlocked && (
+                <div className="p-2.5 bg-rose-100 border border-rose-300 rounded-lg text-rose-900 text-[11px] flex items-center gap-2 font-semibold">
+                  <ShieldAlert className="w-4 h-4 text-rose-700 shrink-0" />
                   <span>
-                    <strong>Credit Limit Exceeded:</strong> Total projected debt ({formatCurrency(projectedCreditTotal, settings.currencySymbol)}) exceeds customer limit of {formatCurrency(customerCreditLimit, settings.currencySymbol)}. Manager approval required.
+                    <strong>Credit Blocked:</strong> This customer&apos;s credit facility is currently blocked. Only Cash or Digital full payment is allowed.
+                  </span>
+                </div>
+              )}
+
+              {/* Credit Limit Alert */}
+              {isCreditLimitExceeded && !isCreditBlocked && (
+                <div className={`p-2.5 border rounded-lg text-[11px] flex items-center gap-2 ${
+                  creditNeedsManagerOverride
+                    ? 'bg-rose-50 border-rose-200 text-rose-800'
+                    : 'bg-amber-50 border-amber-200 text-amber-900'
+                }`}>
+                  <ShieldAlert className={`w-4 h-4 shrink-0 ${creditNeedsManagerOverride ? 'text-rose-600' : 'text-amber-600'}`} />
+                  <span>
+                    <strong>Credit Limit Exceeded:</strong> Total projected debt ({formatCurrency(projectedCreditTotal, settings.currencySymbol)}) exceeds customer limit of {formatCurrency(customerCreditLimit, settings.currencySymbol)}.{' '}
+                    {creditNeedsManagerOverride
+                      ? 'Manager/Owner approval permission is required to proceed.'
+                      : 'Manager/Owner override permitted.'}
                   </span>
                 </div>
               )}
@@ -621,7 +688,12 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
                     value={creditDownPayment === 0 ? '' : creditDownPayment}
                     onFocus={(e) => e.target.select()}
                     onClick={(e) => e.currentTarget.select()}
-                    onChange={(e) => setCreditDownPayment(e.target.value === '' ? 0 : parseFloat(e.target.value) || 0)}
+                    onChange={(e) => {
+                      const raw = Math.max(0, e.target.value === '' ? 0 : parseFloat(e.target.value) || 0);
+                      const val = Math.min(raw, finalPayable);
+                      setCreditDownPayment(val);
+                      setValidationError(null);
+                    }}
                     className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg font-mono font-bold text-emerald-700"
                   />
                 </div>
@@ -774,8 +846,12 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
           <button
             type="button"
             onClick={handleComplete}
-            disabled={isProcessing || (method === 'cash' && cashShortage > 0) || (method === 'credit' && !customer)}
-            className={`inline-flex items-center gap-2 px-6 py-2.5 disabled:opacity-50 text-white font-bold text-xs rounded-xl shadow-md transition-all cursor-pointer ${
+            disabled={
+              isProcessing ||
+              (method === 'cash' && cashShortage > 0) ||
+              (method === 'credit' && (!customer || creditPrincipal <= 0 || isCreditBlocked || creditNeedsManagerOverride || creditDownPayment > finalPayable))
+            }
+            className={`inline-flex items-center gap-2 px-6 py-2.5 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold text-xs rounded-xl shadow-md transition-all cursor-pointer ${
               method === 'credit' ? 'bg-purple-600 hover:bg-purple-700' : 'bg-emerald-600 hover:bg-emerald-700'
             }`}
           >

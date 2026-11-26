@@ -19,6 +19,7 @@ import {
   calculateSellingPriceFromFormula, 
   loadFormulaConfig 
 } from '../../utils/pricingFormula';
+import { StorageService } from '../../utils/storage';
 import {
   CANONICAL_CATEGORIES,
   canonicalCategory,
@@ -124,10 +125,30 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
   const [imeiPairs, setImeiPairs] = useState<ImeiPair[]>(initialImeiPairs);
   const [newImei1Input, setNewImei1Input] = useState<string>('');
   const [newImei2Input, setNewImei2Input] = useState<string>('');
+  const [imeiError, setImeiError] = useState<string | null>(null);
   const [isBoxScannerOpen, setIsBoxScannerOpen] = useState<boolean>(false);
   const [isFormulaCalculatorOpen, setIsFormulaCalculatorOpen] = useState<boolean>(false);
   const [autoCalcNotice, setAutoCalcNotice] = useState<string | null>(null);
   const [isModelDropdownOpen, setIsModelDropdownOpen] = useState<boolean>(false);
+
+  // Odoo models.Constraint('UNIQUE(imei)') equivalent: scan all catalog products to prevent duplicate IMEIs
+  const findGlobalDuplicateImei = (rawImei: string): Product | undefined => {
+    const clean = String(rawImei || '').trim().replace(/\s+/g, '');
+    if (!clean) return undefined;
+    const excludeId = editingProduct?.id;
+    const pool = products.length > 0 ? products : StorageService.getProducts();
+    return pool.find(p => {
+      if (!p || (excludeId && p.id === excludeId)) return false;
+      const inPairs = Array.isArray(p.imeiPairs) && p.imeiPairs.some(
+        pair => String(pair?.imei1 || '').trim() === clean || (pair?.imei2 && String(pair.imei2).trim() === clean)
+      );
+      if (inPairs) return true;
+      const inList = Array.isArray(p.imeiList) && p.imeiList.some(im => String(im || '').trim() === clean);
+      if (inList) return true;
+      const inQuarantine = Array.isArray(p.quarantinedImeis) && p.quarantinedImeis.some(im => String(im || '').trim() === clean);
+      return inQuarantine;
+    });
+  };
   const [includeGlobalCatalog, setIncludeGlobalCatalog] = useState<boolean>(() => {
     try {
       return localStorage.getItem('winmobile_include_global_catalog') === 'true';
@@ -319,17 +340,33 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
     }
     
     if (specs.imei1) {
-      const newPair: ImeiPair = {
-        imei1: specs.imei1,
-        imei2: specs.imei2 || undefined,
-      };
-      setImeiPairs((prev) => {
-        const exists = prev.some((p) => p.imei1 === specs.imei1);
-        if (exists) return prev;
-        const updated = [...prev, newPair];
-        setStock(updated.length);
-        return updated;
-      });
+      const clean1 = specs.imei1.trim().replace(/\s+/g, '');
+      const clean2 = specs.imei2 ? specs.imei2.trim().replace(/\s+/g, '') : undefined;
+      const globalDup1 = findGlobalDuplicateImei(clean1);
+      const globalDup2 = clean2 ? findGlobalDuplicateImei(clean2) : undefined;
+      if (globalDup1) {
+        setImeiError(`Duplicate IMEI blocked: ${clean1} is already registered on "${globalDup1.name}" (${globalDup1.sku || 'Catalog'}).`);
+      } else if (globalDup2) {
+        setImeiError(`Duplicate IMEI 2 blocked: ${clean2} is already registered on "${globalDup2.name}" (${globalDup2.sku || 'Catalog'}).`);
+      } else {
+        setImeiError(null);
+        const activeLocId = StorageService.getActiveLocationId();
+        const activeLocName = StorageService.getLocations().find(l => l.id === activeLocId)?.name || 'Main Store';
+        const newPair: ImeiPair = {
+          imei1: clean1,
+          imei2: clean2 || undefined,
+          status: 'In Stock',
+          locationId: activeLocId,
+          locationName: activeLocName,
+        };
+        setImeiPairs((prev) => {
+          const exists = prev.some((p) => p.imei1 === clean1 || (p.imei2 && p.imei2 === clean1));
+          if (exists) return prev;
+          const updated = [...prev, newPair];
+          setStock(updated.length);
+          return updated;
+        });
+      }
     }
 
     // Auto generate fresh variant SKU
@@ -759,16 +796,51 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
 
     if (!clean1) return;
 
-    // Check if IMEI 1 already in this form's list
-    const isDuplicate = imeiPairs.some(p => p.imei1 === clean1 || (p.imei2 && p.imei2 === clean1));
-    if (isDuplicate) {
-      alert(`IMEI ${clean1} is already in the list.`);
+    if (dualImei && clean2 && clean1 === clean2) {
+      setImeiError('IMEI 1 and IMEI 2 cannot be identical.');
       return;
     }
 
+    // Check if IMEI 1 or IMEI 2 is already in this form's list
+    const isDuplicateLocal1 = imeiPairs.some(p => p.imei1 === clean1 || (p.imei2 && p.imei2 === clean1));
+    if (isDuplicateLocal1) {
+      setImeiError(`IMEI ${clean1} is already in this product's serial list.`);
+      return;
+    }
+    if (dualImei && clean2) {
+      const isDuplicateLocal2 = imeiPairs.some(p => p.imei1 === clean2 || (p.imei2 && p.imei2 === clean2));
+      if (isDuplicateLocal2) {
+        setImeiError(`IMEI 2 (${clean2}) is already in this product's serial list.`);
+        return;
+      }
+    }
+
+    // Global Catalog IMEI uniqueness check (across all existing products)
+    const globalDup1 = findGlobalDuplicateImei(clean1);
+    if (globalDup1) {
+      setImeiError(`Duplicate IMEI blocked: ${clean1} is already registered on "${globalDup1.name}" (${globalDup1.sku || 'Existing Product'}).`);
+      return;
+    }
+    if (dualImei && clean2) {
+      const globalDup2 = findGlobalDuplicateImei(clean2);
+      if (globalDup2) {
+        setImeiError(`Duplicate IMEI 2 blocked: ${clean2} is already registered on "${globalDup2.name}" (${globalDup2.sku || 'Existing Product'}).`);
+        return;
+      }
+    }
+
+    setImeiError(null);
+    const activeLocId = StorageService.getActiveLocationId();
+    const activeLocName = StorageService.getLocations().find(l => l.id === activeLocId)?.name || 'Main Store';
     const newPair: ImeiPair = {
       imei1: clean1,
-      imei2: dualImei ? clean2 : undefined
+      imei2: dualImei ? clean2 : undefined,
+      status: 'In Stock',
+      costPrice: costPrice > 0 ? costPrice : undefined,
+      sellingPrice: sellingPrice > 0 ? sellingPrice : undefined,
+      receivedDate: new Date().toISOString(),
+      locationId: activeLocId,
+      locationName: activeLocName,
     };
 
     const updated = [...imeiPairs, newPair];
@@ -825,11 +897,23 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
       if (p.imei2) flattenedImeis.push(p.imei2);
     });
 
+    // Final Global IMEI uniqueness guard on submit
+    if (isPhone && flattenedImeis.length > 0) {
+      for (const im of flattenedImeis) {
+        const dup = findGlobalDuplicateImei(im);
+        if (dup && dup.id !== matchedExactVariant?.id) {
+          setImeiError(`Cannot save: IMEI ${im} is already registered on "${dup.name}" (${dup.sku || 'Catalog'}).`);
+          return;
+        }
+      }
+    }
+
     const finalMinStockAlert = typeof minStockAlert === 'number'
       ? Math.max(0, minStockAlert)
       : (minStockAlert === '' ? 0 : Math.max(0, parseInt(String(minStockAlert), 10) || 0));
 
     // 1. If explicit edit mode on an existing product row
+    // Odoo rule: catalog edit preserves live stock & serialized IMEIs (use Adjust Stock / Purchase Receive for stock changes)
     if (editingProduct) {
       const updatedProduct: Product = {
         ...editingProduct,
@@ -845,15 +929,15 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
         barcode,
         costPrice,
         sellingPrice,
-        stock: isPhone && imeiPairs.length > 0 ? imeiPairs.length : stock,
+        stock: editingProduct.stock,
         minStockAlert: finalMinStockAlert,
         ram: isPhone ? ram : undefined,
         rom: isPhone ? rom : undefined,
         storage: formattedStorage,
         color: isPhone ? color : undefined,
         batteryHealth: category === 'used_phones' ? batteryHealth : undefined,
-        imeiList: isPhone ? flattenedImeis : undefined,
-        imeiPairs: isPhone ? imeiPairs : undefined,
+        imeiList: editingProduct.imeiList,
+        imeiPairs: editingProduct.imeiPairs,
         dualImei: isPhone ? dualImei : undefined,
         warrantyMonths,
         description,
@@ -1872,7 +1956,15 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
                   </div>
                 </div>
 
-                {/* Input Fields for IMEI 1 & IMEI 2 */}
+                {/* Input Fields for IMEI 1 & IMEI 2 (Locked in Edit Mode — use Adjust Stock or Purchase Receive) */}
+                {editingProduct ? (
+                  <div className="bg-amber-50/70 border border-amber-200 rounded-xl px-3 py-2 text-[11px] text-amber-900 font-medium mb-2 flex items-center gap-2">
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                    <span>
+                      Serialized IMEI units are read-only while editing catalog details. Use <strong>Adjust Stock</strong> or <strong>Purchase Receive</strong> to add or remove units.
+                    </span>
+                  </div>
+                ) : (
                 <div className="bg-slate-50 p-3 rounded-xl border border-slate-200 space-y-2 mb-2">
                   <div className={`grid gap-2 ${dualImei ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-1'}`}>
                     <div>
@@ -1936,6 +2028,22 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
                     )}
                   </div>
 
+                  {imeiError && (
+                    <div className="p-2 bg-rose-50 border border-rose-200 rounded-lg flex items-start justify-between gap-2 text-xs text-rose-700">
+                      <div className="flex items-start gap-1.5">
+                        <AlertTriangle className="w-3.5 h-3.5 text-rose-600 shrink-0 mt-0.5" />
+                        <span className="font-semibold">{imeiError}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setImeiError(null)}
+                        className="text-rose-500 hover:text-rose-700 shrink-0 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
+
                   <div className="flex justify-end pt-1">
                     <button
                       type="button"
@@ -1947,6 +2055,7 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
                     </button>
                   </div>
                 </div>
+                )}
 
                 {/* Paired IMEI List Display */}
                 {imeiPairs.length > 0 ? (
@@ -1969,23 +2078,35 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
                                 IMEI 2: {formatImei(pair.imei2)}
                               </span>
                             )}
+                            {pair.status && pair.status !== 'In Stock' && pair.status !== 'Available' && (
+                              <span className="bg-amber-50 border border-amber-200 text-amber-800 px-1.5 py-0.5 rounded text-[10px] font-sans font-bold">
+                                {pair.status}
+                              </span>
+                            )}
+                            {pair.locationName && (
+                              <span className="bg-slate-100 border border-slate-200 text-slate-600 px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold">
+                                {pair.locationName}
+                              </span>
+                            )}
                           </div>
                         </div>
 
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveImeiPair(idx)}
-                          title="Remove unit"
-                          className="text-slate-400 hover:text-rose-600 p-1 rounded hover:bg-rose-50 transition-colors cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        {!editingProduct && (
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveImeiPair(idx)}
+                            title="Remove unit"
+                            className="text-slate-400 hover:text-rose-600 p-1 rounded hover:bg-rose-50 transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                       </div>
                     ))}
                   </div>
                 ) : (
                   <div className="py-3 px-4 text-center bg-slate-50 border border-dashed border-slate-300 rounded-xl text-slate-400 text-xs">
-                    No phone IMEIs added yet. Enter IMEI 1 & IMEI 2 above, or auto-generate for testing.
+                    No phone IMEIs added yet.
                   </div>
                 )}
               </div>
@@ -2247,20 +2368,37 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
               <div>
                 <div className="h-6 mb-1.5 flex items-center justify-between gap-1 min-w-0">
                   <label className="text-xs font-bold text-slate-700 truncate min-w-0 flex-1">Quantity in Stock</label>
+                  {editingProduct && (
+                    <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 shrink-0">
+                      Read-only
+                    </span>
+                  )}
                 </div>
                 <input
                   type="number"
                   min="0"
                   placeholder="0"
-                  disabled={isPhone && imeiPairs.length > 0}
-                  value={isPhone && imeiPairs.length > 0 ? imeiPairs.length : (stock === 0 ? '' : stock)}
+                  disabled={Boolean(editingProduct) || (isPhone && imeiPairs.length > 0)}
+                  value={
+                    isPhone && imeiPairs.length > 0
+                      ? imeiPairs.length
+                      : editingProduct
+                        ? editingProduct.stock
+                        : stock === 0
+                          ? ''
+                          : stock
+                  }
                   onFocus={(e) => e.target.select()}
                   onClick={(e) => e.currentTarget.select()}
                   onChange={(e) => setStock(e.target.value === '' ? 0 : parseInt(e.target.value) || 0)}
-                  className="h-9 w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-bold text-slate-900 bg-white disabled:bg-slate-100"
+                  className="h-9 w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-bold text-slate-900 bg-white disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed"
                 />
-                <span className="text-[10px] text-slate-400 mt-1 block truncate">
-                  {isPhone && imeiPairs.length > 0 ? 'Locked to IMEI count' : 'Available units'}
+                <span className="text-[10px] text-slate-400 mt-1 block truncate" title={editingProduct ? 'Use Adjust Stock or Purchase Receive to change stock levels' : undefined}>
+                  {editingProduct
+                    ? 'Use Adjust Stock / Purchase Receive'
+                    : isPhone && imeiPairs.length > 0
+                      ? 'Locked to IMEI count'
+                      : 'Available units'}
                 </span>
               </div>
 

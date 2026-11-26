@@ -114,7 +114,7 @@ export const ImeiTraceabilityReport: React.FC<ImeiTraceabilityReportProps> = ({
   };
 
   const handlePrintCertificate = () => {
-    window.print();
+    handleExportSingleDevicePdf();
   };
 
   const handleExportListCsv = () => {
@@ -444,7 +444,7 @@ export const ImeiTraceabilityReport: React.FC<ImeiTraceabilityReportProps> = ({
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl transition-colors cursor-pointer"
                   >
                     <Printer className="w-3.5 h-3.5" />
-                    <span>Print Audit</span>
+                    <span>Download Audit PDF</span>
                   </button>
                 </div>
               </div>

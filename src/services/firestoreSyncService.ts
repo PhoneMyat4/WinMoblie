@@ -47,6 +47,7 @@ import {
   StaffUser, 
   Supplier,
   CreditSaleRecord,
+  CreditRepaymentRecord,
   PreOrder,
   StockAdjustment,
   PriceChangeRecord,
@@ -238,6 +239,11 @@ export class FirestoreSyncService {
           this.syncCustomer(customer);
         }
       },
+      onCustomerDelete: (id) => {
+        if (!this.isSyncPaused && !this.isProcessingRemoteSnapshot && FirebaseAuthService.isAuthenticated()) {
+          this.deleteCustomer(id);
+        }
+      },
       onExpenseUpsert: (expense) => {
         if (!this.isSyncPaused && !this.isProcessingRemoteSnapshot && FirebaseAuthService.isAuthenticated()) {
           this.syncExpense(expense);
@@ -279,6 +285,11 @@ export class FirestoreSyncService {
       onSupplierUpsert: (supplier) => {
         if (!this.isSyncPaused && !this.isProcessingRemoteSnapshot && FirebaseAuthService.isAuthenticated()) {
           this.syncSupplier(supplier);
+        }
+      },
+      onSupplierDelete: (id) => {
+        if (!this.isSyncPaused && !this.isProcessingRemoteSnapshot && FirebaseAuthService.isAuthenticated()) {
+          this.deleteSupplier(id);
         }
       },
       onStaffUserUpsert: (staff) => {
@@ -341,6 +352,21 @@ export class FirestoreSyncService {
           }, 1200);
         }
       },
+      onStockAuditUpsert: (audit) => {
+        if (!this.isSyncPaused && !this.isProcessingRemoteSnapshot && FirebaseAuthService.isAuthenticated()) {
+          this.syncStockAudit(audit);
+        }
+      },
+      onStockAuditDelete: (id) => {
+        if (!this.isSyncPaused && !this.isProcessingRemoteSnapshot && FirebaseAuthService.isAuthenticated()) {
+          this.deleteStockAudit(id);
+        }
+      },
+      onStockAuditReconcile: (params) => {
+        if (!this.isSyncPaused && !this.isProcessingRemoteSnapshot && FirebaseAuthService.isAuthenticated()) {
+          this.syncReconcileStockAudit(params);
+        }
+      },
       onMonthlyCapitalSnapshotUpsert: (snapshot) => {
         if (!this.isSyncPaused && !this.isProcessingRemoteSnapshot && FirebaseAuthService.isAuthenticated()) {
           this.syncMonthlyCapitalSnapshot(snapshot);
@@ -376,9 +402,24 @@ export class FirestoreSyncService {
           this.syncClosedCashDrawerShift(shift);
         }
       },
+      onCashDrawerShiftOpened: (shift) => {
+        if (!this.isSyncPaused && !this.isProcessingRemoteSnapshot && FirebaseAuthService.isAuthenticated()) {
+          this.syncOpenedCashDrawerShift(shift);
+        }
+      },
       onCashDrawerEntryAdded: (params) => {
         if (!this.isSyncPaused && !this.isProcessingRemoteSnapshot && FirebaseAuthService.isAuthenticated()) {
           this.syncCashDrawerEntry(params);
+        }
+      },
+      onCreditRepaymentRecorded: (params) => {
+        if (!this.isSyncPaused && !this.isProcessingRemoteSnapshot && FirebaseAuthService.isAuthenticated()) {
+          this.syncCreditRepayment(params);
+        }
+      },
+      onCreditSaleStatusUpdated: (params) => {
+        if (!this.isSyncPaused && !this.isProcessingRemoteSnapshot && FirebaseAuthService.isAuthenticated()) {
+          this.syncCreditSaleStatus(params);
         }
       },
       onSocialMarketingStateUpsert: (state) => {
@@ -1105,6 +1146,27 @@ export class FirestoreSyncService {
         }
       }, (err) => console.warn('[FirestoreSync] Cash drawer listener:', err.message));
       this.unsubscribers.push(unsubCashDrawer);
+
+      // 12b. Cash Drawer Shifts Archive Listener
+      const unsubCashDrawerShifts = onSnapshot(collection(db, 'cashDrawerShifts'), (snap) => {
+        this.isProcessingRemoteSnapshot = true;
+        try {
+          const shifts: CashDrawerRecord[] = [];
+          snap.forEach(d => {
+            const data = d.data() as CashDrawerRecord;
+            if (data && (data.status || data.openedAt) && !isMockCashDrawer(data)) {
+              shifts.push({ ...data, id: data.id || d.id });
+            }
+          });
+          shifts.sort((a, b) => new Date(b.openedAt || b.date || 0).getTime() - new Date(a.openedAt || a.date || 0).getTime());
+          StorageService.saveCashDrawerShifts(shifts, false);
+        } catch (err: any) {
+          console.warn('[FirestoreSync] Cash drawer shifts listener error:', err?.message || err);
+        } finally {
+          this.isProcessingRemoteSnapshot = false;
+        }
+      }, (err) => console.warn('[FirestoreSync] Cash drawer shifts listener:', err.message));
+      this.unsubscribers.push(unsubCashDrawerShifts);
 
       // 13. Pre-Orders Listener - strictly replaces local state and handles 'removed' changes
       const unsubPreOrders = onSnapshot(collection(db, 'preOrders'), (snap) => {
@@ -1859,12 +1921,20 @@ export class FirestoreSyncService {
           const rolePermsSnap = await transaction.get(doc(db, 'rolePermissions', 'global'));
 
           // --- VALIDATIONS ---
+          let livePreOrder: PreOrder | null = null;
           if (preOrderSnap && preOrderSnap.exists()) {
-            const livePreOrder = preOrderSnap.data() as PreOrder;
+            livePreOrder = preOrderSnap.data() as PreOrder;
             if (livePreOrder.status === 'Completed' || livePreOrder.status === 'Cancelled') {
               throw new Error(`Pre-Order #${livePreOrder.preOrderNumber} has already been ${livePreOrder.status.toLowerCase()} on another terminal.`);
             }
           }
+          const preOrderAgreedUnitPrice = livePreOrder
+            ? Math.round(
+                livePreOrder.unitPrice && livePreOrder.unitPrice > 0
+                  ? livePreOrder.unitPrice
+                  : (livePreOrder.fullPrice || 0) / Math.max(1, livePreOrder.quantity || 1)
+              )
+            : null;
 
           // --- VALIDATIONS: Recompute Line-Item Math, Price Override & Below-Cost Guard (Item 9 & R6) ---
           const fbEmail = (currentFbUser?.email || '').toLowerCase();
@@ -1891,12 +1961,25 @@ export class FirestoreSyncService {
             let totalLineDiscounts = 0;
             finalizedSale.items = finalizedSale.items.map(line => {
               const matchedDoc = productDocs.find(p => p.id === line.productId);
-              const rawLiveCost = Number(matchedDoc?.data?.costPrice ?? line.costPrice ?? 0);
+              const matchedImeiPair =
+                line.imei && Array.isArray(matchedDoc?.data?.imeiPairs)
+                  ? matchedDoc!.data.imeiPairs.find(
+                      p => p.imei1 === line.imei || (line.imei2 && p.imei2 === line.imei2)
+                    )
+                  : undefined;
+              const pairExactCost =
+                matchedImeiPair?.costPrice !== undefined &&
+                matchedImeiPair?.costPrice !== null &&
+                Number.isFinite(Number(matchedImeiPair.costPrice)) &&
+                Number(matchedImeiPair.costPrice) >= 0
+                  ? Number(matchedImeiPair.costPrice)
+                  : undefined;
+              const rawLiveCost = Number(pairExactCost ?? matchedDoc?.data?.costPrice ?? line.costPrice ?? 0);
               const liveCost = Number.isFinite(rawLiveCost) && rawLiveCost >= 0 ? Math.round(rawLiveCost) : 0;
               const hasRecordedLineCost =
                 typeof line.costPrice === 'number' && Number.isFinite(line.costPrice) && line.costPrice >= 0;
               // On offline replay, preserve the historical cost snapshot captured at the time of sale (including 0 Ks bonus stock).
-              // On live online checkout, use authoritative Firestore catalog cost so stale clients cannot misstate COGS.
+              // On live online checkout, use authoritative per-IMEI cost (if serialized) or Firestore catalog AVCO cost.
               const committedCost = isReplay && hasRecordedLineCost ? Math.round(line.costPrice) : liveCost;
               const resolvedFocType = isReplay
                 ? (line.focType ?? matchedDoc?.data?.focType)
@@ -1912,8 +1995,13 @@ export class FirestoreSyncService {
                 throw new Error(`Permission Denied: Role "${staffRole}" is not authorized to issue FOC items.`);
               }
               if (!line.isFoc) {
+                // Allow approved Pre-Order agreed unit price without triggering a false Price Override block for cashiers
+                const matchesPreOrderPrice =
+                  preOrderAgreedUnitPrice !== null &&
+                  preOrderAgreedUnitPrice > 0 &&
+                  Math.abs(unitPrice - preOrderAgreedUnitPrice) <= 2;
                 // R6 Fix: Price override strictly requires canOverridePrice (canEditPrice), never bypassed by canGiveDiscount
-                if (liveSelling > 0 && unitPrice !== liveSelling && !canOverridePrice) {
+                if (liveSelling > 0 && unitPrice !== liveSelling && !canOverridePrice && !matchesPreOrderPrice) {
                   throw new Error(
                     `Price Override Denied: "${line.name}" was submitted at ${unitPrice.toLocaleString()} Ks instead of catalog price ${liveSelling.toLocaleString()} Ks.`
                   );
@@ -1957,10 +2045,32 @@ export class FirestoreSyncService {
               throw new Error(`Discount Denied: Role "${staffRole}" is not authorized to grant order discounts.`);
             }
             const taxTotal = Math.round(Number(finalizedSale.taxTotal) || 0);
-            const depositDeducted = Math.round(Number(finalizedSale.depositDeducted) || 0);
+            const submittedDepositDeducted = Math.max(0, Math.round(Number(finalizedSale.depositDeducted) || 0));
+            const authoritativeDeposit = livePreOrder
+              ? (livePreOrder.depositRefunded ? 0 : Math.max(0, Math.round(Number(livePreOrder.depositAmount) || 0)))
+              : submittedDepositDeducted;
+            if (livePreOrder && Math.abs(submittedDepositDeducted - authoritativeDeposit) > 2) {
+              throw new Error(
+                `Pre-Order Deposit Mismatch: Submitted deposit (${submittedDepositDeducted.toLocaleString()} Ks) does not match live Pre-Order deposit (${authoritativeDeposit.toLocaleString()} Ks).`
+              );
+            }
+
+            // Validate loyalty points redeemed against live customer balance in Firestore
+            const submittedPointsRedeemed = Math.max(0, Math.round(Number(finalizedSale.pointsRedeemed) || 0));
+            if (submittedPointsRedeemed > 0) {
+              const liveCustPoints = custSnap && custSnap.exists()
+                ? Math.max(0, Math.round(Number((custSnap.data() as Customer).loyaltyPoints) || 0))
+                : 0;
+              if (!custDocRef || submittedPointsRedeemed > liveCustPoints) {
+                throw new Error(
+                  `Loyalty Points Conflict: Requested ${submittedPointsRedeemed.toLocaleString()} pts exceeds customer's live balance (${liveCustPoints.toLocaleString()} pts).`
+                );
+              }
+            }
+
             const expectedGrandTotal = Math.max(
               0,
-              Math.round(recomputedGrossSubtotal - effectiveTotalDiscount + taxTotal - depositDeducted)
+              Math.round(recomputedGrossSubtotal - effectiveTotalDiscount + taxTotal - authoritativeDeposit - submittedPointsRedeemed)
             );
             const submittedGrandTotal = Math.round(Number(finalizedSale.grandTotal) || 0);
 
@@ -1973,6 +2083,8 @@ export class FirestoreSyncService {
             // Commit the authoritative computed totals onto the sale record
             finalizedSale.subtotal = recomputedGrossSubtotal;
             finalizedSale.discountTotal = effectiveTotalDiscount;
+            finalizedSale.depositDeducted = livePreOrder ? authoritativeDeposit : finalizedSale.depositDeducted;
+            finalizedSale.pointsRedeemed = submittedPointsRedeemed;
             finalizedSale.grandTotal = expectedGrandTotal;
           }
 
@@ -2007,22 +2119,60 @@ export class FirestoreSyncService {
             const usedImei2s = soldItemsOfProd.map(i => i.selectedImei2).filter(Boolean) as string[];
             const allUsedImeis = [...usedImeis, ...usedImei2s];
 
-            // Verify IMEIs are still available in cloud database
+            // Verify IMEIs are still available in cloud database & belong to this branch (not In-Transit, Quarantined, or at another branch)
             for (const imei of usedImeis) {
-              const hasImei = liveProd.imeiList?.includes(imei) || liveProd.imeiPairs?.some(p => p.imei1 === imei);
+              const matchedPair = liveProd.imeiPairs?.find(p => p.imei1 === imei);
+              const hasImei = liveProd.imeiList?.includes(imei) || Boolean(matchedPair);
               if (!hasImei) {
                 throw new Error(
                   `Multi-Device Conflict: IMEI "${imei}" for "${liveProd.name}" was already sold or transferred on another terminal!`
                 );
               }
+              if (matchedPair) {
+                if (
+                  matchedPair.status === 'In Transit' ||
+                  matchedPair.status === 'Quarantined' ||
+                  matchedPair.status === 'Pending RMA' ||
+                  matchedPair.status === 'Written-Off' ||
+                  matchedPair.status === 'Sold'
+                ) {
+                  throw new Error(
+                    `IMEI Status Conflict: IMEI "${imei}" for "${liveProd.name}" is currently "${matchedPair.status}" in Cloud and cannot be sold.`
+                  );
+                }
+                if (matchedPair.locationId && matchedPair.locationId !== saleLocId) {
+                  throw new Error(
+                    `Branch Ownership Conflict: IMEI "${imei}" for "${liveProd.name}" belongs to ${matchedPair.locationName || matchedPair.locationId}, not this checkout branch.`
+                  );
+                }
+              }
             }
 
             for (const imei2 of usedImei2s) {
-              const hasImei2 = liveProd.imeiList?.includes(imei2) || liveProd.imeiPairs?.some(p => p.imei2 === imei2);
+              const matchedPair2 = liveProd.imeiPairs?.find(p => p.imei2 === imei2);
+              const hasImei2 = liveProd.imeiList?.includes(imei2) || Boolean(matchedPair2);
               if (!hasImei2) {
                 throw new Error(
                   `Multi-Device Conflict: Secondary IMEI "${imei2}" for "${liveProd.name}" was already sold on another terminal!`
                 );
+              }
+              if (matchedPair2) {
+                if (
+                  matchedPair2.status === 'In Transit' ||
+                  matchedPair2.status === 'Quarantined' ||
+                  matchedPair2.status === 'Pending RMA' ||
+                  matchedPair2.status === 'Written-Off' ||
+                  matchedPair2.status === 'Sold'
+                ) {
+                  throw new Error(
+                    `IMEI Status Conflict: Secondary IMEI "${imei2}" for "${liveProd.name}" is currently "${matchedPair2.status}" in Cloud.`
+                  );
+                }
+                if (matchedPair2.locationId && matchedPair2.locationId !== saleLocId) {
+                  throw new Error(
+                    `Branch Ownership Conflict: Secondary IMEI "${imei2}" belongs to ${matchedPair2.locationName || matchedPair2.locationId}, not this checkout branch.`
+                  );
+                }
               }
             }
 
@@ -2290,6 +2440,7 @@ export class FirestoreSyncService {
     refundMethod: string;
     digitalChannel?: string;
     restockItems: boolean;
+    quarantineDefectiveItems?: boolean;
     totalRefundAmount: number;
     staffName: string;
     notes?: string;
@@ -2306,6 +2457,7 @@ export class FirestoreSyncService {
       let committedCustomerUpdate: Customer | null = null;
       let committedCreditUpdate: CreditSaleRecord | null = null;
       let committedDrawerUpdate: CashDrawerRecord | null = null;
+      const committedDamageLogs: DamageLog[] = [];
 
       await runTransaction(db, async (transaction) => {
         // 1. Read live Sale document
@@ -2524,11 +2676,19 @@ export class FirestoreSyncService {
             : maxLineRefund;
           computedRefundTotal += lineRefund;
 
+          const lineUnitCost =
+            Number((targetLine as any).unitCost) > 0
+              ? Number((targetLine as any).unitCost)
+              : Number((targetLine as any).costPrice) > 0
+                ? Number((targetLine as any).costPrice)
+                : undefined;
+
           refundItemsList.push({
             productId: targetLine.productId,
             name: targetLine.name || req.name,
             quantity: req.quantity,
             unitPrice: targetLine.unitPrice,
+            unitCost: lineUnitCost,
             finalPrice: effectiveLineNet,
             refundAmount: lineRefund,
             imei: verifiedImeiToReturn,
@@ -2565,7 +2725,7 @@ export class FirestoreSyncService {
 
         const effectiveRefundAmount = Math.min(requestedTotal, maxRefundableAmount);
 
-        // 4. Write Product, Branch Inventory, and Device Units restock updates
+        // 4. Write Product, Branch Inventory, and Device Units restock (or defective quarantine) updates
         if (params.restockItems) {
           for (const pid of distinctProdIds) {
             const pEntry = prodSnaps.get(pid);
@@ -2573,16 +2733,57 @@ export class FirestoreSyncService {
             const linesForProd = refundItemsList.filter(r => r.productId === pid);
             const qtyRestocked = linesForProd.reduce((s, r) => s + r.quantity, 0);
             const returnedImeis = linesForProd.flatMap(r => [r.imei, r.imei2]).filter(Boolean) as string[];
+            const nowIso = new Date().toISOString();
 
             if (pEntry?.data) {
               const liveProd = pEntry.data;
               const newStock = (liveProd.stock || 0) + qtyRestocked;
-              const mergedImeiList = liveProd.imeiList ? Array.from(new Set([...liveProd.imeiList, ...returnedImeis])) : undefined;
-              const nowIso = new Date().toISOString();
+              const mergedImeiList =
+                liveProd.imeiList || returnedImeis.length > 0
+                  ? Array.from(new Set([...(liveProd.imeiList || []), ...returnedImeis]))
+                  : undefined;
+
+              // Reconstruct / restore imeiPairs entries with original Hybrid Cost & branch locationId
+              const updatedPairs = Array.isArray(liveProd.imeiPairs) ? [...liveProd.imeiPairs] : [];
+              let pairsMutated = false;
+              for (const line of linesForProd) {
+                const cleanImei1 = line.imei ? String(line.imei).trim() : '';
+                if (!cleanImei1) continue;
+                const cleanImei2 = line.imei2 ? String(line.imei2).trim() : undefined;
+                const restoredCost = line.unitCost || liveProd.costPrice;
+                const existingIdx = updatedPairs.findIndex(
+                  p => p.imei1 === cleanImei1 || p.imei2 === cleanImei1
+                );
+                if (existingIdx >= 0) {
+                  updatedPairs[existingIdx] = {
+                    ...updatedPairs[existingIdx],
+                    status: 'Available',
+                    locationId: saleLocId,
+                    ...(restoredCost && !updatedPairs[existingIdx].costPrice ? { costPrice: restoredCost } : {}),
+                  };
+                } else {
+                  updatedPairs.push({
+                    imei1: cleanImei1,
+                    ...(cleanImei2 ? { imei2: cleanImei2 } : {}),
+                    status: 'Available',
+                    locationId: saleLocId,
+                    costPrice: restoredCost,
+                    receivedDate: nowIso,
+                  });
+                }
+                pairsMutated = true;
+              }
+
+              const cleanedQuarantinedImeis = Array.isArray(liveProd.quarantinedImeis)
+                ? liveProd.quarantinedImeis.filter(im => !returnedImeis.includes(im))
+                : undefined;
 
               transaction.update(pEntry.ref, sanitizeForFirestore({
                 stock: newStock,
                 ...(mergedImeiList ? { imeiList: mergedImeiList } : {}),
+                ...(pairsMutated ? { imeiPairs: updatedPairs } : {}),
+                ...(cleanedQuarantinedImeis !== undefined ? { quarantinedImeis: cleanedQuarantinedImeis } : {}),
+                ...(newStock > 0 && liveProd.itemStatus === 'Quarantined' ? { itemStatus: 'Available' } : {}),
                 updatedAt: nowIso,
                 lastModifiedAt: nowIso,
               }));
@@ -2592,6 +2793,8 @@ export class FirestoreSyncService {
                 id: pid,
                 stock: newStock,
                 ...(mergedImeiList ? { imeiList: mergedImeiList } : {}),
+                ...(pairsMutated ? { imeiPairs: updatedPairs } : {}),
+                ...(cleanedQuarantinedImeis !== undefined ? { quarantinedImeis: cleanedQuarantinedImeis } : {}),
               });
             }
 
@@ -2606,7 +2809,7 @@ export class FirestoreSyncService {
                 onHandStock: newOnHand,
                 reservedStock: curReserved,
                 availableStock: Math.max(0, newOnHand - curReserved),
-                updatedAt: new Date().toISOString(),
+                updatedAt: nowIso,
               }), { merge: true });
             }
 
@@ -2620,7 +2823,88 @@ export class FirestoreSyncService {
                 status: 'in_stock',
                 soldInvoiceId: null,
                 soldAt: null,
-                updatedAt: new Date().toISOString(),
+                updatedAt: nowIso,
+              }), { merge: true });
+            }
+          }
+        } else if (params.quarantineDefectiveItems) {
+          // Route defective refunded items directly into Damage Quarantine atomically (never into sellable POS stock)
+          const nowIso = new Date().toISOString();
+          const year = new Date().getFullYear();
+          let seqCounter = StorageService.getDamageLogs().length + 1;
+
+          for (const pid of distinctProdIds) {
+            const pEntry = prodSnaps.get(pid);
+            const linesForProd = refundItemsList.filter(r => r.productId === pid);
+            const qtyQuarantined = linesForProd.reduce((s, r) => s + r.quantity, 0);
+            const returnedImeis = linesForProd.flatMap(r => [r.imei, r.imei2]).filter(Boolean) as string[];
+
+            if (pEntry?.data) {
+              const liveProd = pEntry.data;
+              const nextQuarantinedStock = (Number(liveProd.quarantinedStock) || 0) + qtyQuarantined;
+              const nextQuarantinedImeis = Array.from(
+                new Set([...(liveProd.quarantinedImeis || []), ...returnedImeis])
+              );
+
+              transaction.update(pEntry.ref, sanitizeForFirestore({
+                quarantinedStock: nextQuarantinedStock,
+                ...(nextQuarantinedImeis.length > 0 ? { quarantinedImeis: nextQuarantinedImeis } : {}),
+                updatedAt: nowIso,
+                lastModifiedAt: nowIso,
+              }));
+
+              committedProductUpdates.set(pid, {
+                ...liveProd,
+                id: pid,
+                quarantinedStock: nextQuarantinedStock,
+                ...(nextQuarantinedImeis.length > 0 ? { quarantinedImeis: nextQuarantinedImeis } : {}),
+              });
+
+              for (const line of linesForProd) {
+                const dmgId = `dmg-ref-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+                const unitCost = line.unitCost || liveProd.costPrice || 0;
+                const dmgLog: DamageLog = {
+                  id: dmgId,
+                  logNumber: `DMG-${year}-${String(seqCounter++).padStart(4, '0')}`,
+                  productId: pid,
+                  productName: liveProd.name || line.name,
+                  brand: liveProd.brand || '',
+                  category: liveProd.category,
+                  subCategory: liveProd.subCategory,
+                  sku: liveProd.sku || '',
+                  barcode: liveProd.barcode || '',
+                  serialOrImei: line.imei,
+                  imei2: line.imei2,
+                  costImpact: Math.round(unitCost * line.quantity),
+                  originalSellingPrice: Math.round((line.unitPrice || liveProd.sellingPrice || 0) * line.quantity),
+                  quarantinedQuantity: line.quantity,
+                  locationId: saleLocId,
+                  status: 'Quarantined',
+                  phase: 'quarantine',
+                  damageReason: 'Customer return defect',
+                  reportedAt: nowIso,
+                  reportedBy: params.staffName || 'Cashier',
+                  quarantineNotes: `Auto-quarantined from Sales Refund #${liveSale.invoiceNumber}. Reason: ${params.reason}${params.notes ? ` — ${params.notes}` : ''}`,
+                  isCustomerReturn: true,
+                  customerId: liveSale.customerId,
+                  customerName: liveSale.customerName,
+                  customerPhone: liveSale.customerPhone,
+                  originalInvoiceNumber: liveSale.invoiceNumber,
+                  sourceRefundSaleId: liveSale.id,
+                };
+                transaction.set(doc(db, 'damageLogs', dmgId), sanitizeForFirestore(dmgLog));
+                committedDamageLogs.push(dmgLog);
+              }
+            }
+
+            for (const imei of returnedImeis) {
+              const devRef = doc(db, 'device_units', imei);
+              transaction.set(devRef, sanitizeForFirestore({
+                imei,
+                productId: pid,
+                currentLocationId: saleLocId,
+                status: 'quarantined',
+                updatedAt: nowIso,
               }), { merge: true });
             }
           }
@@ -2849,6 +3133,15 @@ export class FirestoreSyncService {
       if (committedDrawerUpdate) {
         StorageService.saveCashDrawer(committedDrawerUpdate, false);
       }
+      if (committedDamageLogs.length > 0) {
+        const existingLogs = StorageService.getDamageLogs();
+        const existingIds = new Set(existingLogs.map(l => l.id));
+        const merged = [
+          ...committedDamageLogs.filter(l => !existingIds.has(l.id)),
+          ...existingLogs,
+        ];
+        StorageService.saveDamageLogs(merged, false);
+      }
 
       this.updateStatus({ lastSyncedAt: new Date(), error: null });
       return { success: true };
@@ -2858,6 +3151,193 @@ export class FirestoreSyncService {
         success: false,
         error: err.message || 'Refund transaction failed due to a cloud validation conflict.',
       };
+    }
+  }
+
+  /**
+   * Executes Cloud-First atomic Damage Quarantine / RMA / Write-Off / B-Stock / Customer Return mutation.
+   * Explicitly writes inventory & IMEI fields (stock, quarantinedStock, imeiList, imeiPairs, quarantinedImeis)
+   * inside a Firestore runTransaction so R5 generic catalog stripping never wipes quarantine/RMA stock changes.
+   */
+  public async executeAtomicDamageMutation(params: {
+    product?: Product;
+    bStockProduct?: Product;
+    branchDeltas?: Array<{ productId: string; locationId: string; delta: number; fallbackStock?: number }>;
+    deviceUnitUpdates?: Array<{
+      imei: string;
+      productId: string;
+      productName: string;
+      locationId: string;
+      status: 'in_stock' | 'quarantined' | 'pending_rma' | 'written_off' | 'sold' | 'rma_replaced' | 'rma_refunded';
+      soldInvoiceId?: string | null;
+    }>;
+    damageLog: DamageLog;
+    expenseRecord?: ExpenseRecord;
+    stockAdjustment?: StockAdjustment;
+    auditSummary?: string;
+    staffName?: string;
+  }): Promise<{ success: boolean; error?: string }> {
+    if (!FirebaseAuthService.isAuthenticated() || typeof navigator === 'undefined' || !navigator.onLine) {
+      return { success: true };
+    }
+
+    try {
+      const nowIso = new Date().toISOString();
+      await runTransaction(db, async (transaction) => {
+        // 1. Read all affected product & branch_inventory docs first (Firestore transaction rule: all reads before writes)
+        const mainProdRef = params.product?.id ? doc(db, 'products', params.product.id) : null;
+        const mainProdSnap = mainProdRef ? await transaction.get(mainProdRef) : null;
+
+        const branchReads = new Map<string, { ref: any; snap: any; req: { productId: string; locationId: string; delta: number; fallbackStock?: number } }>();
+        for (const bd of params.branchDeltas || []) {
+          if (!bd.productId || !bd.locationId || bd.delta === 0) continue;
+          const key = `${bd.productId}_${bd.locationId}`;
+          if (!branchReads.has(key)) {
+            const bRef = doc(db, 'branch_inventory', key);
+            const bSnap = await transaction.get(bRef);
+            branchReads.set(key, { ref: bRef, snap: bSnap, req: { ...bd } });
+          } else {
+            const prev = branchReads.get(key)!;
+            prev.req.delta += bd.delta;
+          }
+        }
+
+        // 2. Write main product inventory & IMEI fields atomically (bypasses R5 generic catalog strip)
+        if (mainProdRef && params.product) {
+          const p = params.product;
+          const productPayload = sanitizeForFirestore({
+            stock: Math.max(0, Number(p.stock) || 0),
+            quarantinedStock: Math.max(0, Number(p.quarantinedStock) || 0),
+            imeiList: Array.isArray(p.imeiList) ? p.imeiList : [],
+            imeiPairs: Array.isArray(p.imeiPairs) ? p.imeiPairs : [],
+            quarantinedImeis: Array.isArray(p.quarantinedImeis) ? p.quarantinedImeis : [],
+            itemStatus: p.itemStatus || (p.stock > 0 ? 'Available' : 'Quarantined'),
+            ...(p.isBStock !== undefined ? { isBStock: p.isBStock } : {}),
+            ...(p.bStockDiscountedPrice !== undefined ? { bStockDiscountedPrice: p.bStockDiscountedPrice } : {}),
+            ...(p.isBStock ? { sellingPrice: p.sellingPrice, condition: p.condition } : {}),
+            updatedAt: nowIso,
+            lastModifiedAt: nowIso,
+            syncedAt: nowIso,
+          });
+          if (mainProdSnap?.exists()) {
+            transaction.update(mainProdRef, productPayload);
+          } else {
+            transaction.set(mainProdRef, sanitizeForFirestore({ ...p, ...productPayload, archived: false }), { merge: true });
+          }
+        }
+
+        // 3. Create dedicated split B-Stock SKU product if created
+        if (params.bStockProduct?.id) {
+          const bProdRef = doc(db, 'products', params.bStockProduct.id);
+          transaction.set(
+            bProdRef,
+            sanitizeForFirestore({
+              ...params.bStockProduct,
+              archived: false,
+              updatedAt: nowIso,
+              syncedAt: nowIso,
+            }),
+            { merge: true }
+          );
+        }
+
+        // 4. Write branch_inventory deltas atomically
+        for (const [key, entry] of branchReads.entries()) {
+          const liveB = entry.snap.exists() ? (entry.snap.data() as BranchInventory) : undefined;
+          const curOnHand = liveB?.onHandStock ?? entry.req.fallbackStock ?? 0;
+          const curReserved = liveB?.reservedStock ?? 0;
+          const nextOnHand = Math.max(0, curOnHand + entry.req.delta);
+          transaction.set(
+            entry.ref,
+            sanitizeForFirestore({
+              id: key,
+              productId: entry.req.productId,
+              locationId: entry.req.locationId,
+              onHandStock: nextOnHand,
+              reservedStock: curReserved,
+              availableStock: Math.max(0, nextOnHand - curReserved),
+              updatedAt: nowIso,
+            }),
+            { merge: true }
+          );
+        }
+
+        // 5. Write device_units status updates
+        for (const du of params.deviceUnitUpdates || []) {
+          const cleanImei = String(du.imei || '').trim();
+          if (!cleanImei) continue;
+          transaction.set(
+            doc(db, 'device_units', cleanImei),
+            sanitizeForFirestore({
+              imei: cleanImei,
+              productId: du.productId,
+              productName: du.productName,
+              currentLocationId: du.locationId,
+              status: du.status,
+              ...(du.soldInvoiceId !== undefined ? { soldInvoiceId: du.soldInvoiceId } : {}),
+              updatedAt: nowIso,
+            }),
+            { merge: true }
+          );
+        }
+
+        // 6. Write DamageLog document
+        if (params.damageLog?.id) {
+          transaction.set(
+            doc(db, 'damageLogs', params.damageLog.id),
+            sanitizeForFirestore({ ...params.damageLog, syncedAt: nowIso }),
+            { merge: true }
+          );
+        }
+
+        // 7. Write Scrap Expense record if Write-Off
+        if (params.expenseRecord?.id) {
+          transaction.set(
+            doc(db, 'expenses', params.expenseRecord.id),
+            sanitizeForFirestore({ ...params.expenseRecord, syncedAt: nowIso }),
+            { merge: true }
+          );
+        }
+
+        // 8. Write StockAdjustment if present
+        if (params.stockAdjustment?.id) {
+          transaction.set(
+            doc(db, 'stockAdjustments', params.stockAdjustment.id),
+            sanitizeForFirestore({ ...params.stockAdjustment, syncedAt: nowIso }),
+            { merge: true }
+          );
+        }
+
+        // 9. Append-only Audit Log
+        if (params.auditSummary) {
+          const auditId = `audit-dmg-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+          transaction.set(
+            doc(db, 'auditLogs', auditId),
+            sanitizeForFirestore({
+              id: auditId,
+              timestamp: nowIso,
+              staffId: params.staffName || 'manager',
+              staffName: params.staffName || 'Manager',
+              staffRole: 'Manager',
+              actionType: params.damageLog.phase === 'quarantine' ? 'DAMAGE_QUARANTINED' : 'DAMAGE_RESOLVED',
+              category: 'inventory',
+              severity: params.damageLog.status === 'Written-Off' ? 'danger' : 'warning',
+              summary: params.auditSummary,
+              details: {
+                targetId: params.damageLog.id,
+                targetName: params.damageLog.productName,
+                amount: params.damageLog.costImpact,
+              },
+            })
+          );
+        }
+      });
+
+      this.updateStatus({ lastSyncedAt: new Date(), error: null });
+      return { success: true };
+    } catch (err: any) {
+      console.error('[FirestoreSync] executeAtomicDamageMutation failed:', err);
+      return { success: false, error: err?.message || 'Failed to sync damage quarantine changes to cloud.' };
     }
   }
 
@@ -3188,6 +3668,7 @@ export class FirestoreSyncService {
 
     try {
       const committedBranches: BranchInventory[] = [];
+      const committedProducts: Product[] = [];
       let committedTransfer: StockTransfer | undefined;
 
       await runTransaction(db, async (transaction) => {
@@ -3273,6 +3754,7 @@ export class FirestoreSyncService {
           group: { productId: string; productName: string; totalRequestedQty: number; totalDispatchedQty: number; imeis: string[] };
           branchRef: any;
           branchSnap: any;
+          prodRef: any;
           prodSnap: any;
         }> = [];
         for (const group of groups) {
@@ -3282,7 +3764,7 @@ export class FirestoreSyncService {
             transaction.get(branchRef),
             transaction.get(prodRef),
           ]);
-          branchReads.push({ group, branchRef, branchSnap, prodSnap });
+          branchReads.push({ group, branchRef, branchSnap, prodRef, prodSnap });
         }
 
         const deviceReads = new Map<string, { ref: any; snap: any; productId: string }>();
@@ -3319,9 +3801,11 @@ export class FirestoreSyncService {
         }
 
         committedBranches.length = 0;
+        committedProducts.length = 0;
         const branchWrites: Array<{ ref: any; payload: BranchInventory }> = [];
+        const productPairWrites: Array<{ prodRef: any; imeiPairs: ImeiPair[] }> = [];
 
-        for (const { group, branchRef, branchSnap, prodSnap } of branchReads) {
+        for (const { group, branchRef, branchSnap, prodRef, prodSnap } of branchReads) {
           const bData = branchSnap.exists() ? (branchSnap.data() as BranchInventory) : undefined;
           const pData = prodSnap.exists() ? (prodSnap.data() as Product) : undefined;
 
@@ -3336,6 +3820,52 @@ export class FirestoreSyncService {
             throw new Error(
               `Dispatch Conflict: "${group.productName}" only has ${currentOnHand} on-hand unit(s) at ${liveTransfer.fromLocationName}, cannot dispatch ${group.totalDispatchedQty}.`
             );
+          }
+
+          // Validate & lock dispatched IMEIs on products/{id}.imeiPairs so POS & other dispatches cannot pick them
+          if (group.imeis.length > 0 && pData && Array.isArray(pData.imeiPairs) && pData.imeiPairs.length > 0) {
+            const dispSet = new Set(group.imeis.map(im => String(im).trim()));
+            for (const pair of pData.imeiPairs) {
+              const matchesDisp =
+                dispSet.has(String(pair?.imei1 || '').trim()) ||
+                (pair?.imei2 && dispSet.has(String(pair.imei2).trim()));
+              if (!matchesDisp) continue;
+              if (
+                pair.status === 'In Transit' ||
+                pair.status === 'Quarantined' ||
+                pair.status === 'Pending RMA' ||
+                pair.status === 'Written-Off' ||
+                pair.status === 'Sold'
+              ) {
+                throw new Error(
+                  `Cannot dispatch IMEI "${pair.imei1}": unit is currently "${pair.status}" in catalog.`
+                );
+              }
+              if (pair.locationId && pair.locationId !== liveTransfer.fromLocationId) {
+                throw new Error(
+                  `Cannot dispatch IMEI "${pair.imei1}" from ${liveTransfer.fromLocationName}: it is currently assigned to ${pair.locationName || pair.locationId}.`
+                );
+              }
+            }
+
+            const nextImeiPairs: ImeiPair[] = pData.imeiPairs.map(pair => {
+              const matchesDisp =
+                dispSet.has(String(pair?.imei1 || '').trim()) ||
+                (pair?.imei2 && dispSet.has(String(pair.imei2).trim()));
+              return matchesDisp
+                ? {
+                    ...pair,
+                    status: 'In Transit' as const,
+                    activeTransferId: liveTransfer.id,
+                  }
+                : pair;
+            });
+            productPairWrites.push({ prodRef, imeiPairs: nextImeiPairs });
+            committedProducts.push({
+              ...pData,
+              imeiPairs: nextImeiPairs,
+              updatedAt: nowIso,
+            });
           }
 
           const newOnHand = currentOnHand - group.totalDispatchedQty;
@@ -3370,6 +3900,17 @@ export class FirestoreSyncService {
         // PHASE 3: ALL WRITES
         for (const bw of branchWrites) {
           transaction.set(bw.ref, sanitizeForFirestore(bw.payload), { merge: true });
+        }
+
+        for (const pw of productPairWrites) {
+          transaction.update(
+            pw.prodRef,
+            sanitizeForFirestore({
+              imeiPairs: pw.imeiPairs,
+              updatedAt: nowIso,
+              syncedAt: nowIso,
+            })
+          );
         }
 
         for (const [imei, { ref, productId }] of deviceReads.entries()) {
@@ -3424,6 +3965,14 @@ export class FirestoreSyncService {
       // PHASE 4: MIRROR COMMITTED STATE LOCALLY (triggerSync = false)
       for (const b of committedBranches) {
         StorageService.saveBranchInventory(b, false);
+      }
+      if (committedProducts.length > 0) {
+        const localProds = [...StorageService.getProducts()];
+        for (const cp of committedProducts) {
+          const idx = localProds.findIndex(p => p.id === cp.id);
+          if (idx >= 0) localProds[idx] = cp;
+        }
+        StorageService.saveProducts(localProds, false);
       }
       if (committedTransfer) {
         StorageService.saveStockTransfer(committedTransfer, false);
@@ -3643,24 +4192,37 @@ export class FirestoreSyncService {
           branchWrites.push({ ref: branchRef, payload: nextBranch });
           committedBranches.push(nextBranch);
 
+          const receivedSet = new Set(group.receivedImeis.map(im => String(im).trim()));
+          const missingSet = new Set(group.missingImeis.map(im => String(im).trim()));
+
           if (group.totalDiscrepancyQty > 0) {
             const discQty = group.totalDiscrepancyQty;
             if (pData) {
               const liveStock = Number(pData.stock) || 0;
               const deductStockQty = Math.min(liveStock, discQty);
               const nextQuarantinedStock = (Number(pData.quarantinedStock) || 0) + discQty;
-              const missingSet = new Set(group.missingImeis);
               const nextImeiList = (pData.imeiList || []).filter(im => !missingSet.has(String(im).trim()));
               const qImeiSet = new Set<string>(pData.quarantinedImeis || []);
               group.missingImeis.forEach(im => qImeiSet.add(im));
               const nextQuarantinedImeis = Array.from(qImeiSet);
               const nextImeiPairs = Array.isArray(pData.imeiPairs)
-                ? pData.imeiPairs.map(pair =>
-                    missingSet.has(String(pair?.imei1 || '').trim()) ||
-                    (pair?.imei2 && missingSet.has(String(pair.imei2).trim()))
-                      ? { ...pair, status: 'Quarantined' as const }
-                      : pair
-                  )
+                ? pData.imeiPairs.map(pair => {
+                    const im1 = String(pair?.imei1 || '').trim();
+                    const im2 = pair?.imei2 ? String(pair.imei2).trim() : '';
+                    if (missingSet.has(im1) || (im2 && missingSet.has(im2))) {
+                      return { ...pair, status: 'Quarantined' as const, activeTransferId: undefined };
+                    }
+                    if (receivedSet.has(im1) || (im2 && receivedSet.has(im2))) {
+                      return {
+                        ...pair,
+                        status: 'In Stock' as const,
+                        locationId: liveTransfer.toLocationId,
+                        locationName: liveTransfer.toLocationName,
+                        activeTransferId: undefined,
+                      };
+                    }
+                    return pair;
+                  })
                 : pData.imeiPairs;
 
               const qPayload: Record<string, any> = {
@@ -3710,6 +4272,40 @@ export class FirestoreSyncService {
               quarantineNotes: `Transit shrinkage: ${discQty} unit(s) missing on receipt for ${liveTransfer.transferNumber}. Note: ${discrepancyReason || 'Discrepancy reported on delivery arrival'}`,
             };
             committedDamageLogs.push(dmgLog);
+          } else if (pData && receivedSet.size > 0 && Array.isArray(pData.imeiPairs) && pData.imeiPairs.length > 0) {
+            // Relocate verified received IMEI pairs to the destination branch and release 'In Transit' lock
+            const nextImeiPairs = pData.imeiPairs.map(pair => {
+              const im1 = String(pair?.imei1 || '').trim();
+              const im2 = pair?.imei2 ? String(pair.imei2).trim() : '';
+              if (receivedSet.has(im1) || (im2 && receivedSet.has(im2))) {
+                return {
+                  ...pair,
+                  status: 'In Stock' as const,
+                  locationId: liveTransfer.toLocationId,
+                  locationName: liveTransfer.toLocationName,
+                  activeTransferId: undefined,
+                };
+              }
+              return pair;
+            });
+
+            const relocatePayload: Record<string, any> = {
+              imeiPairs: nextImeiPairs,
+              updatedAt: nowIso,
+              syncedAt: nowIso,
+            };
+
+            productQuarantineWrites.push({
+              prodRef,
+              deductStockQty: 0,
+              payload: relocatePayload,
+            });
+
+            committedProducts.push({
+              ...pData,
+              imeiPairs: nextImeiPairs,
+              updatedAt: nowIso,
+            });
           }
         }
 
@@ -4239,7 +4835,25 @@ export class FirestoreSyncService {
           }
           seenImeisInPo.add(clean1);
           itemImeis.add(clean1);
-          const cleanPair: ImeiPair = { ...pair, imei1: clean1, imei2: clean2 };
+          const pairUnitCost =
+            item.isFoc && (item.focType === 'supplier_bonus' || item.focType === 'shop_funded_expensed')
+              ? 0
+              : Math.max(0, Math.round(Number(pair.costPrice ?? item.unitCost) || 0));
+          const pairSellingPrice = Math.max(
+            0,
+            Math.round(Number(pair.sellingPrice ?? item.sellingPrice) || 0)
+          );
+          const cleanPair: ImeiPair = {
+            ...pair,
+            imei1: clean1,
+            imei2: clean2,
+            costPrice: pairUnitCost,
+            ...(pairSellingPrice > 0 ? { sellingPrice: pairSellingPrice } : {}),
+            receivedDate: workingPurchase.receivedAt || workingPurchase.date || nowIso,
+            status: pair.status || 'In Stock',
+            locationId: pair.locationId || receivingLocId,
+            locationName: pair.locationName || receivingLocName,
+          };
           group.incomingImeiPairs.push(cleanPair);
           group.imeiPairMap.set(clean1, cleanPair);
 
@@ -4435,13 +5049,20 @@ export class FirestoreSyncService {
               const oldCost = runningCost;
               const oldSelling = runningSelling;
               const itemQty = Math.max(0, Number(item.quantity) || 0);
+              const incomingUnitCost =
+                item.isFoc && (item.focType === 'supplier_bonus' || item.focType === 'shop_funded_expensed' || item.unitCost === 0)
+                  ? 0
+                  : Math.max(0, Number(item.unitCost) || 0);
 
-              if (item.isFoc && (item.focType === 'supplier_bonus' || item.unitCost === 0)) {
-                if (runningStock > 0 && oldCost > 0) {
-                  runningCost = Math.round((runningStock * oldCost + itemQty * 0) / (runningStock + itemQty));
+              if (itemQty > 0) {
+                if (runningStock > 0 && oldCost >= 0) {
+                  // Moving Weighted Average Cost (AVCO) across existing on-hand stock and newly received stock
+                  runningCost = Math.round(
+                    (runningStock * oldCost + itemQty * incomingUnitCost) / (runningStock + itemQty)
+                  );
+                } else {
+                  runningCost = Math.round(incomingUnitCost);
                 }
-              } else if (item.unitCost > 0) {
-                runningCost = item.unitCost;
               }
 
               if (item.sellingPrice > 0) {
@@ -4562,12 +5183,18 @@ export class FirestoreSyncService {
 
             for (const item of group.items) {
               const itemQty = Math.max(0, Number(item.quantity) || 0);
-              if (item.isFoc && (item.focType === 'supplier_bonus' || item.unitCost === 0)) {
-                if (runningStock > 0 && runningCost > 0) {
-                  runningCost = Math.round((runningStock * runningCost) / (runningStock + itemQty));
+              const incomingUnitCost =
+                item.isFoc && (item.focType === 'supplier_bonus' || item.focType === 'shop_funded_expensed' || item.unitCost === 0)
+                  ? 0
+                  : Math.max(0, Number(item.unitCost) || 0);
+              if (itemQty > 0) {
+                if (runningStock > 0) {
+                  runningCost = Math.round(
+                    (runningStock * runningCost + itemQty * incomingUnitCost) / (runningStock + itemQty)
+                  );
+                } else {
+                  runningCost = Math.round(incomingUnitCost);
                 }
-              } else if (item.unitCost > 0) {
-                runningCost = item.unitCost;
               }
               if (item.sellingPrice > 0) {
                 runningSelling = item.sellingPrice;
@@ -4697,6 +5324,8 @@ export class FirestoreSyncService {
                 productName: committed?.name || group.items[0]?.name || '',
                 brand: committed?.brand || group.items[0]?.brand || '',
                 category: committed?.category || group.items[0]?.category || '',
+                costPrice: pair?.costPrice ?? committed?.costPrice ?? group.items[0]?.unitCost ?? 0,
+                sellingPrice: pair?.sellingPrice ?? committed?.sellingPrice ?? group.items[0]?.sellingPrice ?? 0,
                 currentLocationId: receivingLocId,
                 locationId: receivingLocId,
                 locationName: receivingLocName,
@@ -5252,6 +5881,45 @@ export class FirestoreSyncService {
             `tx-po-rev-${purchaseId}-${Date.now()}`,
             'expense'
           );
+        }
+
+        // Remove any auto-generated delivery expense linked to this rolled-back purchase receipt
+        const currentExpenses = StorageService.getExpenses();
+        const filteredExpenses = currentExpenses.filter(
+          e => e.purchaseId !== purchaseId && e.id !== `exp-deliv-${purchaseId}`
+        );
+        if (filteredExpenses.length !== currentExpenses.length) {
+          StorageService.saveExpenses(filteredExpenses, false);
+          this.deleteExpense(`exp-deliv-${purchaseId}`).catch(() => {});
+        }
+
+        // Revert any Pre-Orders that were allocated to this purchase order back to 'Pending'
+        const currentPreOrders = StorageService.getPreOrders();
+        const revertedPreOrders: PreOrder[] = [];
+        const updatedPreOrders = currentPreOrders.map(po => {
+          const isLinkedToPo =
+            po.allocatedPurchaseOrderId === purchaseId ||
+            (po.allocatedImei && allPoImeis.has(String(po.allocatedImei).trim()));
+          if (isLinkedToPo && po.status === 'Stock Arrived') {
+            const revertedOrder: PreOrder = {
+              ...po,
+              status: 'Pending',
+              allocatedImei: undefined,
+              allocatedImei2: undefined,
+              allocatedCostPrice: undefined,
+              allocatedPurchaseOrderId: undefined,
+              allocatedPurchaseOrderNumber: undefined,
+              allocatedAt: undefined,
+              allocatedBy: undefined,
+            };
+            revertedPreOrders.push(revertedOrder);
+            return revertedOrder;
+          }
+          return po;
+        });
+        if (revertedPreOrders.length > 0) {
+          StorageService.savePreOrders(updatedPreOrders, false);
+          this.syncPreOrders(revertedPreOrders).catch(() => {});
         }
       }
 
@@ -6709,6 +7377,16 @@ export class FirestoreSyncService {
     await this.batchWriteCollection('customers', customers, c => c.id);
   }
 
+  public async deleteCustomer(id: string): Promise<void> {
+    if (!id) return;
+    try {
+      await deleteDoc(doc(db, 'customers', id));
+      this.updateStatus({ lastSyncedAt: new Date(), error: null });
+    } catch (err: any) {
+      console.warn('[FirestoreSync] Error deleting customer:', err?.message || err);
+    }
+  }
+
   public async syncExpense(expense: ExpenseRecord): Promise<void> {
     if (!expense?.id) return;
     try {
@@ -6917,6 +7595,16 @@ export class FirestoreSyncService {
 
   public async syncSuppliers(suppliers: Supplier[]): Promise<void> {
     await this.batchWriteCollection('suppliers', suppliers, s => s.id);
+  }
+
+  public async deleteSupplier(id: string): Promise<void> {
+    if (!id) return;
+    try {
+      await deleteDoc(doc(db, 'suppliers', id));
+      this.updateStatus({ lastSyncedAt: new Date(), error: null });
+    } catch (err: any) {
+      console.warn('[FirestoreSync] Error deleting supplier:', err?.message || err);
+    }
   }
 
   /**
@@ -7315,7 +8003,7 @@ export class FirestoreSyncService {
       id: string;
       timestamp: string;
       type: 'in' | 'out';
-      entryType: 'manual' | 'sale' | 'expense' | 'refund';
+      entryType: 'manual' | 'sale' | 'expense' | 'refund' | 'credit_repayment';
       description: string;
       amount: number;
       cashierId: string;
@@ -7459,6 +8147,301 @@ export class FirestoreSyncService {
     }
   }
 
+  public async syncOpenedCashDrawerShift(shift: CashDrawerRecord): Promise<void> {
+    if (!shift?.id) return;
+    try {
+      const nowIso = new Date().toISOString();
+      const drawerRef = doc(db, 'cashDrawer', 'current');
+      const shiftDocRef = doc(db, 'cashDrawerShifts', shift.id);
+      const payload = sanitizeForFirestore({
+        ...shift,
+        status: 'open',
+        syncedAt: nowIso,
+        lastSyncedAt: nowIso,
+      });
+
+      await runTransaction(db, async (tx) => {
+        const currentSnap = await tx.get(drawerRef);
+        if (currentSnap.exists()) {
+          const liveCurrent = currentSnap.data() as CashDrawerRecord;
+          // If an unarchived previous shift existed in cloud, preserve it inside cashDrawerShifts
+          if (liveCurrent.id && liveCurrent.id !== shift.id) {
+            tx.set(doc(db, 'cashDrawerShifts', liveCurrent.id), sanitizeForFirestore({
+              ...liveCurrent,
+              status: 'closed',
+              closedAt: liveCurrent.closedAt || nowIso,
+              lastSyncedAt: nowIso,
+            }), { merge: true });
+          }
+        }
+        tx.set(drawerRef, payload);
+        tx.set(shiftDocRef, payload, { merge: true });
+      });
+
+      this.updateStatus({ lastSyncedAt: new Date(), error: null });
+    } catch (err: any) {
+      console.warn('[FirestoreSync] Error syncing newly opened cash drawer shift:', err?.message || err);
+    }
+  }
+
+  /**
+   * Atomically records a Credit Sale debt repayment across creditSales, customers, cashDrawer/cashDrawerShifts, and auditLogs.
+   */
+  public async syncCreditRepayment(params: {
+    repayment: CreditRepaymentRecord;
+    creditSale: CreditSaleRecord;
+    customer?: Customer;
+    cashDrawerShiftId?: string;
+    cashTxEntry?: {
+      id: string;
+      timestamp: string;
+      type: 'in';
+      entryType: 'credit_repayment';
+      description: string;
+      amount: number;
+      cashierId: string;
+      terminalId: string;
+    };
+  }): Promise<{ success: boolean; error?: string }> {
+    const { repayment, creditSale, cashDrawerShiftId, cashTxEntry } = params;
+    if (!repayment?.id || !repayment?.creditSaleId) {
+      return { success: false, error: 'Missing repayment identifier.' };
+    }
+    try {
+      const nowIso = new Date().toISOString();
+      let committedCredit: CreditSaleRecord | null = null;
+      let committedCustomer: Customer | null = null;
+
+      await runTransaction(db, async (tx) => {
+        // Phase 1: Reads
+        const creditRef = doc(db, 'creditSales', repayment.creditSaleId);
+        const creditSnap = await tx.get(creditRef);
+
+        const custId = creditSale.customerId || repayment.customerId;
+        const custRef = custId ? doc(db, 'customers', custId) : null;
+        const custSnap = custRef ? await tx.get(custRef) : null;
+
+        const isCash = repayment.paymentMethod === 'cash' && cashTxEntry && cashTxEntry.amount > 0;
+        const drawerRef = isCash ? doc(db, 'cashDrawer', 'current') : null;
+        const drawerSnap = drawerRef ? await tx.get(drawerRef) : null;
+        const liveDrawer = drawerSnap && drawerSnap.exists() ? (drawerSnap.data() as CashDrawerRecord) : undefined;
+        const activeShiftId = liveDrawer?.id || cashDrawerShiftId || `shift-${nowIso.slice(0, 10)}`;
+        const shiftEntryRef = isCash && cashTxEntry
+          ? doc(db, 'cashDrawerShifts', activeShiftId, 'entries', cashTxEntry.id)
+          : null;
+        const shiftEntrySnap = shiftEntryRef ? await tx.get(shiftEntryRef) : null;
+
+        // Phase 2: Validate against authoritative cloud credit record
+        const baseCredit: CreditSaleRecord = creditSnap.exists()
+          ? (creditSnap.data() as CreditSaleRecord)
+          : { ...creditSale, repayments: [], remainingBalance: creditSale.remainingBalance + repayment.amount, totalPaid: Math.max(0, (creditSale.totalPaid || 0) - repayment.amount) };
+
+        const existingRepayments = Array.isArray(baseCredit.repayments) ? baseCredit.repayments : [];
+        if (
+          existingRepayments.some(
+            r => r.id === repayment.id || (repayment.receiptVoucherNumber && r.receiptVoucherNumber === repayment.receiptVoucherNumber)
+          )
+        ) {
+          committedCredit = baseCredit;
+          return; // Idempotent exit
+        }
+
+        if (baseCredit.status === 'cancelled' || baseCredit.status === 'bad_debt') {
+          throw new Error(`Contract #${baseCredit.creditNumber} is ${baseCredit.status.replace(/_/g, ' ')}.`);
+        }
+
+        const livePrevBalance = Math.round(Number(baseCredit.remainingBalance) || 0);
+        if (livePrevBalance <= 0 || baseCredit.status === 'paid') {
+          throw new Error(`Contract #${baseCredit.creditNumber} is already settled.`);
+        }
+
+        const repayAmt = Math.min(Math.round(Number(repayment.amount) || 0), livePrevBalance);
+        if (repayAmt <= 0) {
+          throw new Error('Repayment amount must be greater than 0.');
+        }
+
+        const newRemaining = livePrevBalance - repayAmt;
+        const newTotalPaid = Math.round((baseCredit.totalPaid || 0) + repayAmt);
+        const updatedRepayment: CreditRepaymentRecord = {
+          ...repayment,
+          amount: repayAmt,
+          previousBalance: livePrevBalance,
+          newBalance: newRemaining,
+          recordedInCashDrawer: repayment.paymentMethod === 'cash',
+        };
+
+        let updatedInstallments = baseCredit.installments;
+        if (Array.isArray(baseCredit.installments) && baseCredit.installments.length > 0) {
+          let remainingToAllocate = repayAmt;
+          updatedInstallments = baseCredit.installments.map(inst => {
+            if (remainingToAllocate <= 0) return inst;
+            const unpaidOnInst = Math.max(0, inst.amountDue - (inst.amountPaid || 0));
+            if (unpaidOnInst <= 0) return inst;
+            const payForThis = Math.min(unpaidOnInst, remainingToAllocate);
+            remainingToAllocate -= payForThis;
+            const updatedPaid = (inst.amountPaid || 0) + payForThis;
+            const isSettled = updatedPaid >= inst.amountDue;
+            return {
+              ...inst,
+              amountPaid: updatedPaid,
+              status: isSettled ? 'paid' : (inst.status === 'overdue' ? 'overdue' : 'partially_paid'),
+              paidDate: isSettled ? nowIso : inst.paidDate,
+              paidAmount: updatedPaid,
+            };
+          });
+        }
+
+        const nextStatus: CreditSaleRecord['status'] = newRemaining <= 0 ? 'paid' : 'partially_paid';
+        committedCredit = {
+          ...baseCredit,
+          repayments: [updatedRepayment, ...existingRepayments],
+          remainingBalance: newRemaining,
+          totalPaid: newTotalPaid,
+          installments: updatedInstallments || [],
+          status: nextStatus,
+          ...(newRemaining <= 0 ? { settledAt: nowIso } : {}),
+        };
+
+        // Phase 3: Atomic writes
+        tx.set(creditRef, sanitizeForFirestore({
+          ...committedCredit,
+          syncedAt: nowIso,
+        }), { merge: true });
+
+        if (custRef && custSnap && custSnap.exists()) {
+          const liveCust = custSnap.data() as Customer;
+          const nextBal = Math.max(0, Math.round(Number(liveCust.outstandingCreditBalance || 0) - repayAmt));
+          let nextCreditStatus = liveCust.creditStatus;
+          if (nextCreditStatus !== 'blocked') {
+            if (liveCust.creditLimit && nextBal >= liveCust.creditLimit) {
+              nextCreditStatus = 'warning';
+            } else if (nextBal === 0) {
+              nextCreditStatus = 'allowed';
+            }
+          }
+          tx.update(custRef, sanitizeForFirestore({
+            outstandingCreditBalance: nextBal,
+            ...(nextCreditStatus ? { creditStatus: nextCreditStatus } : {}),
+            updatedAt: nowIso,
+          }));
+          committedCustomer = {
+            ...liveCust,
+            outstandingCreditBalance: nextBal,
+            ...(nextCreditStatus ? { creditStatus: nextCreditStatus } : {}),
+          };
+        }
+
+        if (isCash && drawerRef && shiftEntryRef && cashTxEntry && !shiftEntrySnap?.exists()) {
+          const activeLocId = StorageService.getActiveLocationId();
+          const manualItem = {
+            reason: cashTxEntry.description,
+            amount: repayAmt,
+            time: cashTxEntry.timestamp || nowIso,
+            entryType: 'credit_repayment' as const,
+            cashierId: cashTxEntry.cashierId,
+            terminalId: cashTxEntry.terminalId,
+          };
+          tx.set(shiftEntryRef, sanitizeForFirestore({
+            ...cashTxEntry,
+            amount: repayAmt,
+            shiftId: activeShiftId,
+            locationId: activeLocId,
+            updatedAt: nowIso,
+          }));
+          if (liveDrawer) {
+            tx.update(drawerRef, {
+              expectedInDrawer: increment(repayAmt),
+              totalCashIn: increment(repayAmt),
+              cashInManual: arrayUnion(sanitizeForFirestore(manualItem)),
+              transactions: arrayUnion(sanitizeForFirestore({ ...cashTxEntry, amount: repayAmt })),
+              lastSyncedAt: nowIso,
+            });
+          } else {
+            const localDrawer = StorageService.getCashDrawer();
+            const openingFloat = Math.round(Number(localDrawer.openingFloat || localDrawer.openingBalance || 0));
+            tx.set(drawerRef, sanitizeForFirestore({
+              id: activeShiftId,
+              date: localDrawer.date || nowIso.slice(0, 10),
+              openedAt: localDrawer.openedAt || nowIso,
+              openedBy: localDrawer.openedBy || cashTxEntry.cashierId || 'Staff',
+              status: 'open',
+              openingFloat,
+              cashSales: 0,
+              cashInManual: [manualItem],
+              cashOutManual: [],
+              totalCashIn: repayAmt,
+              totalCashOut: 0,
+              expectedInDrawer: openingFloat + repayAmt,
+              transactions: [{ ...cashTxEntry, amount: repayAmt }],
+              lastSyncedAt: nowIso,
+            }), { merge: true });
+          }
+        }
+
+        const auditId = `audit-cr-${repayment.id}`;
+        tx.set(doc(db, 'auditLogs', auditId), sanitizeForFirestore({
+          id: auditId,
+          timestamp: nowIso,
+          staffId: repayment.collectedById || repayment.collectedBy || 'cashier',
+          staffName: repayment.collectedBy || 'Cashier',
+          staffRole: 'Cashier',
+          actionType: 'CREDIT_REPAYMENT_COLLECTED',
+          category: 'sales',
+          severity: 'success',
+          summary: `Collected credit repayment #${repayment.receiptVoucherNumber}: ${repayAmt.toLocaleString()} Ks from ${repayment.customerName}`,
+          details: {
+            targetId: repayment.creditSaleId,
+            invoiceNumber: repayment.invoiceNumber,
+            amount: repayAmt,
+            paymentMethod: repayment.paymentMethod,
+          },
+        }));
+      });
+
+      if (committedCredit) {
+        StorageService.saveCreditSale(committedCredit, false);
+      }
+      if (committedCustomer) {
+        StorageService.saveCustomer(committedCustomer, false);
+      }
+      this.updateStatus({ lastSyncedAt: new Date(), error: null });
+      return { success: true };
+    } catch (err: any) {
+      console.warn('[FirestoreSync] Error syncing credit repayment:', err?.message || err);
+      return { success: false, error: err?.message || 'Failed to sync repayment.' };
+    }
+  }
+
+  public async syncCreditSaleStatus(params: {
+    creditSale: CreditSaleRecord;
+    customer?: Customer;
+  }): Promise<void> {
+    const { creditSale, customer } = params;
+    if (!creditSale?.id) return;
+    try {
+      const nowIso = new Date().toISOString();
+      await runTransaction(db, async (tx) => {
+        const creditRef = doc(db, 'creditSales', creditSale.id);
+        tx.set(creditRef, sanitizeForFirestore({
+          ...creditSale,
+          syncedAt: nowIso,
+        }), { merge: true });
+
+        if (customer?.id) {
+          const custRef = doc(db, 'customers', customer.id);
+          tx.set(custRef, sanitizeForFirestore({
+            outstandingCreditBalance: customer.outstandingCreditBalance ?? 0,
+            creditStatus: customer.creditStatus || 'allowed',
+            updatedAt: nowIso,
+          }), { merge: true });
+        }
+      });
+      this.updateStatus({ lastSyncedAt: new Date(), error: null });
+    } catch (err: any) {
+      console.warn('[FirestoreSync] Error syncing credit status:', err?.message || err);
+    }
+  }
+
   public async syncSocialMarketingState(state: any): Promise<void> {
     if (!state) return;
     try {
@@ -7480,45 +8463,131 @@ export class FirestoreSyncService {
   public async syncStockAdjustment(adj: StockAdjustment): Promise<void> {
     try {
       const nowIso = new Date().toISOString();
-      // R5: Always apply stock adjustments via an atomic Firestore transaction using increment(delta)
+      const effectiveLocId = adj.locationId || StorageService.getActiveLocationId();
+      const effectiveLocName = adj.locationName || StorageService.getLocations().find(l => l.id === effectiveLocId)?.name || 'Main Store';
+      const cleanedImeis = Array.from(new Set((adj.imeiList || []).map(im => String(im || '').trim()).filter(Boolean)));
+      const delta = Number(adj.quantityChange || 0);
+      const isReduction =
+        delta < 0 ||
+        adj.type === 'reduce' ||
+        adj.reason === 'damaged' ||
+        adj.reason === 'return_supplier' ||
+        adj.reason === 'sample';
+
+      // R5: Always apply stock adjustments via an atomic Firestore transaction (products + branch_inventory + device_units + stockAdjustments)
       await runTransaction(db, async (tx) => {
         const prodRef = doc(db, 'products', adj.productId);
-        const prodSnap = await tx.get(prodRef);
+        const branchDocId = `${adj.productId}_${effectiveLocId}`;
+        const branchRef = doc(db, 'branch_inventory', branchDocId);
         const adjRef = doc(db, 'stockAdjustments', adj.id);
-        const existingAdjSnap = await tx.get(adjRef);
+
+        // Firestore transaction rule: perform ALL reads before ANY writes
+        const [prodSnap, branchSnap, existingAdjSnap] = await Promise.all([
+          tx.get(prodRef),
+          tx.get(branchRef),
+          tx.get(adjRef),
+        ]);
 
         // Only apply the stock delta if this adjustment hasn't already been committed
         if (!existingAdjSnap.exists() && prodSnap.exists()) {
           const liveProd = prodSnap.data() as Product;
           const curStock = Number(liveProd.stock ?? 0);
-          const delta = Number(adj.quantityChange || 0);
           if (curStock + delta < 0) {
             throw new Error(`INSUFFICIENT_STOCK: Cannot reduce stock of "${liveProd.name}" by ${Math.abs(delta)} (current cloud stock: ${curStock}).`);
           }
+
+          const liveBranch = branchSnap.exists() ? (branchSnap.data() as BranchInventory) : undefined;
+          const curBranchOnHand = Number(liveBranch?.onHandStock ?? curStock);
+          const curBranchReserved = Number(liveBranch?.reservedStock ?? 0);
+          const nextBranchOnHand = Math.max(curBranchReserved, curBranchOnHand + delta);
+
           const prodUpdate: Record<string, any> = {
             stock: increment(delta),
             updatedAt: nowIso,
             lastModifiedAt: nowIso,
           };
-          if (adj.imeiList && adj.imeiList.length > 0) {
-            if (adj.type === 'reduce' || adj.reason === 'damaged' || adj.reason === 'return_supplier' || adj.reason === 'sample') {
-              const removedSet = new Set(adj.imeiList);
+
+          if (cleanedImeis.length > 0) {
+            if (isReduction) {
+              const removedSet = new Set(cleanedImeis);
               if (liveProd.imeiList) {
-                prodUpdate.imeiList = liveProd.imeiList.filter(im => !removedSet.has(im));
+                prodUpdate.imeiList = liveProd.imeiList.filter(im => !removedSet.has(String(im).trim()));
               }
               if (liveProd.imeiPairs) {
-                prodUpdate.imeiPairs = liveProd.imeiPairs.filter(pair => !removedSet.has(pair.imei1) && (!pair.imei2 || !removedSet.has(pair.imei2)));
+                prodUpdate.imeiPairs = liveProd.imeiPairs.filter(
+                  pair => !removedSet.has(String(pair.imei1).trim()) && (!pair.imei2 || !removedSet.has(String(pair.imei2).trim()))
+                );
               }
-            } else if (adj.type === 'add' || adj.reason === 'restock') {
-              const merged = Array.from(new Set([...(liveProd.imeiList || []), ...adj.imeiList]));
-              prodUpdate.imeiList = merged;
+            } else if (delta > 0 || adj.type === 'add' || adj.reason === 'restock') {
+              const mergedList = Array.from(new Set([...(liveProd.imeiList || []).map(im => String(im).trim()), ...cleanedImeis]));
+              prodUpdate.imeiList = mergedList;
+
+              const existingPairs = Array.isArray(liveProd.imeiPairs) ? [...liveProd.imeiPairs] : [];
+              const existingPairKeys = new Set<string>();
+              existingPairs.forEach(p => {
+                if (p.imei1) existingPairKeys.add(String(p.imei1).trim());
+                if (p.imei2) existingPairKeys.add(String(p.imei2).trim());
+              });
+              cleanedImeis.forEach(im => {
+                if (!existingPairKeys.has(im)) {
+                  existingPairs.push({
+                    imei1: im,
+                    status: 'In Stock',
+                    costPrice: liveProd.costPrice,
+                    sellingPrice: liveProd.sellingPrice,
+                    receivedDate: nowIso,
+                    locationId: effectiveLocId,
+                    locationName: effectiveLocName,
+                  });
+                  existingPairKeys.add(im);
+                }
+              });
+              prodUpdate.imeiPairs = existingPairs;
             }
           }
+
           tx.update(prodRef, sanitizeForFirestore(prodUpdate));
+          tx.set(
+            branchRef,
+            sanitizeForFirestore({
+              id: branchDocId,
+              productId: adj.productId,
+              locationId: effectiveLocId,
+              onHandStock: nextBranchOnHand,
+              reservedStock: curBranchReserved,
+              availableStock: Math.max(0, nextBranchOnHand - curBranchReserved),
+              minThreshold: liveBranch?.minThreshold ?? liveProd.minStockAlert ?? 2,
+              localSellingPrice: liveBranch?.localSellingPrice ?? liveProd.sellingPrice,
+              updatedAt: nowIso,
+            }),
+            { merge: true }
+          );
+
+          for (const im of cleanedImeis.slice(0, 100)) {
+            tx.set(
+              doc(db, 'device_units', im),
+              sanitizeForFirestore({
+                id: im,
+                imei: im,
+                imei1: im,
+                productId: adj.productId,
+                productName: liveProd.name || adj.productName,
+                locationId: effectiveLocId,
+                locationName: effectiveLocName,
+                currentLocationId: effectiveLocId,
+                status: isReduction ? 'written_off' : 'in_stock',
+                lastAdjustmentId: adj.id,
+                updatedAt: nowIso,
+              }),
+              { merge: true }
+            );
+          }
         }
 
         tx.set(adjRef, sanitizeForFirestore({
           ...adj,
+          locationId: effectiveLocId,
+          locationName: effectiveLocName,
           updatedAt: nowIso,
         }), { merge: true });
       });
@@ -7534,6 +8603,255 @@ export class FirestoreSyncService {
 
   public async syncPriceChanges(pcs: PriceChangeRecord[]): Promise<void> {
     await this.batchWriteCollection('priceChanges', pcs, p => p.id);
+  }
+
+  public async syncStockAudit(audit: StockAuditSession): Promise<void> {
+    if (!audit?.id) return;
+    try {
+      await setDoc(
+        doc(db, 'stockAudits', audit.id),
+        sanitizeForFirestore({
+          ...audit,
+          syncedAt: new Date().toISOString(),
+        }),
+        { merge: true }
+      );
+      this.updateStatus({ lastSyncedAt: new Date(), error: null });
+    } catch (err: any) {
+      console.warn('[FirestoreSync] Error syncing stock audit:', err?.message || err);
+    }
+  }
+
+  public async deleteStockAudit(id: string): Promise<void> {
+    if (!id) return;
+    try {
+      const ref = doc(db, 'stockAudits', id);
+      const snap = await getDoc(ref);
+      if (snap.exists()) {
+        const data = snap.data() as StockAuditSession;
+        if (data?.reconciled || data?.status === 'completed') {
+          console.warn('[FirestoreSync] Blocked deleting reconciled stock audit in Firestore:', id);
+          return;
+        }
+      }
+      await deleteDoc(ref);
+      this.updateStatus({ lastSyncedAt: new Date(), error: null });
+    } catch (err: any) {
+      console.warn('[FirestoreSync] Error deleting stock audit:', err?.message || err);
+    }
+  }
+
+  public async syncReconcileStockAudit(params: {
+    audit: StockAuditSession;
+    adjustments: StockAdjustment[];
+    productUpdates: Array<{
+      product: Product;
+      branchId: string;
+      branchOnHand: number;
+      branchReserved: number;
+      deltaStock: number;
+      addedImeis: string[];
+      removedImeis: string[];
+    }>;
+  }): Promise<void> {
+    const { audit, adjustments, productUpdates } = params;
+    if (!audit?.id) return;
+
+    try {
+      const nowIso = new Date().toISOString();
+      const deviceUnitOps: Array<{
+        imei: string;
+        productId: string;
+        productName: string;
+        branchId: string;
+        branchName: string;
+        status: 'in_stock' | 'written_off';
+      }> = [];
+
+      productUpdates.forEach(pu => {
+        pu.addedImeis.forEach(im => {
+          const clean = String(im || '').trim();
+          if (clean) {
+            deviceUnitOps.push({
+              imei: clean,
+              productId: pu.product.id,
+              productName: pu.product.name,
+              branchId: pu.branchId,
+              branchName: audit.locationName || 'Main Store',
+              status: 'in_stock',
+            });
+          }
+        });
+        pu.removedImeis.forEach(im => {
+          const clean = String(im || '').trim();
+          if (clean) {
+            deviceUnitOps.push({
+              imei: clean,
+              productId: pu.product.id,
+              productName: pu.product.name,
+              branchId: pu.branchId,
+              branchName: audit.locationName || 'Main Store',
+              status: 'written_off',
+            });
+          }
+        });
+      });
+
+      const txWriteCount = 1 + adjustments.length + productUpdates.length * 2;
+      const inlineDeviceOps = txWriteCount + deviceUnitOps.length <= 450 ? deviceUnitOps : [];
+      const overflowDeviceOps = inlineDeviceOps.length === 0 ? deviceUnitOps : [];
+
+      let committed = false;
+      await runTransaction(db, async (tx) => {
+        const auditRef = doc(db, 'stockAudits', audit.id);
+        const auditSnap = await tx.get(auditRef);
+        if (auditSnap.exists()) {
+          const cloudAudit = auditSnap.data() as StockAuditSession;
+          if (cloudAudit?.reconciled || cloudAudit?.status === 'completed') {
+            return; // Idempotent skip if already reconciled in cloud
+          }
+        }
+
+        // Read all affected products & branch_inventory docs before any writes
+        const readEntries = await Promise.all(
+          productUpdates.map(async (pu) => {
+            const prodRef = doc(db, 'products', pu.product.id);
+            const branchKey = `${pu.product.id}_${pu.branchId}`;
+            const branchRef = doc(db, 'branch_inventory', branchKey);
+            const [prodSnap, branchSnap] = await Promise.all([tx.get(prodRef), tx.get(branchRef)]);
+            return { pu, prodRef, branchRef, branchKey, prodSnap, branchSnap };
+          })
+        );
+
+        // 1. Update products & branch_inventory atomically
+        for (const entry of readEntries) {
+          const { pu, prodRef, branchRef, branchKey, prodSnap, branchSnap } = entry;
+          const liveProd = prodSnap.exists() ? (prodSnap.data() as Product) : undefined;
+          const liveStock = Number(liveProd?.stock ?? pu.product.stock ?? 0);
+          const nextGlobalStock = Math.max(0, liveStock + pu.deltaStock);
+
+          if (prodSnap.exists()) {
+            tx.update(
+              prodRef,
+              sanitizeForFirestore({
+                stock: pu.deltaStock !== 0 ? increment(pu.deltaStock) : nextGlobalStock,
+                imeiList: Array.isArray(pu.product.imeiList) ? pu.product.imeiList : [],
+                imeiPairs: Array.isArray(pu.product.imeiPairs) ? pu.product.imeiPairs : [],
+                updatedAt: nowIso,
+                lastModifiedAt: nowIso,
+                syncedAt: nowIso,
+              })
+            );
+          }
+
+          const liveBranch = branchSnap.exists() ? (branchSnap.data() as BranchInventory) : undefined;
+          const curReserved = Number(liveBranch?.reservedStock ?? pu.branchReserved ?? 0);
+          const curOnHand = Number(liveBranch?.onHandStock ?? Math.max(0, pu.branchOnHand - pu.deltaStock));
+          const nextOnHand = liveBranch
+            ? Math.max(curReserved, curOnHand + pu.deltaStock)
+            : pu.branchOnHand;
+
+          tx.set(
+            branchRef,
+            sanitizeForFirestore({
+              id: branchKey,
+              productId: pu.product.id,
+              locationId: pu.branchId,
+              onHandStock: nextOnHand,
+              reservedStock: curReserved,
+              availableStock: Math.max(0, nextOnHand - curReserved),
+              minThreshold: liveBranch?.minThreshold ?? pu.product.minStockAlert ?? 2,
+              localSellingPrice: liveBranch?.localSellingPrice ?? pu.product.sellingPrice,
+              updatedAt: nowIso,
+            }),
+            { merge: true }
+          );
+        }
+
+        // 2. Write StockAdjustment records
+        for (const adj of adjustments) {
+          tx.set(
+            doc(db, 'stockAdjustments', adj.id),
+            sanitizeForFirestore({
+              ...adj,
+              syncedAt: nowIso,
+            }),
+            { merge: true }
+          );
+        }
+
+        // 3. Write inline device_units updates when within transaction budget
+        for (const du of inlineDeviceOps) {
+          tx.set(
+            doc(db, 'device_units', du.imei),
+            sanitizeForFirestore({
+              id: du.imei,
+              imei: du.imei,
+              imei1: du.imei,
+              productId: du.productId,
+              productName: du.productName,
+              locationId: du.branchId,
+              locationName: du.branchName,
+              currentLocationId: du.branchId,
+              status: du.status,
+              auditMissing: du.status === 'written_off' ? true : false,
+              lastAuditId: audit.id,
+              lastAuditNumber: audit.auditNumber,
+              updatedAt: nowIso,
+            }),
+            { merge: true }
+          );
+        }
+
+        // 4. Mark audit session reconciled in Firestore
+        tx.set(
+          auditRef,
+          sanitizeForFirestore({
+            ...audit,
+            reconciled: true,
+            status: 'completed',
+            syncedAt: nowIso,
+          }),
+          { merge: true }
+        );
+
+        committed = true;
+      });
+
+      // If catalog had many IMEIs (>450 tx ops), batch commit device_units cleanly
+      if (committed && overflowDeviceOps.length > 0) {
+        const CHUNK = 400;
+        for (let i = 0; i < overflowDeviceOps.length; i += CHUNK) {
+          const batch = writeBatch(db);
+          overflowDeviceOps.slice(i, i + CHUNK).forEach(du => {
+            batch.set(
+              doc(db, 'device_units', du.imei),
+              sanitizeForFirestore({
+                id: du.imei,
+                imei: du.imei,
+                imei1: du.imei,
+                productId: du.productId,
+                productName: du.productName,
+                locationId: du.branchId,
+                locationName: du.branchName,
+                currentLocationId: du.branchId,
+                status: du.status,
+                auditMissing: du.status === 'written_off' ? true : false,
+                lastAuditId: audit.id,
+                lastAuditNumber: audit.auditNumber,
+                updatedAt: nowIso,
+              }),
+              { merge: true }
+            );
+          });
+          await batch.commit();
+        }
+      }
+
+      this.updateStatus({ lastSyncedAt: new Date(), error: null });
+    } catch (err: any) {
+      console.warn('[FirestoreSync] Error syncing reconciled stock audit:', err?.message || err);
+    }
   }
 
   public async syncStockAudits(audits: StockAuditSession[]): Promise<void> {

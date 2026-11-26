@@ -37,13 +37,12 @@ export const PreOrderSearchModal: React.FC<PreOrderSearchModalProps> = ({
   onOpenNewPreOrderForm,
 }) => {
   const [searchQuery, setSearchQuery] = useState<string>('');
-  const [statusFilter, setStatusFilter] = useState<'Pending' | 'all'>('Pending');
+  const [statusFilter, setStatusFilter] = useState<'active' | 'all'>('active');
 
-  // Filter pending preorders by default, or all if selected
+  // Filter active (Stock Arrived + Pending) preorders by default, sorted with Ready ('Stock Arrived') first
   const filteredOrders = useMemo(() => {
-    return preOrders.filter(order => {
-      // Status filter
-      if (statusFilter !== 'all' && order.status !== statusFilter) {
+    const filtered = preOrders.filter(order => {
+      if (statusFilter === 'active' && order.status !== 'Pending' && order.status !== 'Stock Arrived') {
         return false;
       }
 
@@ -55,12 +54,18 @@ export const PreOrderSearchModal: React.FC<PreOrderSearchModalProps> = ({
       const matchNum = order.preOrderNumber.toLowerCase().includes(q);
       const matchModel = order.phoneModel.toLowerCase().includes(q);
       const matchBrand = order.brand ? order.brand.toLowerCase().includes(q) : false;
+      const matchImei = order.allocatedImei ? order.allocatedImei.toLowerCase().includes(q) : false;
 
-      return matchName || matchPhone || matchNum || matchModel || matchBrand;
+      return matchName || matchPhone || matchNum || matchModel || matchBrand || matchImei;
     });
+
+    const rank = (s: string) =>
+      s === 'Stock Arrived' ? 0 : s === 'Pending' ? 1 : s === 'Completed' ? 2 : 3;
+    return filtered.sort((a, b) => rank(a.status) - rank(b.status));
   }, [preOrders, searchQuery, statusFilter]);
 
-  const pendingCount = preOrders.filter(p => p.status === 'Pending').length;
+  const readyCount = preOrders.filter(p => p.status === 'Stock Arrived').length;
+  const activeCount = preOrders.filter(p => p.status === 'Pending' || p.status === 'Stock Arrived').length;
 
   if (!isOpen) return null;
 
@@ -75,10 +80,15 @@ export const PreOrderSearchModal: React.FC<PreOrderSearchModalProps> = ({
               <CalendarClock className="w-5 h-5" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 <h3 className="text-base font-bold text-white">POS Pre-Order Fulfillment</h3>
+                {readyCount > 0 && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                    {readyCount} Stock Arrived (Ready)
+                  </span>
+                )}
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30">
-                  {pendingCount} Pending Pickup
+                  {activeCount} Active Pickup
                 </span>
               </div>
               <p className="text-xs text-slate-400">
@@ -141,14 +151,14 @@ export const PreOrderSearchModal: React.FC<PreOrderSearchModalProps> = ({
           <div className="flex items-center gap-1.5 w-full sm:w-auto justify-end">
             <button
               type="button"
-              onClick={() => setStatusFilter('Pending')}
+              onClick={() => setStatusFilter('active')}
               className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
-                statusFilter === 'Pending'
-                  ? 'bg-amber-500 text-white shadow-2xs'
+                statusFilter === 'active'
+                  ? 'bg-emerald-600 text-white shadow-2xs'
                   : 'bg-white text-slate-600 hover:bg-slate-200 border border-slate-200'
               }`}
             >
-              Pending Only ({pendingCount})
+              Ready & Pending ({activeCount})
             </button>
             <button
               type="button"
@@ -190,7 +200,9 @@ export const PreOrderSearchModal: React.FC<PreOrderSearchModalProps> = ({
             </div>
           ) : (
             filteredOrders.map(order => {
+              const isStockArrived = order.status === 'Stock Arrived';
               const isPending = order.status === 'Pending';
+              const isFulfillable = isStockArrived || isPending;
               const isCompleted = order.status === 'Completed';
               const isCancelled = order.status === 'Cancelled';
 
@@ -199,7 +211,9 @@ export const PreOrderSearchModal: React.FC<PreOrderSearchModalProps> = ({
                   key={order.id}
                   id={`preorder-card-${order.id}`}
                   className={`bg-white rounded-2xl border p-4 sm:p-5 transition-all shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4 ${
-                    isPending 
+                    isStockArrived
+                      ? 'border-emerald-300 bg-emerald-50/20 hover:border-emerald-500 hover:shadow-md ring-1 ring-emerald-400/30'
+                      : isPending 
                       ? 'border-indigo-100 hover:border-indigo-400 hover:shadow-md' 
                       : 'border-slate-200 opacity-75 bg-slate-50/60'
                   }`}
@@ -212,14 +226,22 @@ export const PreOrderSearchModal: React.FC<PreOrderSearchModalProps> = ({
                       </span>
                       
                       <span className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full border ${
-                        isPending 
+                        isStockArrived
+                          ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
+                          : isPending 
                           ? 'bg-amber-50 text-amber-800 border-amber-200'
                           : isCompleted
-                          ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                          ? 'bg-slate-100 text-slate-800 border-slate-300'
                           : 'bg-rose-50 text-rose-800 border-rose-200'
                       }`}>
-                        {order.status}
+                        {isStockArrived ? 'Stock Arrived (Ready)' : order.status}
                       </span>
+
+                      {order.allocatedImei && (
+                        <span className="font-mono text-[10px] font-bold bg-emerald-50 text-emerald-800 px-2 py-0.5 rounded border border-emerald-200">
+                          IMEI: {order.allocatedImei}
+                        </span>
+                      )}
 
                       <span className="text-[11px] text-slate-400 flex items-center gap-1">
                         <Calendar className="w-3 h-3" />
@@ -309,14 +331,18 @@ export const PreOrderSearchModal: React.FC<PreOrderSearchModalProps> = ({
 
                   {/* Right: Select & Fulfill Action */}
                   <div className="shrink-0 flex items-center justify-end">
-                    {isPending ? (
+                    {isFulfillable ? (
                       <button
                         type="button"
                         id={`fulfill-preorder-btn-${order.id}`}
                         onClick={() => onSelectPreOrder(order)}
-                        className="w-full md:w-auto px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-bold text-xs rounded-xl shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer"
+                        className={`w-full md:w-auto px-4 py-2.5 active:scale-95 text-white font-bold text-xs rounded-xl shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer ${
+                          isStockArrived
+                            ? 'bg-emerald-600 hover:bg-emerald-700 ring-2 ring-emerald-400/40'
+                            : 'bg-indigo-600 hover:bg-indigo-700'
+                        }`}
                       >
-                        <span>Fulfill & Load in POS</span>
+                        <span>{isStockArrived ? 'Fulfill Ready Stock' : 'Fulfill & Load in POS'}</span>
                         <ArrowRight className="w-4 h-4" />
                       </button>
                     ) : isCompleted ? (
@@ -331,11 +357,11 @@ export const PreOrderSearchModal: React.FC<PreOrderSearchModalProps> = ({
                           </div>
                         )}
                       </div>
-                    ) : (
+                    ) : isCancelled ? (
                       <span className="text-xs text-rose-600 font-bold bg-rose-50 px-2.5 py-1.5 rounded-xl border border-rose-200">
                         Order Cancelled
                       </span>
-                    )}
+                    ) : null}
                   </div>
 
                 </div>

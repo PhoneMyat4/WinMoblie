@@ -64,7 +64,14 @@ import {
   getCategoryLabel, 
   getPaymentMethodInfo 
 } from '../../utils/formatters';
-import { exportToCsv, resolveSaleItemUnitCost } from '../../utils/reportUtils';
+import {
+  exportToCsv,
+  resolveSaleItemUnitCost,
+  isRevenueBearingSale,
+  getSaleNetRevenue,
+  getSaleItemActiveQuantity,
+  getSaleItemNetRevenue,
+} from '../../utils/reportUtils';
 import { exportReportToPdf } from '../../utils/pdfExportUtils';
 import {
   exportDailyProfitDossierPdf,
@@ -198,7 +205,7 @@ export const DailyGrossProfitManager: React.FC<DailyGrossProfitManagerProps> = (
 
   // Calculate detailed financials for the day
   const dailyFinancials = useMemo(() => {
-    const completedSales = dailySales.filter((s) => s.status === 'completed');
+    const completedSales = dailySales.filter((s) => isRevenueBearingSale(s));
     const refundedSales = dailySales.filter((s) => s.status === 'refunded');
 
     let grossRevenue = 0;
@@ -226,67 +233,67 @@ export const DailyGrossProfitManager: React.FC<DailyGrossProfitManagerProps> = (
 
     // Detailed invoice-by-invoice analysis
     const invoiceRows = completedSales.map((sale) => {
-      const saleRevenue = sale.grandTotal;
+      const saleRevenue = getSaleNetRevenue(sale);
       let saleCogs = 0;
       let saleUnits = 0;
 
       const itemRows = sale.items.map((item) => {
+        const activeQty = getSaleItemActiveQuantity(item);
         const unitCost = resolveSaleItemUnitCost(item, productCostMap.get(item.productId) || 0);
-        const lineRevenue = item.isFoc 
-          ? 0 
-          : (item.finalPrice !== undefined 
-            ? item.finalPrice 
-            : (item.unitPrice * item.quantity - (item.discount || 0)));
-        const lineCogs = unitCost * item.quantity;
+        const lineRevenue = getSaleItemNetRevenue(item);
+        const lineCogs = unitCost * activeQty;
         const lineProfit = lineRevenue - lineCogs;
         const lineMargin = lineRevenue > 0 ? (lineProfit / lineRevenue) * 100 : 0;
 
         saleCogs += lineCogs;
-        saleUnits += item.quantity;
+        saleUnits += activeQty;
 
-        // Category aggregation
-        const catKey = item.category || 'other';
-        if (!categoryStats[catKey]) {
-          categoryStats[catKey] = {
-            name: getCategoryLabel(catKey),
-            revenue: 0,
-            cogs: 0,
-            profit: 0,
-            units: 0,
-          };
-        }
-        categoryStats[catKey].revenue += lineRevenue;
-        categoryStats[catKey].cogs += lineCogs;
-        categoryStats[catKey].profit += lineProfit;
-        categoryStats[catKey].units += item.quantity;
+        if (activeQty > 0) {
+          // Category aggregation
+          const catKey = item.category || 'other';
+          if (!categoryStats[catKey]) {
+            categoryStats[catKey] = {
+              name: getCategoryLabel(catKey),
+              revenue: 0,
+              cogs: 0,
+              profit: 0,
+              units: 0,
+            };
+          }
+          categoryStats[catKey].revenue += lineRevenue;
+          categoryStats[catKey].cogs += lineCogs;
+          categoryStats[catKey].profit += lineProfit;
+          categoryStats[catKey].units += activeQty;
 
-        // Serialized phone vs accessory count
-        if (item.category === 'brand_new_phones' || item.category === 'pre_owned_phones') {
-          serializedPhoneUnits += item.quantity;
-        } else {
-          accessoryUnits += item.quantity;
-        }
+          // Serialized phone vs accessory count
+          if (item.category === 'brand_new_phones' || item.category === 'pre_owned_phones') {
+            serializedPhoneUnits += activeQty;
+          } else {
+            accessoryUnits += activeQty;
+          }
 
-        // Product stats aggregation
-        const prodKey = item.productId || item.name;
-        if (!productStats[prodKey]) {
-          productStats[prodKey] = {
-            id: item.productId,
-            name: item.name,
-            category: getCategoryLabel(item.category),
-            units: 0,
-            revenue: 0,
-            cogs: 0,
-            profit: 0,
-          };
+          // Product stats aggregation
+          const prodKey = item.productId || item.name;
+          if (!productStats[prodKey]) {
+            productStats[prodKey] = {
+              id: item.productId,
+              name: item.name,
+              category: getCategoryLabel(item.category),
+              units: 0,
+              revenue: 0,
+              cogs: 0,
+              profit: 0,
+            };
+          }
+          productStats[prodKey].units += activeQty;
+          productStats[prodKey].revenue += lineRevenue;
+          productStats[prodKey].cogs += lineCogs;
+          productStats[prodKey].profit += lineProfit;
         }
-        productStats[prodKey].units += item.quantity;
-        productStats[prodKey].revenue += lineRevenue;
-        productStats[prodKey].cogs += lineCogs;
-        productStats[prodKey].profit += lineProfit;
 
         return {
           ...item,
+          quantity: activeQty,
           unitCost,
           lineRevenue,
           lineCogs,
@@ -342,10 +349,14 @@ export const DailyGrossProfitManager: React.FC<DailyGrossProfitManagerProps> = (
       };
     });
 
-    const totalRefundsAmount = refundedSales.reduce((acc, s) => acc + s.grandTotal, 0);
-    const netSalesRevenue = Math.max(0, grossRevenue - totalRefundsAmount);
-    const grossProfit = grossRevenue - totalCogs;
-    const overallGrossMargin = grossRevenue > 0 ? (grossProfit / grossRevenue) * 100 : 0;
+    const partialRefundsAmount = completedSales
+      .filter((s) => s.status === 'partially_refunded')
+      .reduce((acc, s) => acc + Math.max(0, Number(s.totalRefundedAmount) || 0), 0);
+    const totalRefundsAmount = refundedSales.reduce((acc, s) => acc + s.grandTotal, 0) + partialRefundsAmount;
+    // grossRevenue already sums getSaleNetRevenue(s) (net of partial refunds, excluding full refunds)
+    const netSalesRevenue = grossRevenue;
+    const grossProfit = netSalesRevenue - totalCogs;
+    const overallGrossMargin = netSalesRevenue > 0 ? (grossProfit / netSalesRevenue) * 100 : 0;
     const overallMarkupPercent = totalCogs > 0 ? (grossProfit / totalCogs) * 100 : 0;
     const averageProfitPerOrder = completedSales.length > 0 ? grossProfit / completedSales.length : 0;
 
@@ -2005,12 +2016,13 @@ export const DailyGrossProfitManager: React.FC<DailyGrossProfitManagerProps> = (
               <button
                 type="button"
                 onClick={() => {
-                  window.print();
+                  handleExportStatementPdf();
+                  setIsPrintModalOpen(false);
                 }}
                 className="px-4 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer"
               >
-                <Printer className="w-3.5 h-3.5" />
-                <span>Print Document</span>
+                <Download className="w-3.5 h-3.5" />
+                <span>Download PDF Slip</span>
               </button>
             </div>
           </div>

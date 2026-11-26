@@ -42,6 +42,7 @@ interface PreOrderFormModalProps {
   onSavePreOrder: (preOrder: PreOrder) => void;
   onSaveCustomer?: (customer: Customer) => void;
   existingPreOrder?: PreOrder | null;
+  initialViewVoucher?: boolean;
   customers: Customer[];
   products: Product[];
   settings: ShopSettings;
@@ -89,6 +90,7 @@ export const PreOrderFormModal: React.FC<PreOrderFormModalProps> = ({
   onSavePreOrder,
   onSaveCustomer,
   existingPreOrder,
+  initialViewVoucher = false,
   customers,
   products,
   settings,
@@ -130,7 +132,7 @@ export const PreOrderFormModal: React.FC<PreOrderFormModalProps> = ({
   const [savedOrderForVoucher, setSavedOrderForVoucher] = useState<PreOrder | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
 
-  // Auto-fill if editing existing
+  // Auto-fill if editing existing or opening read-only voucher preview
   useEffect(() => {
     setFormError(null);
     if (existingPreOrder) {
@@ -157,6 +159,11 @@ export const PreOrderFormModal: React.FC<PreOrderFormModalProps> = ({
       setOrderDate(existingPreOrder.orderDate || new Date().toISOString().split('T')[0]);
       setExpectedArrivalDate(existingPreOrder.expectedArrivalDate || '');
       setNotes(existingPreOrder.notes || '');
+      setSavedOrderForVoucher(
+        initialViewVoucher || existingPreOrder.status === 'Completed' || existingPreOrder.status === 'Cancelled'
+          ? existingPreOrder
+          : null
+      );
     } else {
       // Defaults
       setCustomerName('');
@@ -182,7 +189,7 @@ export const PreOrderFormModal: React.FC<PreOrderFormModalProps> = ({
       setNotes('');
       setSavedOrderForVoucher(null);
     }
-  }, [existingPreOrder, isOpen]);
+  }, [existingPreOrder, initialViewVoucher, isOpen]);
 
   // Customer search suggestions
   const handleCustomerNameChange = (val: string) => {
@@ -296,6 +303,10 @@ export const PreOrderFormModal: React.FC<PreOrderFormModalProps> = ({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
+    if (existingPreOrder && (existingPreOrder.status === 'Completed' || existingPreOrder.status === 'Cancelled')) {
+      setFormError(`Cannot edit a ${existingPreOrder.status} pre-order. Posted orders are read-only.`);
+      return;
+    }
     if (!customerName.trim()) {
       setFormError('Please enter Customer Name.');
       return;
@@ -310,6 +321,15 @@ export const PreOrderFormModal: React.FC<PreOrderFormModalProps> = ({
     }
     if (fullPrice <= 0) {
       setFormError('Please specify the agreed Full Price.');
+      return;
+    }
+    const safeDeposit = existingPreOrder ? Number(existingPreOrder.depositAmount || 0) : Number(depositAmount || 0);
+    if (safeDeposit < 0) {
+      setFormError('Deposit amount cannot be negative.');
+      return;
+    }
+    if (safeDeposit > fullPrice) {
+      setFormError(`Pre-paid deposit (${formatCurrency(safeDeposit, settings.currencySymbol)}) cannot exceed the Agreed Full Price (${formatCurrency(fullPrice, settings.currencySymbol)}).`);
       return;
     }
 
@@ -371,7 +391,13 @@ export const PreOrderFormModal: React.FC<PreOrderFormModalProps> = ({
       onSaveCustomer?.(customerToSave);
     }
 
+    const lockedDepositAmount = existingPreOrder ? Number(existingPreOrder.depositAmount || 0) : Number(depositAmount || 0);
+    const lockedDepositMethod = existingPreOrder ? (existingPreOrder.depositPaymentMethod || depositPaymentMethod) : depositPaymentMethod;
+    const computedRemaining = Math.max(0, Number(fullPrice) - lockedDepositAmount);
+
+    // Spread existingPreOrder first so linked productId, allocatedImei(s), PO refs, and refund/fulfillment audit fields are NEVER wiped on edit
     const newOrder: PreOrder = {
+      ...(existingPreOrder || {}),
       id: existingPreOrder?.id || `pre-${Date.now()}`,
       preOrderNumber,
       customerName: trimmedCustomerName,
@@ -386,9 +412,9 @@ export const PreOrderFormModal: React.FC<PreOrderFormModalProps> = ({
       quantity: currentQty,
       unitPrice: calculatedUnitPrice,
       fullPrice: Number(fullPrice),
-      depositAmount: Number(depositAmount),
-      remainingBalance,
-      depositPaymentMethod,
+      depositAmount: lockedDepositAmount,
+      remainingBalance: computedRemaining,
+      depositPaymentMethod: lockedDepositMethod,
       depositPaymentDetails: transactionRef || accountName ? {
         transactionRef: transactionRef.trim() || undefined,
         accountName: accountName.trim() || undefined
@@ -397,7 +423,7 @@ export const PreOrderFormModal: React.FC<PreOrderFormModalProps> = ({
       expectedArrivalDate: expectedArrivalDate || undefined,
       status: existingPreOrder?.status || 'Pending',
       notes: notes.trim() || undefined,
-      createdBy: settings.currentStaffName || 'Cashier',
+      createdBy: existingPreOrder?.createdBy || settings.currentStaffName || 'Cashier',
       createdAt: existingPreOrder?.createdAt || new Date().toISOString(),
     };
 
@@ -536,7 +562,20 @@ export const PreOrderFormModal: React.FC<PreOrderFormModalProps> = ({
 
               <div className="flex justify-between items-end pt-2 text-[10px] text-slate-400">
                 <div>Cashier: <span className="font-bold text-slate-700">{savedOrderForVoucher.createdBy}</span></div>
-                <div>Status: <span className="font-bold text-amber-600 uppercase">PENDING FULFILLMENT</span></div>
+                <div>
+                  Status:{' '}
+                  <span className={`font-bold uppercase ${
+                    savedOrderForVoucher.status === 'Completed'
+                      ? 'text-emerald-700'
+                      : savedOrderForVoucher.status === 'Cancelled'
+                      ? 'text-rose-600'
+                      : savedOrderForVoucher.status === 'Stock Arrived'
+                      ? 'text-emerald-600'
+                      : 'text-amber-600'
+                  }`}>
+                    {savedOrderForVoucher.status}
+                  </span>
+                </div>
               </div>
 
             </div>
@@ -1010,7 +1049,10 @@ export const PreOrderFormModal: React.FC<PreOrderFormModalProps> = ({
                 {/* Pre-Paid Amount (Deposit) */}
                 <div>
                   <label className="block text-[11px] font-semibold text-slate-600 mb-1 flex items-center justify-between">
-                    <span>Pre-Paid Deposit <span className="text-rose-500">*</span></span>
+                    <span>
+                      Pre-Paid Deposit <span className="text-rose-500">*</span>
+                      {existingPreOrder && <span className="ml-1 text-[9px] text-amber-700 font-bold">(Locked)</span>}
+                    </span>
                     {fullPrice > 0 && depositAmount > 0 && (
                       <span className="text-[10px] font-bold text-emerald-600">
                         {Math.round((depositAmount / fullPrice) * 100)}%
@@ -1022,8 +1064,10 @@ export const PreOrderFormModal: React.FC<PreOrderFormModalProps> = ({
                       type="number"
                       inputMode="decimal"
                       min={0}
+                      max={fullPrice || undefined}
                       step="any"
                       placeholder="0"
+                      disabled={Boolean(existingPreOrder)}
                       value={depositAmount === 0 ? '' : depositAmount}
                       onFocus={(e) => e.target.select()}
                       onKeyDown={(e) => {
@@ -1031,13 +1075,22 @@ export const PreOrderFormModal: React.FC<PreOrderFormModalProps> = ({
                           e.preventDefault();
                         }
                       }}
-                      onChange={(e) => setDepositAmount(parseFloat(e.target.value) || 0)}
-                      className="w-full pl-3 pr-10 py-2 bg-emerald-50/50 border border-emerald-300 rounded-xl text-xs font-black text-emerald-700 focus:outline-hidden focus:ring-2 focus:ring-emerald-200 text-right"
+                      onChange={(e) => setDepositAmount(Math.max(0, parseFloat(e.target.value) || 0))}
+                      className={`w-full pl-3 pr-10 py-2 rounded-xl text-xs font-black text-right focus:outline-hidden focus:ring-2 focus:ring-emerald-200 ${
+                        existingPreOrder
+                          ? 'bg-slate-100 border border-slate-300 text-slate-600 cursor-not-allowed'
+                          : 'bg-emerald-50/50 border border-emerald-300 text-emerald-700'
+                      }`}
                     />
                     <span className="text-[11px] font-bold text-emerald-600 absolute right-2.5 top-2">
                       {settings.currencySymbol}
                     </span>
                   </div>
+                  {existingPreOrder && (
+                    <p className="text-[10px] text-amber-700 mt-1">
+                      Deposit is locked after capture to keep Cash Drawer balanced. Cancel & re-book to change deposit.
+                    </p>
+                  )}
                 </div>
 
                 {/* Calculated Remaining Balance */}
@@ -1056,12 +1109,15 @@ export const PreOrderFormModal: React.FC<PreOrderFormModalProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2">
                 <div>
                   <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                    Deposit Payment Channel
+                    Deposit Payment Channel {existingPreOrder && <span className="text-[9px] text-amber-700 font-bold">(Locked)</span>}
                   </label>
                   <select
                     value={depositPaymentMethod}
+                    disabled={Boolean(existingPreOrder)}
                     onChange={(e) => setDepositPaymentMethod(e.target.value as PaymentMethod)}
-                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-800 focus:outline-hidden focus:ring-2 focus:ring-indigo-200 cursor-pointer"
+                    className={`w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-bold text-slate-800 focus:outline-hidden focus:ring-2 focus:ring-indigo-200 ${
+                      existingPreOrder ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : 'bg-white cursor-pointer'
+                    }`}
                   >
                     <option value="cash">Cash (MMK Drawer)</option>
                     <option value="kpay">KBZPay (KPay)</option>

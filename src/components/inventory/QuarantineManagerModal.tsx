@@ -22,7 +22,8 @@ import {
   Tag,
   Eye,
   ImageIcon,
-  RefreshCw
+  RefreshCw,
+  Lock
 } from 'lucide-react';
 import { compressImageToBase64 } from '../../utils/imageCompression';
 import { 
@@ -32,13 +33,15 @@ import {
   DamageReason, 
   DamageDispositionAction, 
   ItemInventoryStatus,
+  RmaResolutionOutcome,
   Supplier
 } from '../../types';
 import { 
   assessDamageLog, 
   executeDispositionRma, 
   executeDispositionWriteOff, 
-  executeDispositionBStock 
+  executeDispositionBStock,
+  resolvePendingRma
 } from '../../utils/damageManager';
 import { StorageService } from '../../utils/storage';
 import { formatCurrency } from '../../utils/formatters';
@@ -74,7 +77,7 @@ export const QuarantineManagerModal: React.FC<QuarantineManagerModalProps> = ({
   const [damageReason, setDamageReason] = useState<DamageReason>('Out-of-box failure');
   const [photoProof, setPhotoProof] = useState<string>('');
   const [assessmentNotes, setAssessmentNotes] = useState<string>('');
-  const [assessedBy, setAssessedBy] = useState<string>('Store Manager');
+  const [assessedBy, setAssessedBy] = useState<string>(settings.currentStaffName || 'Store Manager');
 
   // Phase 3 Action Panel State
   const [activeDispositionMode, setActiveDispositionMode] = useState<DamageDispositionAction | null>(null);
@@ -87,12 +90,18 @@ export const QuarantineManagerModal: React.FC<QuarantineManagerModalProps> = ({
 
   // Resolution 2: Write-Off State
   const [scrapReason, setScrapReason] = useState<string>('Irreparable physical defect / internal hardware failure');
-  const [scrapAuthorizedBy, setScrapAuthorizedBy] = useState<string>('Store Manager');
+  const [scrapAuthorizedBy, setScrapAuthorizedBy] = useState<string>(settings.currentStaffName || 'Store Manager');
 
   // Resolution 3: B-Stock State
   const [bStockPrice, setBStockPrice] = useState<string>('');
   const [bStockCondition, setBStockCondition] = useState<string>('Open-Box/Refurbished');
   const [bStockNotes, setBStockNotes] = useState<string>('Inspected & certified fully functional with minor cosmetic blemishes. Packaged with standard store accessories.');
+
+  // Pending RMA Closure State
+  const [rmaOutcome, setRmaOutcome] = useState<RmaResolutionOutcome>('vendor_replaced_repaired');
+  const [rmaReplacementImei, setRmaReplacementImei] = useState<string>('');
+  const [rmaCreditAmount, setRmaCreditAmount] = useState<string>('');
+  const [rmaResolutionNotes, setRmaResolutionNotes] = useState<string>('');
 
   // Notification Toast
   const [statusFeedback, setStatusFeedback] = useState<{
@@ -138,7 +147,8 @@ export const QuarantineManagerModal: React.FC<QuarantineManagerModalProps> = ({
       setDamageReason(activeLog.damageReason || 'Out-of-box failure');
       setPhotoProof(activeLog.photoProof || '');
       setAssessmentNotes(activeLog.assessmentNotes || '');
-      setAssessedBy(activeLog.assessedBy || 'Store Manager');
+      setAssessedBy(activeLog.assessedBy || settings.currentStaffName || 'Store Manager');
+      setScrapAuthorizedBy(activeLog.dispositionBy || settings.currentStaffName || 'Store Manager');
 
       // Pre-fill RMA fields
       setRmaVendorName(activeLog.rmaVendorName || activeLog.brand || '');
@@ -156,10 +166,22 @@ export const QuarantineManagerModal: React.FC<QuarantineManagerModalProps> = ({
       }
 
       setBStockNotes(activeLog.bStockNotes || 'Inspected & certified fully functional with minor cosmetic blemishes. Packaged with standard store accessories.');
+      setRmaOutcome('vendor_replaced_repaired');
+      setRmaReplacementImei('');
+      setRmaCreditAmount(String(activeLog.costImpact || 0));
+      setRmaResolutionNotes('');
       setActiveDispositionMode(null);
       setStatusFeedback(null);
     }
-  }, [activeLog]);
+  }, [activeLog, settings.currentStaffName]);
+
+  const isTerminalLog = Boolean(
+    activeLog && (
+      activeLog.status === 'Written-Off' ||
+      activeLog.status === 'Available' ||
+      activeLog.status === 'RMA Resolved'
+    )
+  );
 
   // Filtered Logs
   const filteredLogs = useMemo(() => {
@@ -363,6 +385,41 @@ export const QuarantineManagerModal: React.FC<QuarantineManagerModalProps> = ({
     }
   };
 
+  // Phase 3B: Resolve Pending Vendor RMA
+  const handleConfirmResolveRma = () => {
+    if (!activeLog) return;
+    const creditVal = rmaCreditAmount ? parseFloat(rmaCreditAmount) : undefined;
+    if (rmaOutcome === 'vendor_credit_refund' && (creditVal === undefined || isNaN(creditVal) || creditVal < 0)) {
+      setStatusFeedback({ type: 'error', message: 'Please enter a valid vendor credit/refund amount.' });
+      return;
+    }
+
+    const result = resolvePendingRma({
+      logId: activeLog.id,
+      outcome: rmaOutcome,
+      replacementImei: rmaReplacementImei.trim() || undefined,
+      creditAmount: rmaOutcome === 'vendor_credit_refund' ? creditVal : undefined,
+      resolutionNotes: rmaResolutionNotes.trim() || undefined,
+      resolvedBy: assessedBy.trim() || settings.currentStaffName || 'Store Manager',
+    });
+
+    if (result.success) {
+      setStatusFeedback({
+        type: 'success',
+        message:
+          rmaOutcome === 'vendor_replaced_repaired'
+            ? 'RMA resolved: replacement/repaired unit restored to sellable stock.'
+            : rmaOutcome === 'vendor_credit_refund'
+            ? 'RMA closed: vendor credit/refund recorded and quarantine cleared.'
+            : 'Warranty rejected: log returned to Quarantine for Write-Off or B-Stock.',
+      });
+      refreshLogs();
+      onDataChanged();
+    } else {
+      setStatusFeedback({ type: 'error', message: result.error || 'Failed to resolve Pending RMA.' });
+    }
+  };
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-200">
       <div 
@@ -540,6 +597,7 @@ export const QuarantineManagerModal: React.FC<QuarantineManagerModalProps> = ({
                   let statusBadgeClass = 'bg-amber-100 text-amber-800 border-amber-200';
                   if (log.status === 'Pending RMA') statusBadgeClass = 'bg-blue-100 text-blue-800 border-blue-200';
                   if (log.status === 'Written-Off') statusBadgeClass = 'bg-rose-100 text-rose-800 border-rose-200';
+                  if (log.status === 'RMA Resolved') statusBadgeClass = 'bg-teal-100 text-teal-800 border-teal-200';
                   if (log.status === 'Available' || log.dispositionAction === 'b_stock') statusBadgeClass = 'bg-emerald-100 text-emerald-800 border-emerald-200';
 
                   return (
@@ -572,7 +630,7 @@ export const QuarantineManagerModal: React.FC<QuarantineManagerModalProps> = ({
                             {log.serialOrImei}
                           </span>
                         ) : (
-                          <span>1 Unit</span>
+                          <span>{log.quarantinedQuantity || 1} Unit{(log.quarantinedQuantity || 1) > 1 ? 's' : ''}</span>
                         )}
                         <span className="font-bold text-slate-900">
                           {formatCurrency(log.costImpact, settings.currencySymbol)} (Cost)
@@ -728,13 +786,22 @@ export const QuarantineManagerModal: React.FC<QuarantineManagerModalProps> = ({
                     <select
                       id="damage-reason-select"
                       value={damageReason}
+                      disabled={isTerminalLog}
                       onChange={(e) => setDamageReason(e.target.value as DamageReason)}
-                      className="w-full px-3 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs text-slate-900 font-semibold focus:bg-white focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 focus:outline-hidden"
+                      className="w-full px-3 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs text-slate-900 font-semibold focus:bg-white focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 focus:outline-hidden disabled:opacity-60 disabled:cursor-not-allowed"
                     >
                       <option value="Out-of-box failure">Out-of-box failure</option>
+                      <option value="Screen cracked / Display defect">Screen cracked / Display defect</option>
+                      <option value="Water / Liquid damage">Water / Liquid damage</option>
+                      <option value="Customer return defect">Customer return defect</option>
+                      <option value="Transit / Delivery damage">Transit / Delivery damage</option>
+                      <option value="Cosmetic blemish / Scratches">Cosmetic blemish / Scratches</option>
+                      <option value="Battery defect / Swelling">Battery defect / Swelling</option>
+                      <option value="Motherboard / Power failure">Motherboard / Power failure</option>
                       <option value="Dropped in store">Dropped in store</option>
                       <option value="Water damage">Water damage</option>
                       <option value="Customer return">Customer return</option>
+                      <option value="Other">Other</option>
                     </select>
                   </div>
 
@@ -824,9 +891,10 @@ export const QuarantineManagerModal: React.FC<QuarantineManagerModalProps> = ({
                     <textarea
                       rows={2}
                       value={assessmentNotes}
+                      disabled={isTerminalLog}
                       onChange={(e) => setAssessmentNotes(e.target.value)}
                       placeholder="e.g., Tested display touch response, found cracked OLED layer behind glass. Verified with serial number..."
-                      className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs text-slate-900 focus:bg-white focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 focus:outline-hidden"
+                      className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs text-slate-900 focus:bg-white focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 focus:outline-hidden disabled:opacity-60 disabled:cursor-not-allowed"
                     />
                   </div>
 
@@ -838,17 +906,25 @@ export const QuarantineManagerModal: React.FC<QuarantineManagerModalProps> = ({
                       <input
                         type="text"
                         value={assessedBy}
+                        disabled={isTerminalLog}
                         onChange={(e) => setAssessedBy(e.target.value)}
-                        className="px-2.5 py-1 bg-slate-100 border border-slate-200 rounded-lg text-xs font-bold text-slate-900 focus:bg-white focus:outline-hidden"
+                        className="px-2.5 py-1 bg-slate-100 border border-slate-200 rounded-lg text-xs font-bold text-slate-900 focus:bg-white focus:outline-hidden disabled:opacity-60"
                       />
                     </div>
 
-                    <button
-                      type="submit"
-                      className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl shadow-xs transition-colors cursor-pointer"
-                    >
-                      Save Assessment Findings
-                    </button>
+                    {isTerminalLog ? (
+                      <span className="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-100 text-slate-500 font-bold rounded-xl border border-slate-200">
+                        <Lock className="w-3.5 h-3.5" />
+                        <span>Locked ({activeLog.status})</span>
+                      </span>
+                    ) : (
+                      <button
+                        type="submit"
+                        className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl shadow-xs transition-colors cursor-pointer"
+                      >
+                        Save Assessment Findings
+                      </button>
+                    )}
                   </div>
                 </form>
 
@@ -865,11 +941,18 @@ export const QuarantineManagerModal: React.FC<QuarantineManagerModalProps> = ({
                     </div>
                     <div>
                       <h4 className="font-bold text-slate-900 text-sm">Phase 3: Final Disposition Action</h4>
-                      <p className="text-[11px] text-slate-500">Select one of the three resolution paths to resolve this quarantined item</p>
+                      <p className="text-[11px] text-slate-500">
+                        {isTerminalLog
+                          ? 'This record has reached a final state and is locked for audit integrity.'
+                          : activeLog.status === 'Pending RMA'
+                          ? 'This unit is with the supplier — record the vendor RMA outcome below.'
+                          : 'Select one of the three resolution paths to resolve this quarantined item'}
+                      </p>
                     </div>
                   </div>
 
-                  {/* Three Distinct Resolution Action Buttons */}
+                  {/* Three Distinct Resolution Action Buttons (Only when Quarantined) */}
+                  {activeLog.status === 'Quarantined' && (
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                     
                     {/* Action 1 Button: Return to Vendor (RMA) */}
@@ -886,11 +969,6 @@ export const QuarantineManagerModal: React.FC<QuarantineManagerModalProps> = ({
                         <div className="w-8 h-8 rounded-lg bg-amber-100 text-amber-700 flex items-center justify-center">
                           <Truck className="w-4 h-4" />
                         </div>
-                        {activeLog.status === 'Pending RMA' && (
-                          <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-amber-200 text-amber-900">
-                            Active RMA
-                          </span>
-                        )}
                       </div>
                       <div>
                         <h5 className="font-black text-slate-900 text-xs">Return to Vendor (RMA)</h5>
@@ -914,11 +992,6 @@ export const QuarantineManagerModal: React.FC<QuarantineManagerModalProps> = ({
                         <div className="w-8 h-8 rounded-lg bg-rose-100 text-rose-700 flex items-center justify-center">
                           <Trash2 className="w-4 h-4" />
                         </div>
-                        {activeLog.status === 'Written-Off' && (
-                          <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-rose-200 text-rose-900">
-                            Scrapped
-                          </span>
-                        )}
                       </div>
                       <div>
                         <h5 className="font-black text-slate-900 text-xs">Write-Off (Scrap)</h5>
@@ -957,9 +1030,10 @@ export const QuarantineManagerModal: React.FC<QuarantineManagerModalProps> = ({
                     </button>
 
                   </div>
+                  )}
 
                   {/* SUB-FORM 1: Return to Vendor (RMA) Details */}
-                  {activeDispositionMode === 'rma' && (
+                  {activeLog.status === 'Quarantined' && activeDispositionMode === 'rma' && (
                     <div className="p-4 bg-amber-50/80 border border-amber-200 rounded-xl space-y-4 animate-in fade-in duration-200">
                       <div className="flex items-center justify-between">
                         <h5 className="font-bold text-amber-950 flex items-center gap-2">
@@ -1057,7 +1131,7 @@ export const QuarantineManagerModal: React.FC<QuarantineManagerModalProps> = ({
                   )}
 
                   {/* SUB-FORM 2: Write-Off (Scrap) Details */}
-                  {activeDispositionMode === 'write_off' && (
+                  {activeLog.status === 'Quarantined' && activeDispositionMode === 'write_off' && (
                     <div className="p-4 bg-rose-50/80 border border-rose-200 rounded-xl space-y-4 animate-in fade-in duration-200">
                       <div className="flex items-center justify-between">
                         <h5 className="font-bold text-rose-950 flex items-center gap-2">
@@ -1124,7 +1198,7 @@ export const QuarantineManagerModal: React.FC<QuarantineManagerModalProps> = ({
                   )}
 
                   {/* SUB-FORM 3: Move to B-Stock Details */}
-                  {activeDispositionMode === 'b_stock' && (
+                  {activeLog.status === 'Quarantined' && activeDispositionMode === 'b_stock' && (
                     <div className="p-4 bg-emerald-50/80 border border-emerald-200 rounded-xl space-y-4 animate-in fade-in duration-200">
                       <div className="flex items-center justify-between">
                         <h5 className="font-bold text-emerald-950 flex items-center gap-2">
@@ -1206,13 +1280,119 @@ export const QuarantineManagerModal: React.FC<QuarantineManagerModalProps> = ({
                     </div>
                   )}
 
+                  {/* Phase 3B: Resolve Pending Vendor RMA Panel */}
+                  {activeLog.status === 'Pending RMA' && (
+                    <div className="p-4 bg-blue-50/70 border border-blue-200 rounded-xl space-y-3">
+                      <div className="flex items-center justify-between">
+                        <h5 className="font-bold text-blue-950 flex items-center gap-2">
+                          <Truck className="w-4 h-4 text-blue-600" />
+                          <span>Resolve Pending Vendor RMA ({activeLog.rmaVendorName || 'Supplier'})</span>
+                        </h5>
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-blue-100 text-blue-800">
+                          Awaiting Supplier Outcome
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setRmaOutcome('vendor_replaced_repaired')}
+                          className={`p-2.5 rounded-xl border text-left text-[11px] cursor-pointer ${
+                            rmaOutcome === 'vendor_replaced_repaired'
+                              ? 'bg-emerald-50 border-emerald-400 font-bold text-emerald-950'
+                              : 'bg-white border-slate-200 text-slate-700'
+                          }`}
+                        >
+                          1. Replaced / Repaired → Restore Stock
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setRmaOutcome('vendor_credit_refund')}
+                          className={`p-2.5 rounded-xl border text-left text-[11px] cursor-pointer ${
+                            rmaOutcome === 'vendor_credit_refund'
+                              ? 'bg-teal-50 border-teal-400 font-bold text-teal-950'
+                              : 'bg-white border-slate-200 text-slate-700'
+                          }`}
+                        >
+                          2. Vendor Credit / Cash Refund
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setRmaOutcome('warranty_rejected')}
+                          className={`p-2.5 rounded-xl border text-left text-[11px] cursor-pointer ${
+                            rmaOutcome === 'warranty_rejected'
+                              ? 'bg-amber-50 border-amber-400 font-bold text-amber-950'
+                              : 'bg-white border-slate-200 text-slate-700'
+                          }`}
+                        >
+                          3. Warranty Rejected → Re-Quarantine
+                        </button>
+                      </div>
+
+                      {rmaOutcome === 'vendor_replaced_repaired' && activeLog.serialOrImei && (
+                        <input
+                          type="text"
+                          value={rmaReplacementImei}
+                          onChange={(e) => setRmaReplacementImei(e.target.value)}
+                          placeholder={`Optional new replacement IMEI (blank = restore ${activeLog.serialOrImei})`}
+                          className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-mono"
+                        />
+                      )}
+
+                      {rmaOutcome === 'vendor_credit_refund' && (
+                        <input
+                          type="number"
+                          min="0"
+                          value={rmaCreditAmount}
+                          onChange={(e) => setRmaCreditAmount(e.target.value)}
+                          placeholder={`Vendor credit / refund amount (${settings.currencySymbol})`}
+                          className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold"
+                        />
+                      )}
+
+                      <input
+                        type="text"
+                        value={rmaResolutionNotes}
+                        onChange={(e) => setRmaResolutionNotes(e.target.value)}
+                        placeholder="Vendor RMA resolution notes..."
+                        className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs"
+                      />
+
+                      <div className="flex justify-end">
+                        <button
+                          type="button"
+                          onClick={handleConfirmResolveRma}
+                          className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl shadow-xs cursor-pointer"
+                        >
+                          Confirm RMA Outcome
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Disposition History Audit (If already resolved) */}
                   {activeLog.phase === 'disposed' && (
                     <div className="p-3 bg-white rounded-xl border border-slate-200 text-[11px] space-y-1">
-                      <span className="font-bold text-slate-900">Disposition Record:</span>
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold text-slate-900">Disposition Record:</span>
+                        {isTerminalLog && (
+                          <span className="inline-flex items-center gap-1 text-[10px] font-bold text-slate-500">
+                            <Lock className="w-3 h-3" /> Finalized & Locked
+                          </span>
+                        )}
+                      </div>
                       <div className="text-slate-600">
                         {activeLog.dispositionAction === 'rma' && (
-                          <p>Returned to Vendor (RMA): <strong>{activeLog.rmaVendorName}</strong> | Tracking: {activeLog.rmaTrackingNumber || 'N/A'}</p>
+                          <>
+                            <p>Returned to Vendor (RMA): <strong>{activeLog.rmaVendorName}</strong> | Tracking: {activeLog.rmaTrackingNumber || 'N/A'}</p>
+                            {activeLog.status === 'RMA Resolved' && (
+                              <p className="text-teal-700 font-semibold mt-0.5">
+                                RMA Closed: {activeLog.rmaResolution === 'vendor_replaced_repaired' ? 'Replaced / Repaired & Restored' : 'Vendor Credit / Refund Received'}
+                                {activeLog.rmaReplacementImei ? ` (New IMEI: ${activeLog.rmaReplacementImei})` : ''}
+                                {activeLog.rmaCreditAmount !== undefined ? ` (${formatCurrency(activeLog.rmaCreditAmount, settings.currencySymbol)})` : ''}
+                              </p>
+                            )}
+                          </>
                         )}
                         {activeLog.dispositionAction === 'write_off' && (
                           <p>Scrapped / Written-Off: Loss of <strong>{formatCurrency(activeLog.lossRecordedAmount || activeLog.costImpact, settings.currencySymbol)}</strong> recorded under voucher <strong>{activeLog.expenseVoucherNumber}</strong></p>

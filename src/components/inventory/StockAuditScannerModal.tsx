@@ -64,7 +64,7 @@ interface StockAuditScannerModalProps {
   settings?: ShopSettings;
   currencySymbol?: string;
   targetProductId?: string | null; // Optional: focus on auditing a specific item
-  onProcessScanCode: (code: string) => {
+  onProcessScanCode: (code: string, targetProductId?: string | null) => {
     success: boolean;
     productName?: string;
     productId?: string;
@@ -74,7 +74,7 @@ interface StockAuditScannerModalProps {
     isDuplicate?: boolean;
     isImei?: boolean;
   };
-  onBatchCountImeis?: (imeis: string[]) => {
+  onBatchCountImeis?: (imeis: string[], targetProductId?: string | null) => {
     processedCount: number;
     matchedProductsCount: number;
     skippedCount: number;
@@ -182,7 +182,7 @@ export const StockAuditScannerModal: React.FC<StockAuditScannerModalProps> = ({
     lastScannedCodeRef.current = { code: cleanCode, time: now };
 
     const detectedInfo = detectScanCodeCategory(cleanCode);
-    const result = onProcessScanCode(cleanCode);
+    const result = onProcessScanCode(cleanCode, targetProductId);
 
     if (result.success) {
       if (soundEnabled) playSuccessBeep();
@@ -240,7 +240,7 @@ export const StockAuditScannerModal: React.FC<StockAuditScannerModalProps> = ({
 
       setScannedFeed((prev) => [feedItem, ...prev.slice(0, 49)]);
     }
-  }, [onProcessScanCode, soundEnabled]);
+  }, [onProcessScanCode, soundEnabled, targetProductId]);
 
   // Native BarcodeDetector loop (Throttled & Non-blocking)
   const startNativeDetectionLoop = useCallback((videoElem: HTMLVideoElement) => {
@@ -521,20 +521,27 @@ export const StockAuditScannerModal: React.FC<StockAuditScannerModalProps> = ({
       .filter((t) => t.length >= 3);
 
     if (rawTokens.length === 0) {
-      alert('Please enter at least one valid IMEI or Barcode.');
+      if (soundEnabled) playErrorBeep();
+      setLastScannedBanner({
+        code: 'Batch Input',
+        productName: 'Invalid Input',
+        type: 'Batch Entry',
+        success: false,
+        message: 'Please enter at least one valid IMEI or Barcode (minimum 3 characters).',
+      });
       return;
     }
 
     if (onBatchCountImeis) {
-      const summary = onBatchCountImeis(rawTokens);
+      const summary = onBatchCountImeis(rawTokens, targetProductId);
       if (soundEnabled) playSuccessBeep();
       setBatchText('');
       setLastScannedBanner({
         code: `${rawTokens.length} Codes`,
         productName: 'Batch Stock Count',
         type: 'Multi-IMEI / Barcodes',
-        success: true,
-        message: `Successfully processed ${summary.processedCount} items across ${summary.matchedProductsCount} products (${summary.skippedCount} duplicates/skipped).`,
+        success: summary.processedCount > 0,
+        message: `Processed ${summary.processedCount} items across ${summary.matchedProductsCount} products (${summary.skippedCount} duplicates/skipped).`,
       });
     } else {
       // Fallback: sequential scan

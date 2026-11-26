@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { 
   ArrowLeft, 
   Search, 
@@ -37,8 +37,10 @@ import {
   PackageCheck,
   Boxes
 } from 'lucide-react';
-import { Customer, Sale, SaleItem, ShopSettings, PaymentMethod, PreOrder } from '../../types';
+import { Customer, Sale, SaleItem, ShopSettings, PaymentMethod, PreOrder, StaffUser, StaffRole, RolePermissions } from '../../types';
 import { StorageService } from '../../utils/storage';
+import { checkUserPermission } from '../../utils/permissionUtils';
+import { AuditLogger } from '../../utils/auditLogger';
 import { formatCurrency, formatDateTime, formatDate, formatImei, formatDualImei, getCategoryLabel, getPaymentMethodInfo } from '../../utils/formatters';
 import { exportToCsv } from '../../utils/reportUtils';
 import { exportReportToPdf } from '../../utils/pdfExportUtils';
@@ -51,6 +53,8 @@ interface CustomerDetailsViewProps {
   sales: Sale[];
   preOrders?: PreOrder[];
   settings: ShopSettings;
+  currentStaffUser?: StaffUser | null;
+  rolePermissions?: Record<StaffRole, RolePermissions>;
   onBack: () => void;
   onSelectCustomer: (customerId: string) => void;
   onSaveCustomer: (customer: Customer) => void;
@@ -63,6 +67,8 @@ export const CustomerDetailsView: React.FC<CustomerDetailsViewProps> = ({
   sales,
   preOrders,
   settings,
+  currentStaffUser,
+  rolePermissions,
   onBack,
   onSelectCustomer,
   onSaveCustomer,
@@ -70,10 +76,24 @@ export const CustomerDetailsView: React.FC<CustomerDetailsViewProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<'sales' | 'devices' | 'insights' | 'preorders'>('sales');
   const [searchQuery, setSearchQuery] = useState<string>('');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'completed' | 'refunded'>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'completed' | 'partially_refunded' | 'refunded'>('all');
   const [paymentFilter, setPaymentFilter] = useState<string>('all');
   const [sortField, setSortField] = useState<'date' | 'grandTotal' | 'itemsCount'>('date');
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('desc');
+  const [creditTick, setCreditTick] = useState<number>(0);
+
+  useEffect(() => {
+    const onDataUpdate = () => setCreditTick(t => t + 1);
+    window.addEventListener('mobileshop_data_updated', onDataUpdate);
+    return () => window.removeEventListener('mobileshop_data_updated', onDataUpdate);
+  }, []);
+
+  const canManageCreditAndPoints = Boolean(
+    checkUserPermission(currentStaffUser, 'canApproveCreditSale', rolePermissions) ||
+      checkUserPermission(currentStaffUser, 'canDeleteRecords', rolePermissions) ||
+      currentStaffUser?.role === 'Owner' ||
+      currentStaffUser?.role === 'Manager'
+  );
 
   // Edit Customer Modal state
   const [isEditModalOpen, setIsEditModalOpen] = useState<boolean>(false);
@@ -83,6 +103,11 @@ export const CustomerDetailsView: React.FC<CustomerDetailsViewProps> = ({
   const [editAddress, setEditAddress] = useState<string>(customer.address || '');
   const [editNrc, setEditNrc] = useState<string>(customer.nrcNumber || '');
   const [editLoyaltyPoints, setEditLoyaltyPoints] = useState<number>(customer.loyaltyPoints || 0);
+  const [editCreditLimit, setEditCreditLimit] = useState<number>(customer.creditLimit ?? 5000000);
+  const [editCreditStatus, setEditCreditStatus] = useState<'allowed' | 'warning' | 'blocked'>(customer.creditStatus || 'allowed');
+  const [editGuarantorName, setEditGuarantorName] = useState<string>(customer.guarantorName || '');
+  const [editGuarantorPhone, setEditGuarantorPhone] = useState<string>(customer.guarantorPhone || '');
+  const [editGuarantorNrc, setEditGuarantorNrc] = useState<string>(customer.guarantorNrc || '');
   const [editNotes, setEditNotes] = useState<string>(customer.notes || '');
 
   // Reset edit form when customer changes
@@ -93,10 +118,15 @@ export const CustomerDetailsView: React.FC<CustomerDetailsViewProps> = ({
     setEditAddress(customer.address || '');
     setEditNrc(customer.nrcNumber || '');
     setEditLoyaltyPoints(customer.loyaltyPoints || 0);
+    setEditCreditLimit(customer.creditLimit ?? 5000000);
+    setEditCreditStatus(customer.creditStatus || 'allowed');
+    setEditGuarantorName(customer.guarantorName || '');
+    setEditGuarantorPhone(customer.guarantorPhone || '');
+    setEditGuarantorNrc(customer.guarantorNrc || '');
     setEditNotes(customer.notes || '');
   }, [customer]);
 
-  // Find all past sales for this customer
+  // Find all past sales for this customer (respect explicit customerId when present)
   const customerSales = useMemo(() => {
     const custId = customer.id.toLowerCase();
     const custPhone = customer.phone ? customer.phone.replace(/\D/g, '') : '';
@@ -104,22 +134,25 @@ export const CustomerDetailsView: React.FC<CustomerDetailsViewProps> = ({
 
     return sales.filter(s => {
       // 1. Direct ID match
-      if (s.customerId && s.customerId.toLowerCase() === custId) return true;
-      
-      // 2. Phone match
+      if (s.customerId) {
+        return s.customerId.toLowerCase() === custId;
+      }
+
+      // 2. Fallback only for legacy/walk-in records missing customerId
       if (custPhone && s.customerPhone) {
         const salePhoneClean = s.customerPhone.replace(/\D/g, '');
         if (salePhoneClean && salePhoneClean === custPhone) return true;
       }
 
-      // 3. Name match
-      if (s.customerName && s.customerName.toLowerCase().trim() === custName) return true;
+      if (s.customerName && custName && custName !== 'walk-in customer' && s.customerName.toLowerCase().trim() === custName) {
+        return true;
+      }
 
       return false;
     }).sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
   }, [sales, customer]);
 
-  // Find all pre-orders for this customer
+  // Find all pre-orders for this customer (respect explicit customerId when present)
   const customerPreOrders = useMemo(() => {
     const allPreOrders = preOrders || StorageService.getPreOrders();
     const custId = customer.id.toLowerCase();
@@ -127,30 +160,38 @@ export const CustomerDetailsView: React.FC<CustomerDetailsViewProps> = ({
     const custName = customer.name.toLowerCase().trim();
 
     return allPreOrders.filter(po => {
-      // 1. Direct ID match
-      if (po.customerId && po.customerId.toLowerCase() === custId) return true;
+      if (po.customerId) {
+        return po.customerId.toLowerCase() === custId;
+      }
 
-      // 2. Phone match
       if (custPhone && po.customerPhone) {
         const poPhoneClean = po.customerPhone.replace(/\D/g, '');
         if (poPhoneClean && poPhoneClean === custPhone) return true;
       }
 
-      // 3. Name match
-      if (po.customerName && po.customerName.toLowerCase().trim() === custName) return true;
+      if (po.customerName && custName && custName !== 'walk-in customer' && po.customerName.toLowerCase().trim() === custName) {
+        return true;
+      }
 
       return false;
     }).sort((a, b) => new Date(b.orderDate).getTime() - new Date(a.orderDate).getTime());
   }, [preOrders, customer]);
+
+  const customerCreditContracts = useMemo(() => {
+    const custId = customer.id.toLowerCase();
+    return StorageService.getCreditSales().filter(
+      c => (c.customerId || '').toLowerCase() === custId
+    );
+  }, [customer.id, creditTick]);
 
   // Financial & Transaction Totals Calculations
   const metrics = useMemo(() => {
     let completedSpent = 0;
     let refundedAmount = 0;
     let completedCount = 0;
+    let partialRefundCount = 0;
     let refundedCount = 0;
     let totalUnits = 0;
-    let totalBalanceDue = 0;
     let totalDiscountReceived = 0;
     let lastPurchaseDate: string | null = null;
 
@@ -158,13 +199,18 @@ export const CustomerDetailsView: React.FC<CustomerDetailsViewProps> = ({
     const categoryTotals: Record<string, { revenue: number; units: number }> = {};
 
     customerSales.forEach(sale => {
-      const isCompleted = sale.status === 'completed';
+      if (sale.status === 'voided') return;
+      const isCompleted = sale.status === 'completed' || sale.status === 'partially_refunded';
       const isRefunded = sale.status === 'refunded';
 
       if (isCompleted) {
-        completedSpent += sale.grandTotal;
+        const netSaleTotal = Math.max(0, (sale.grandTotal || 0) - (sale.totalRefundedAmount || 0));
+        completedSpent += netSaleTotal;
         completedCount++;
-        totalBalanceDue += sale.balanceDue || 0;
+        if (sale.status === 'partially_refunded') {
+          partialRefundCount++;
+          refundedAmount += sale.totalRefundedAmount || 0;
+        }
         totalDiscountReceived += sale.discountTotal || 0;
 
         if (!lastPurchaseDate || new Date(sale.date) > new Date(lastPurchaseDate)) {
@@ -173,17 +219,23 @@ export const CustomerDetailsView: React.FC<CustomerDetailsViewProps> = ({
 
         // Payment count
         const method = sale.paymentMethod || 'cash';
-        paymentCounts[method] = (paymentCounts[method] || 0) + sale.grandTotal;
+        paymentCounts[method] = (paymentCounts[method] || 0) + netSaleTotal;
 
-        // Categories
+        // Categories (exclude refunded items if item-level refundedQty exists)
         sale.items.forEach(item => {
-          totalUnits += item.quantity || 1;
+          const refundedQty = item.refundedQuantity || 0;
+          const activeQty = Math.max(0, (item.quantity || 1) - refundedQty);
+          if (activeQty <= 0) return;
+          totalUnits += activeQty;
           const cat = item.category || 'accessories';
           if (!categoryTotals[cat]) {
             categoryTotals[cat] = { revenue: 0, units: 0 };
           }
-          categoryTotals[cat].revenue += item.finalPrice || (item.unitPrice * item.quantity);
-          categoryTotals[cat].units += item.quantity || 1;
+          const lineNet = item.quantity > 0
+            ? Math.round(((item.finalPrice || item.unitPrice * item.quantity) / item.quantity) * activeQty)
+            : 0;
+          categoryTotals[cat].revenue += lineNet;
+          categoryTotals[cat].units += activeQty;
         });
       } else if (isRefunded) {
         refundedAmount += sale.grandTotal;
@@ -191,12 +243,22 @@ export const CustomerDetailsView: React.FC<CustomerDetailsViewProps> = ({
       }
     });
 
+    // Live Accounts Receivable balance from CreditSaleRecords (cleared on repayments)
+    const activeCreditContracts = customerCreditContracts.filter(
+      c => c.status !== 'cancelled' && c.status !== 'bad_debt' && c.status !== 'paid'
+    );
+    const totalBalanceDue = activeCreditContracts.reduce(
+      (sum, c) => sum + Math.max(0, c.remainingBalance || 0),
+      0
+    );
+
     const netSpent = completedSpent;
     const avgOrderValue = completedCount > 0 ? completedSpent / completedCount : 0;
 
     return {
       totalSalesCount: customerSales.length,
       completedCount,
+      partialRefundCount,
       refundedCount,
       completedSpent,
       refundedAmount,
@@ -209,7 +271,7 @@ export const CustomerDetailsView: React.FC<CustomerDetailsViewProps> = ({
       paymentCounts,
       categoryTotals,
     };
-  }, [customerSales]);
+  }, [customerSales, customerCreditContracts]);
 
   // Serialized Devices & Phone Purchases
   const purchasedDevices = useMemo(() => {
@@ -224,8 +286,9 @@ export const CustomerDetailsView: React.FC<CustomerDetailsViewProps> = ({
     }> = [];
 
     customerSales.forEach(sale => {
-      if (sale.status === 'refunded') return;
+      if (sale.status === 'refunded' || sale.status === 'voided') return;
       sale.items.forEach((item, idx) => {
+        if ((item.refundedQuantity || 0) >= (item.quantity || 1)) return;
         const hasImei = Boolean(item.imei || item.imei2);
         const isDeviceCategory = isPhoneCategory(item.category) || item.category === 'gadgets';
         
@@ -368,18 +431,48 @@ export const CustomerDetailsView: React.FC<CustomerDetailsViewProps> = ({
 
   const handleSaveEditForm = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editName || !editPhone) return;
+    if (!editName.trim() || !editPhone.trim()) return;
+
+    const nextLoyalty = canManageCreditAndPoints ? Math.max(0, Math.round(Number(editLoyaltyPoints) || 0)) : customer.loyaltyPoints;
+    const nextCreditLimit = canManageCreditAndPoints ? Math.max(0, Math.round(Number(editCreditLimit) || 0)) : customer.creditLimit;
+    const nextCreditStatus = canManageCreditAndPoints ? editCreditStatus : (customer.creditStatus || 'allowed');
 
     const updatedCustomer: Customer = {
       ...customer,
-      name: editName,
-      phone: editPhone,
-      email: editEmail || undefined,
-      address: editAddress || undefined,
-      nrcNumber: editNrc || undefined,
-      loyaltyPoints: editLoyaltyPoints,
-      notes: editNotes || undefined,
+      name: editName.trim(),
+      phone: editPhone.trim(),
+      email: editEmail.trim() || undefined,
+      address: editAddress.trim() || undefined,
+      nrcNumber: editNrc.trim() || undefined,
+      loyaltyPoints: nextLoyalty,
+      creditLimit: nextCreditLimit,
+      creditStatus: nextCreditStatus,
+      guarantorName: editGuarantorName.trim() || undefined,
+      guarantorPhone: editGuarantorPhone.trim() || undefined,
+      guarantorNrc: editGuarantorNrc.trim() || undefined,
+      notes: editNotes.trim() || undefined,
     };
+
+    const sensitiveChanged =
+      nextLoyalty !== customer.loyaltyPoints ||
+      nextCreditLimit !== customer.creditLimit ||
+      nextCreditStatus !== (customer.creditStatus || 'allowed');
+
+    if (sensitiveChanged) {
+      AuditLogger.log({
+        actionType: 'CUSTOMER_UPDATED',
+        category: 'sales',
+        severity: nextCreditStatus === 'blocked' ? 'warning' : 'info',
+        summary: `Updated credit/loyalty governance for customer ${updatedCustomer.name} (Points: ${customer.loyaltyPoints} -> ${nextLoyalty}, Credit Status: ${customer.creditStatus || 'allowed'} -> ${nextCreditStatus})`,
+        details: {
+          targetId: updatedCustomer.id,
+          customerName: updatedCustomer.name,
+          previousValue: `Pts:${customer.loyaltyPoints} | Limit:${customer.creditLimit || 5000000} | Status:${customer.creditStatus || 'allowed'}`,
+          newValue: `Pts:${nextLoyalty} | Limit:${nextCreditLimit || 5000000} | Status:${nextCreditStatus}`,
+        },
+        staffUser: currentStaffUser,
+      });
+    }
 
     onSaveCustomer(updatedCustomer);
     setIsEditModalOpen(false);
@@ -766,8 +859,19 @@ export const CustomerDetailsView: React.FC<CustomerDetailsViewProps> = ({
                     statusFilter === 'completed' ? 'bg-white text-emerald-700 shadow-2xs' : 'text-slate-500 hover:text-slate-900'
                   }`}
                 >
-                  Completed ({metrics.completedCount})
+                  Completed ({metrics.completedCount - metrics.partialRefundCount})
                 </button>
+                {metrics.partialRefundCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setStatusFilter('partially_refunded')}
+                    className={`px-2.5 py-1 rounded-lg font-bold transition-all ${
+                      statusFilter === 'partially_refunded' ? 'bg-white text-amber-700 shadow-2xs' : 'text-slate-500 hover:text-slate-900'
+                    }`}
+                  >
+                    Partial Refund ({metrics.partialRefundCount})
+                  </button>
+                )}
                 {metrics.refundedCount > 0 && (
                   <button
                     type="button"
@@ -849,6 +953,7 @@ export const CustomerDetailsView: React.FC<CustomerDetailsViewProps> = ({
                     {filteredSales.map(sale => {
                       const payInfo = getPaymentMethodInfo(sale.paymentMethod);
                       const isRefunded = sale.status === 'refunded';
+                      const isPartialRefund = sale.status === 'partially_refunded';
 
                       return (
                         <tr 
@@ -862,6 +967,10 @@ export const CustomerDetailsView: React.FC<CustomerDetailsViewProps> = ({
                               {isRefunded ? (
                                 <span className="px-1.5 py-0.5 rounded-full bg-rose-100 text-rose-800 text-[10px] font-black">
                                   REFUNDED
+                                </span>
+                              ) : isPartialRefund ? (
+                                <span className="px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-black">
+                                  PARTIAL REFUND
                                 </span>
                               ) : (
                                 <span className="px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-black">
@@ -1358,7 +1467,7 @@ export const CustomerDetailsView: React.FC<CustomerDetailsViewProps> = ({
               </button>
             </div>
 
-            <form onSubmit={handleSaveEditForm} className="p-6 space-y-4">
+            <form onSubmit={handleSaveEditForm} className="p-6 space-y-4 max-h-[80vh] overflow-y-auto">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">Full Name *</label>
@@ -1417,16 +1526,89 @@ export const CustomerDetailsView: React.FC<CustomerDetailsViewProps> = ({
                 />
               </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Loyalty Points Balance</label>
-                <input
-                  type="number"
-                  value={editLoyaltyPoints === 0 ? '' : editLoyaltyPoints}
-                  onFocus={(e) => e.target.select()}
-                  onClick={(e) => e.currentTarget.select()}
-                  onChange={(e) => setEditLoyaltyPoints(parseInt(e.target.value) || 0)}
-                  className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-bold text-amber-700 focus:ring-2 focus:ring-indigo-500"
-                />
+              {/* Guarantor Details */}
+              <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 space-y-2">
+                <p className="text-[11px] font-bold text-slate-700 uppercase tracking-wider">Default Guarantor Info (Credit Sales)</p>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <input
+                    type="text"
+                    placeholder="Guarantor Name"
+                    value={editGuarantorName}
+                    onChange={(e) => setEditGuarantorName(e.target.value)}
+                    className="px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs"
+                  />
+                  <input
+                    type="text"
+                    placeholder="Guarantor Phone"
+                    value={editGuarantorPhone}
+                    onChange={(e) => setEditGuarantorPhone(e.target.value)}
+                    className="px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-mono"
+                  />
+                  <input
+                    type="text"
+                    placeholder="Guarantor NRC"
+                    value={editGuarantorNrc}
+                    onChange={(e) => setEditGuarantorNrc(e.target.value)}
+                    className="px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-mono"
+                  />
+                </div>
+              </div>
+
+              {/* Governed Fields: Loyalty Points & Credit Facility */}
+              <div className="p-3 bg-indigo-50/50 rounded-xl border border-indigo-200 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-bold text-indigo-900 uppercase tracking-wider">
+                    Loyalty & Credit Governance
+                  </span>
+                  {!canManageCreditAndPoints && (
+                    <span className="text-[10px] font-semibold text-amber-700 bg-amber-50 px-2 py-0.5 rounded border border-amber-200">
+                      Manager/Owner permission required
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">Loyalty Points</label>
+                    <input
+                      type="number"
+                      min="0"
+                      disabled={!canManageCreditAndPoints}
+                      value={editLoyaltyPoints === 0 ? '' : editLoyaltyPoints}
+                      onFocus={(e) => e.target.select()}
+                      onClick={(e) => e.currentTarget.select()}
+                      onChange={(e) => setEditLoyaltyPoints(Math.max(0, parseInt(e.target.value) || 0))}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-bold text-amber-700 bg-white disabled:bg-slate-100 disabled:text-slate-400"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">Credit Limit ({settings.currencySymbol})</label>
+                    <input
+                      type="number"
+                      min="0"
+                      disabled={!canManageCreditAndPoints}
+                      value={editCreditLimit === 0 ? '' : editCreditLimit}
+                      onFocus={(e) => e.target.select()}
+                      onChange={(e) => setEditCreditLimit(Math.max(0, parseFloat(e.target.value) || 0))}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-mono font-bold bg-white disabled:bg-slate-100 disabled:text-slate-400"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">Credit Status</label>
+                    <select
+                      disabled={!canManageCreditAndPoints}
+                      value={editCreditStatus}
+                      onChange={(e) => setEditCreditStatus(e.target.value as 'allowed' | 'warning' | 'blocked')}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-bold bg-white disabled:bg-slate-100 disabled:text-slate-400"
+                    >
+                      <option value="allowed">Allowed</option>
+                      <option value="warning">Warning (Review)</option>
+                      <option value="blocked">Blocked (Cash Only)</option>
+                    </select>
+                  </div>
+                </div>
               </div>
 
               <div>

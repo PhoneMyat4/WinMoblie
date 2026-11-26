@@ -61,15 +61,47 @@ export const FocDistributionModal: React.FC<FocDistributionModalProps> = ({
   // Double-Deduction Prevention Accounting Option
   const [recordAsExpense, setRecordAsExpense] = useState(true);
 
-  // Success Voucher Slip state
+  // Success Voucher Slip state & inline validation
   const [generatedVoucher, setGeneratedVoucher] = useState<FocDistributionRecord | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
 
   // Locations
   const locations: StoreLocation[] = useMemo(() => StorageService.getLocations(), []);
   const activeLocationId = StorageService.getActiveLocationId();
   const [selectedLocationId, setSelectedLocationId] = useState(activeLocationId || locations[0]?.id || 'loc_main');
 
-  // Filter products that have stock > 0
+  // Helper: branch-scoped sellable stock & sellable IMEIs for selectedLocationId
+  const getBranchSellableForLocation = (prod: Product, locId: string): number => {
+    if (
+      prod.itemStatus === 'Quarantined' ||
+      prod.itemStatus === 'Pending RMA' ||
+      prod.itemStatus === 'Written-Off'
+    ) {
+      return 0;
+    }
+    const globalSellable = Math.max(0, (Number(prod.stock) || 0) - (Number(prod.quarantinedStock) || 0));
+    const branchInv = StorageService.getBranchProductStock(prod.id, locId);
+    const branchAvail = Math.max(0, Number(branchInv?.availableStock ?? branchInv?.onHandStock ?? 0));
+    const base = Math.min(globalSellable, branchAvail);
+    if (isPhoneCategory(prod.category) && prod.imeiPairs && prod.imeiPairs.length > 0) {
+      const pairsHere = prod.imeiPairs.filter(
+        p =>
+          p.status !== 'In Transit' &&
+          p.status !== 'Quarantined' &&
+          p.status !== 'Pending RMA' &&
+          p.status !== 'Written-Off' &&
+          p.status !== 'RMA' &&
+          p.status !== 'Defective' &&
+          p.status !== 'Sold' &&
+          !prod.quarantinedImeis?.includes(p.imei1) &&
+          (!p.locationId || p.locationId === locId)
+      ).length;
+      return Math.min(base, pairsHere);
+    }
+    return base;
+  };
+
+  // Filter products that match search
   const availableProducts = useMemo(() => {
     return products.filter(p => {
       const matchesSearch = 
@@ -87,7 +119,52 @@ export const FocDistributionModal: React.FC<FocDistributionModalProps> = ({
 
   const isPhone = selectedProduct ? isPhoneCategory(selectedProduct.category) : false;
 
-  const totalCost = (selectedProduct?.costPrice || 0) * quantity;
+  const selectedBranchSellable = useMemo(() => {
+    if (!selectedProduct) return 0;
+    return getBranchSellableForLocation(selectedProduct, selectedLocationId);
+  }, [selectedProduct, selectedLocationId]);
+
+  const sellableImeisForSelected = useMemo(() => {
+    if (!selectedProduct) return [];
+    if (selectedProduct.imeiPairs && selectedProduct.imeiPairs.length > 0) {
+      return selectedProduct.imeiPairs
+        .filter(
+          p =>
+            p.status !== 'In Transit' &&
+            p.status !== 'Quarantined' &&
+            p.status !== 'Pending RMA' &&
+            p.status !== 'Written-Off' &&
+            p.status !== 'RMA' &&
+            p.status !== 'Defective' &&
+            p.status !== 'Sold' &&
+            !selectedProduct.quarantinedImeis?.includes(p.imei1) &&
+            (!p.locationId || p.locationId === selectedLocationId)
+        )
+        .map(p => p.imei1);
+    }
+    return (selectedProduct.imeiList || []).filter(
+      im => !selectedProduct.quarantinedImeis?.includes(im)
+    );
+  }, [selectedProduct, selectedLocationId]);
+
+  const matchedSelectedPair = useMemo(() => {
+    if (!selectedProduct || !selectedImei || !selectedProduct.imeiPairs) return undefined;
+    return selectedProduct.imeiPairs.find(p => p.imei1 === selectedImei || p.imei2 === selectedImei);
+  }, [selectedProduct, selectedImei]);
+
+  const resolvedUnitCost = useMemo(() => {
+    if (!selectedProduct) return 0;
+    if (
+      matchedSelectedPair?.costPrice !== undefined &&
+      matchedSelectedPair?.costPrice !== null &&
+      Number.isFinite(Number(matchedSelectedPair.costPrice))
+    ) {
+      return Math.max(0, Number(matchedSelectedPair.costPrice));
+    }
+    return Math.max(0, Number(selectedProduct.costPrice) || 0);
+  }, [selectedProduct, matchedSelectedPair]);
+
+  const totalCost = resolvedUnitCost * quantity;
   const totalRetailValue = (selectedProduct?.sellingPrice || 0) * quantity;
 
   // Selected final reason text
@@ -99,25 +176,32 @@ export const FocDistributionModal: React.FC<FocDistributionModalProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    setFormError(null);
     if (!selectedProduct) {
-      alert('လက်ဆောင်ထုတ်ပေးမည့် ပစ္စည်းကို ရွေးချယ်ပေးပါ (Please select a product).');
+      setFormError('လက်ဆောင်ထုတ်ပေးမည့် ပစ္စည်းကို ရွေးချယ်ပေးပါ (Please select a product).');
       return;
     }
     if (quantity <= 0) {
-      alert('ထုတ်ပေးမည့် အရေအတွက်ကို မှန်ကန်စွာ ထည့်ပါ (Invalid quantity).');
+      setFormError('ထုတ်ပေးမည့် အရေအတွက်ကို မှန်ကန်စွာ ထည့်ပါ (Invalid quantity).');
       return;
     }
-    if (selectedProduct.stock < quantity) {
-      alert(`လက်ကျန်ပစ္စည်း မလုံလောက်ပါ (Insufficient stock: only ${selectedProduct.stock} available).`);
+    if (isPhone && quantity > 1) {
+      setFormError('ဖုန်းများအတွက် တစ်ကြိမ်လျှင် ၁ လုံးသာ FOC ထုတ်ပေးနိုင်ပါသည် (Serialized phones must be issued 1 unit per slip).');
+      return;
+    }
+    if (selectedBranchSellable < quantity) {
+      setFormError(`ရွေးချယ်ထားသော ဆိုင်ခွဲတွင် လက်ကျန်ပစ္စည်း မလုံလောက်ပါ (Insufficient branch sellable stock: only ${selectedBranchSellable} available).`);
       return;
     }
     if (!recipientName.trim()) {
-      alert('လက်ဆောင်လက်ခံသူ အမည်ကို ထည့်သွင်းပေးပါ (Recipient name is required).');
+      setFormError('လက်ဆောင်လက်ခံသူ အမည်ကို ထည့်သွင်းပေးပါ (Recipient name is required).');
       return;
     }
-    if (isPhone && !selectedImei && selectedProduct.imeiList && selectedProduct.imeiList.length > 0) {
-      alert('ဖုန်းအတွက် သက်ဆိုင်ရာ IMEI ကို ရွေးချယ်ပေးပါ (Please select an IMEI).');
-      return;
+    if (isPhone && sellableImeisForSelected.length > 0) {
+      if (!selectedImei || !sellableImeisForSelected.includes(selectedImei)) {
+        setFormError('ဖုန်းအတွက် ဤဆိုင်ခွဲတွင် ရောင်းနိုင်သော IMEI ကို ရွေးချယ်ပေးပါ (Please select a valid branch-available IMEI).');
+        return;
+      }
     }
 
     const voucherNumber = StorageService.generateNextGiftVoucherNumber();
@@ -134,7 +218,7 @@ export const FocDistributionModal: React.FC<FocDistributionModalProps> = ({
       brand: selectedProduct.brand,
       category: selectedProduct.category,
       quantity,
-      unitCost: selectedProduct.costPrice || 0,
+      unitCost: resolvedUnitCost,
       originalPrice: selectedProduct.sellingPrice || 0,
       totalCost,
       totalRetailValue,
@@ -387,6 +471,12 @@ export const FocDistributionModal: React.FC<FocDistributionModalProps> = ({
           ) : (
             /* ================= New Distribution Form ================= */
             <form onSubmit={handleSubmit} className="space-y-4">
+              {formError && (
+                <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs font-bold text-rose-800 flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <span>{formError}</span>
+                </div>
+              )}
               
               {/* Product Picker */}
               <div className="space-y-1.5">
@@ -410,10 +500,31 @@ export const FocDistributionModal: React.FC<FocDistributionModalProps> = ({
                 <select
                   value={selectedProductId}
                   onChange={(e) => {
-                    setSelectedProductId(e.target.value);
-                    const prod = products.find(p => p.id === e.target.value);
-                    if (prod && prod.imeiList && prod.imeiList.length > 0) {
-                      setSelectedImei(prod.imeiList[0]);
+                    const nextId = e.target.value;
+                    setSelectedProductId(nextId);
+                    setFormError(null);
+                    const prod = products.find(p => p.id === nextId);
+                    if (prod && isPhoneCategory(prod.category)) {
+                      setQuantity(1);
+                    }
+                    if (prod) {
+                      const validImeis = prod.imeiPairs && prod.imeiPairs.length > 0
+                        ? prod.imeiPairs
+                            .filter(
+                              p =>
+                                p.status !== 'In Transit' &&
+                                p.status !== 'Quarantined' &&
+                                p.status !== 'Pending RMA' &&
+                                p.status !== 'Written-Off' &&
+                                p.status !== 'RMA' &&
+                                p.status !== 'Defective' &&
+                                p.status !== 'Sold' &&
+                                !prod.quarantinedImeis?.includes(p.imei1) &&
+                                (!p.locationId || p.locationId === selectedLocationId)
+                            )
+                            .map(p => p.imei1)
+                        : (prod.imeiList || []).filter(im => !prod.quarantinedImeis?.includes(im));
+                      setSelectedImei(validImeis[0] || '');
                     } else {
                       setSelectedImei('');
                     }
@@ -421,11 +532,14 @@ export const FocDistributionModal: React.FC<FocDistributionModalProps> = ({
                   className="w-full px-3 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-slate-900 focus:ring-2 focus:ring-purple-500 outline-hidden cursor-pointer"
                 >
                   <option value="">-- Choose Item from Inventory ({availableProducts.length} items) --</option>
-                  {availableProducts.map(p => (
-                    <option key={p.id} value={p.id} disabled={p.stock <= 0}>
-                      {p.name} {p.color ? `(${p.color})` : ''} - Stock: {p.stock} | Cost: {formatCurrency(p.costPrice || 0, settings.currencySymbol)} | Retail: {formatCurrency(p.sellingPrice || 0, settings.currencySymbol)}
-                    </option>
-                  ))}
+                  {availableProducts.map(p => {
+                    const branchQty = getBranchSellableForLocation(p, selectedLocationId);
+                    return (
+                      <option key={p.id} value={p.id} disabled={branchQty <= 0}>
+                        {p.name} {p.color ? `(${p.color})` : ''} - Branch Stock: {branchQty} | Cost: {formatCurrency(p.costPrice || 0, settings.currencySymbol)} | Retail: {formatCurrency(p.sellingPrice || 0, settings.currencySymbol)}
+                      </option>
+                    );
+                  })}
                 </select>
 
                 {/* Selected Product Card Preview */}
@@ -436,13 +550,13 @@ export const FocDistributionModal: React.FC<FocDistributionModalProps> = ({
                       <div className="flex items-center gap-2 text-[11px] text-purple-700 mt-0.5">
                         <span>Brand: <strong>{selectedProduct.brand}</strong></span>
                         <span>•</span>
-                        <span>Available Stock: <strong className="text-emerald-700">{selectedProduct.stock} units</strong></span>
+                        <span>Branch Sellable: <strong className={selectedBranchSellable > 0 ? 'text-emerald-700' : 'text-rose-600'}>{selectedBranchSellable} units</strong></span>
                       </div>
                     </div>
                     <div className="text-right">
                       <span className="text-[10px] text-slate-500 block">Unit Cost / Retail:</span>
                       <span className="font-mono font-bold text-slate-800">
-                        {formatCurrency(selectedProduct.costPrice || 0, settings.currencySymbol)} / {formatCurrency(selectedProduct.sellingPrice || 0, settings.currencySymbol)}
+                        {formatCurrency(resolvedUnitCost, settings.currencySymbol)} / {formatCurrency(selectedProduct.sellingPrice || 0, settings.currencySymbol)}
                       </span>
                     </div>
                   </div>
@@ -458,14 +572,15 @@ export const FocDistributionModal: React.FC<FocDistributionModalProps> = ({
                   <input
                     type="number"
                     min="1"
-                    max={selectedProduct ? selectedProduct.stock : 999}
+                    max={isPhone ? 1 : (selectedProduct ? selectedBranchSellable : 999)}
+                    disabled={isPhone}
                     value={quantity}
                     onChange={(e) => setQuantity(Math.max(1, parseInt(e.target.value) || 1))}
-                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 focus:ring-2 focus:ring-purple-500 outline-hidden font-mono"
+                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 focus:ring-2 focus:ring-purple-500 outline-hidden font-mono disabled:bg-slate-100"
                   />
                   {selectedProduct && (
                     <span className="text-[10px] text-slate-500 mt-0.5 block">
-                      Max available: {selectedProduct.stock}
+                      {isPhone ? '1 unit max per serialized phone gift slip' : `Max branch available: ${selectedBranchSellable}`}
                     </span>
                   )}
                 </div>
@@ -476,7 +591,11 @@ export const FocDistributionModal: React.FC<FocDistributionModalProps> = ({
                   </label>
                   <select
                     value={selectedLocationId}
-                    onChange={(e) => setSelectedLocationId(e.target.value)}
+                    onChange={(e) => {
+                      setSelectedLocationId(e.target.value);
+                      setSelectedImei('');
+                      setFormError(null);
+                    }}
                     className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs text-slate-800 focus:ring-2 focus:ring-purple-500 outline-hidden"
                   >
                     {locations.map(loc => (
@@ -489,7 +608,7 @@ export const FocDistributionModal: React.FC<FocDistributionModalProps> = ({
               </div>
 
               {/* Serial / IMEI Selector for phones */}
-              {isPhone && selectedProduct && selectedProduct.imeiList && selectedProduct.imeiList.length > 0 && (
+              {isPhone && selectedProduct && sellableImeisForSelected.length > 0 && (
                 <div className="bg-indigo-50 border border-indigo-200 rounded-xl p-3 space-y-1">
                   <label className="block text-[11px] font-bold text-indigo-900 flex items-center gap-1">
                     <Smartphone className="w-3.5 h-3.5 text-indigo-600" />
@@ -500,8 +619,8 @@ export const FocDistributionModal: React.FC<FocDistributionModalProps> = ({
                     onChange={(e) => setSelectedImei(e.target.value)}
                     className="w-full px-3 py-1.5 bg-white border border-indigo-300 rounded-lg text-xs font-mono font-bold text-slate-800 focus:ring-2 focus:ring-indigo-500 outline-hidden"
                   >
-                    <option value="">-- Choose IMEI unit ({selectedProduct.imeiList.length} units available) --</option>
-                    {selectedProduct.imeiList.map(im => (
+                    <option value="">-- Choose Branch-Sellable IMEI ({sellableImeisForSelected.length} units available) --</option>
+                    {sellableImeisForSelected.map(im => (
                       <option key={im} value={im}>
                         {formatImei(im)}
                       </option>

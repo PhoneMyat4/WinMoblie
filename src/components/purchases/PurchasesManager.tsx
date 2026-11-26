@@ -1132,10 +1132,9 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
       onSavePurchase(newPO);
     }
 
-    // When re-purchasing an existing product and modifying its price in the purchase invoice,
-    // ensure the catalog product's prices are updated and bound to avoid creating a duplicate entry
+    // Bind item.productId to existing catalog product if matched so Stage 3 receipt links cleanly,
+    // WITHOUT mutating live catalog costPrice or sellingPrice during Stage 1 Draft creation (Odoo ERP rule).
     const currentProducts = StorageService.getProducts();
-    let productsUpdated = false;
     purchaseItems.forEach(item => {
       let targetProd: Product | undefined;
       if (item.productId && !item.productId.startsWith('prod-draft-')) {
@@ -1151,19 +1150,8 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
       }
       if (targetProd) {
         item.productId = targetProd.id;
-        if (item.unitCost > 0 && targetProd.costPrice !== item.unitCost) {
-          targetProd.costPrice = item.unitCost;
-          productsUpdated = true;
-        }
-        if (item.sellingPrice > 0 && targetProd.sellingPrice !== item.sellingPrice) {
-          targetProd.sellingPrice = item.sellingPrice;
-          productsUpdated = true;
-        }
       }
     });
-    if (productsUpdated) {
-      StorageService.saveProducts(currentProducts);
-    }
 
     setIsNewPurchaseModalOpen(false);
     setEditingPoId(null);
@@ -1181,7 +1169,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
     if (target) onSavePurchase(target);
   };
 
-  // Stage 2 Confirmation Handler
+  // Stage 2 Confirmation & Follow-up Balance Settlement Handler
   const handleConfirmPayment = (data: {
     paymentMethod: PaymentMethod;
     isFullyPaid: boolean;
@@ -1193,10 +1181,17 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
     confirmedByRole: StaffRole;
   }) => {
     if (!paymentModalPurchase) return;
+    const wasReceived = paymentModalPurchase.status === 'received';
+    const wasInventoryUpdated = paymentModalPurchase.inventoryUpdated;
     StorageService.confirmPurchaseOrder(paymentModalPurchase.id, data);
     const updated = StorageService.getPurchases();
-    setPurchases(updated);
     const target = updated.find(p => p.id === paymentModalPurchase.id);
+    if (target && wasReceived) {
+      target.status = 'received';
+      target.inventoryUpdated = wasInventoryUpdated;
+      StorageService.savePurchases(updated);
+    }
+    setPurchases(StorageService.getPurchases());
     if (target) onSavePurchase(target);
     setPaymentModalPurchase(null);
   };
@@ -1266,9 +1261,16 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
     }
   };
 
-  // Delete Purchase Handler
+  // Delete Purchase Handler (Odoo ERP rule: only Draft or Cancelled POs can be deleted directly)
   const handleDeletePurchase = (id: string) => {
-    if (confirm('Are you sure you want to delete this purchase record? If it was received, inventory may need manual adjustment.')) {
+    const targetPo = purchases.find(p => p.id === id);
+    if (targetPo && targetPo.status !== 'draft' && targetPo.status !== 'cancelled') {
+      setActionError(
+        `Cannot delete PO #${targetPo.purchaseOrderNumber} while in "${targetPo.status.toUpperCase()}" stage. Please Rollback/Revert it to Draft first so stock and cash ledgers are reversed cleanly.`
+      );
+      return;
+    }
+    if (confirm('Are you sure you want to delete this draft purchase order?')) {
       StorageService.deletePurchase(id);
       const updated = StorageService.getPurchases();
       setPurchases(updated);
@@ -1631,6 +1633,27 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
                           </span>
                           <span className="font-semibold text-slate-700 capitalize">{po.paymentMethod}</span>
                         </div>
+                        {po.status !== 'draft' && (po.balanceDue || 0) > 0 ? (
+                          <div className="mt-1 flex items-center gap-1.5 flex-wrap">
+                            <span className="text-[10px] font-bold text-amber-800 bg-amber-100 px-1.5 py-0.5 rounded border border-amber-300">
+                              Due: {formatCurrency(po.balanceDue, settings.currencySymbol)}
+                            </span>
+                            {canApprovePurchases && (po.status === 'confirmed' || po.status === 'received') && (
+                              <button
+                                type="button"
+                                onClick={() => setPaymentModalPurchase(po)}
+                                className="text-[10px] font-bold text-indigo-700 hover:text-indigo-900 bg-indigo-50 hover:bg-indigo-100 px-1.5 py-0.5 rounded border border-indigo-200 cursor-pointer"
+                                title="Settle remaining supplier balance due"
+                              >
+                                + Pay Due
+                              </button>
+                            )}
+                          </div>
+                        ) : po.status !== 'draft' && po.paymentStatus === 'paid' ? (
+                          <span className="text-[10px] text-emerald-700 font-bold block mt-0.5">
+                            ✓ Fully Settled
+                          </span>
+                        ) : null}
                         {po.paymentProofUrl && (
                           <span className="text-[10px] text-indigo-600 font-medium flex items-center space-x-0.5 mt-0.5">
                             <Camera className="w-3 h-3 mr-0.5" /> Proof Attached

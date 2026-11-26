@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { 
   X, 
   Sliders, 
@@ -8,11 +8,14 @@ import {
   AlertTriangle, 
   CheckCircle2, 
   User, 
-  FileText, 
   Smartphone,
-  ShieldAlert
+  MapPin,
+  Info
 } from 'lucide-react';
 import { Product, StockAdjustment, StaffUser } from '../../types';
+import { StorageService } from '../../utils/storage';
+import { getBranchSellableInfo } from '../../utils/damageManager';
+import { isPhoneCategory } from '../../data/categoryTaxonomy';
 
 interface StockAdjustmentModalProps {
   product: Product;
@@ -31,50 +34,72 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
   staffUsers = [],
   currentStaffUser,
 }) => {
+  const activeLocId = StorageService.getActiveLocationId();
+  const activeLocName = StorageService.getActiveLocation()?.name || 'Main Store';
+  const branchInfo = getBranchSellableInfo(product, activeLocId);
+  const branchCurrentStock = branchInfo.sellableStock;
+
   const [adjustmentType, setAdjustmentType] = useState<'add' | 'reduce' | 'set_exact'>('reduce');
   const [quantityInput, setQuantityInput] = useState<number>(1);
-  const [exactCountInput, setExactCountInput] = useState<number>(product.stock);
-  const [reason, setReason] = useState<StockAdjustment['reason']>('damaged');
+  const [exactCountInput, setExactCountInput] = useState<number>(branchCurrentStock);
+  const [reason, setReason] = useState<StockAdjustment['reason']>('correction');
   const [reasonNotes, setReasonNotes] = useState<string>('');
   const [performedBy, setPerformedBy] = useState<string>(
-    currentStaffUser?.name || 'Authorized Staff'
+    currentStaffUser?.name || StorageService.getSettings()?.currentStaffName || 'Authorized Staff'
   );
   const [selectedImeisToRemove, setSelectedImeisToRemove] = useState<string[]>([]);
   const [newImeisToAdd, setNewImeisToAdd] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (isOpen) {
+      const latestBranchInfo = getBranchSellableInfo(product, StorageService.getActiveLocationId());
+      const defaultType = latestBranchInfo.sellableStock > 0 ? 'reduce' : 'add';
+      setAdjustmentType(defaultType);
+      setQuantityInput(1);
+      setExactCountInput(latestBranchInfo.sellableStock);
+      setReason(defaultType === 'add' ? 'restock' : 'correction');
+      setReasonNotes('');
+      setPerformedBy(
+        currentStaffUser?.name || StorageService.getSettings()?.currentStaffName || 'Authorized Staff'
+      );
+      setSelectedImeisToRemove([]);
+      setNewImeisToAdd('');
+      setErrorMsg(null);
+    }
+  }, [isOpen, product.id, currentStaffUser?.name]);
+
   if (!isOpen) return null;
 
-  // Calculate projected new stock
-  let projectedStock = product.stock;
+  // Calculate projected new branch stock
+  let projectedStock = branchCurrentStock;
   let quantityChange = 0;
 
   if (adjustmentType === 'add') {
     quantityChange = Math.max(1, quantityInput);
-    projectedStock = product.stock + quantityChange;
+    projectedStock = branchCurrentStock + quantityChange;
   } else if (adjustmentType === 'reduce') {
     quantityChange = -Math.max(1, quantityInput);
-    projectedStock = Math.max(0, product.stock + quantityChange);
+    projectedStock = Math.max(0, branchCurrentStock + quantityChange);
   } else {
-    // set exact
     projectedStock = Math.max(0, exactCountInput);
-    quantityChange = projectedStock - product.stock;
+    quantityChange = projectedStock - branchCurrentStock;
   }
 
-  const isSerialized = Boolean(product.imeiList && product.imeiList.length > 0);
-  const availableImeis = product.imeiList || [];
+  const hasPairs = Boolean(product.imeiPairs && product.imeiPairs.length > 0);
+  const hasList = Boolean(product.imeiList && product.imeiList.length > 0);
+  const isSerialized = hasPairs || hasList || isPhoneCategory(product.category);
+  const availableImeis = branchInfo.sellableImeis;
 
   const handleToggleImeiSelection = (imei: string) => {
     setSelectedImeisToRemove(prev => {
-      if (prev.includes(imei)) {
-        return prev.filter(i => i !== imei);
-      } else {
-        const updated = [...prev, imei];
-        if (adjustmentType === 'reduce') {
-          setQuantityInput(updated.length);
-        }
-        return updated;
+      const updated = prev.includes(imei) ? prev.filter(i => i !== imei) : [...prev, imei];
+      if (adjustmentType === 'reduce' && updated.length > 0) {
+        setQuantityInput(updated.length);
+      } else if (adjustmentType === 'set_exact') {
+        setExactCountInput(Math.max(0, branchCurrentStock - updated.length));
       }
+      return updated;
     });
   };
 
@@ -87,6 +112,11 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
       return;
     }
 
+    if (quantityChange < 0 && Math.abs(quantityChange) > branchCurrentStock) {
+      setErrorMsg(`Cannot deduct ${Math.abs(quantityChange)} unit(s): only ${branchCurrentStock} sellable unit(s) available at ${activeLocName}.`);
+      return;
+    }
+
     if (projectedStock < 0) {
       setErrorMsg('Stock quantity cannot be negative.');
       return;
@@ -95,19 +125,60 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
     let affectedImeis: string[] | undefined = undefined;
 
     if (isSerialized) {
-      if (adjustmentType === 'reduce') {
-        if (selectedImeisToRemove.length > 0) {
-          affectedImeis = selectedImeisToRemove;
+      if (quantityChange < 0 && availableImeis.length > 0) {
+        const neededCount = Math.abs(quantityChange);
+        if (selectedImeisToRemove.length !== neededCount) {
+          setErrorMsg(
+            `Please select the exact ${neededCount} IMEI(s) being deducted (${selectedImeisToRemove.length} selected).`
+          );
+          return;
         }
-      } else if (adjustmentType === 'add') {
-        if (newImeisToAdd.trim()) {
-          const parsed = newImeisToAdd
-            .split(/[\n,;\s]+/)
-            .map(s => s.trim())
-            .filter(Boolean);
-          if (parsed.length > 0) {
-            affectedImeis = parsed;
+        affectedImeis = selectedImeisToRemove;
+      } else if (quantityChange > 0) {
+        const parsed = newImeisToAdd
+          .split(/[\n,;\s]+/)
+          .map(s => s.trim())
+          .filter(Boolean);
+
+        if (parsed.length > 0) {
+          if (new Set(parsed).size !== parsed.length) {
+            setErrorMsg('Duplicate IMEI detected within your input list.');
+            return;
           }
+          if (parsed.length !== quantityChange) {
+            setErrorMsg(
+              `Entered ${parsed.length} IMEI(s), but adjustment adds ${quantityChange} unit(s). Please match the exact quantity.`
+            );
+            return;
+          }
+
+          // Check global IMEI uniqueness across entire catalog
+          const existingAllImeis = new Set<string>();
+          StorageService.getProducts().forEach(p => {
+            (p.imeiList || []).forEach(im => {
+              if (im) existingAllImeis.add(String(im).trim());
+            });
+            (p.imeiPairs || []).forEach(pr => {
+              if (pr.imei1) existingAllImeis.add(String(pr.imei1).trim());
+              if (pr.imei2) existingAllImeis.add(String(pr.imei2).trim());
+            });
+            (p.quarantinedImeis || []).forEach(im => {
+              if (im) existingAllImeis.add(String(im).trim());
+            });
+          });
+          const collisions = parsed.filter(im => existingAllImeis.has(im));
+          if (collisions.length > 0) {
+            setErrorMsg(
+              `Duplicate IMEI(s) already registered in inventory: ${collisions.slice(0, 3).join(', ')}`
+            );
+            return;
+          }
+          affectedImeis = parsed;
+        } else if (hasPairs || hasList) {
+          setErrorMsg(
+            `Please enter the ${quantityChange} IMEI number(s) for the serialized unit(s) being added.`
+          );
+          return;
         }
       }
     }
@@ -118,18 +189,23 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
       productName: product.name,
       type: adjustmentType,
       quantityChange,
-      previousStock: product.stock,
+      previousStock: branchCurrentStock,
       newStock: projectedStock,
       reason,
       reasonNotes: reasonNotes.trim() || undefined,
       timestamp: new Date().toISOString(),
       adjustedBy: performedBy,
       imeiList: affectedImeis,
+      locationId: activeLocId,
+      locationName: activeLocName,
     };
 
     onConfirm(newAdjustment);
     onClose();
   };
+
+  const showRemoveImeis = isSerialized && quantityChange < 0 && availableImeis.length > 0;
+  const showAddImeis = isSerialized && quantityChange > 0;
 
   return (
     <div 
@@ -147,9 +223,12 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
               <Sliders className="w-5 h-5" />
             </div>
             <div>
-              <h3 className="font-bold text-slate-900 text-base">Adjust Stock Level</h3>
+              <h3 className="font-bold text-slate-900 text-base">Adjust Branch Stock Level</h3>
               <div className="flex items-center gap-1.5 flex-wrap">
                 <p className="text-xs text-slate-500 line-clamp-1">{product.brand} - {product.name}</p>
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded text-[10px] font-bold bg-indigo-100 text-indigo-800 border border-indigo-200">
+                  <MapPin className="w-2.5 h-2.5" /> {activeLocName}
+                </span>
                 {(product.childCategory || product.variant) && (
                   <span className="px-1.5 py-0.2 rounded text-[10px] font-bold bg-purple-100 text-purple-700 border border-purple-200">
                     Variant: {product.childCategory || product.variant}
@@ -179,10 +258,15 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
           {/* Current Stock vs New Stock Preview Card */}
           <div className="p-4.5 bg-gradient-to-br from-slate-50 via-indigo-50/30 to-purple-50/20 rounded-2xl border border-slate-300/90 shadow-xs flex items-center justify-between">
             <div>
-              <span className="text-xs text-slate-500 font-semibold">Current Stock</span>
+              <span className="text-xs text-slate-500 font-semibold">Branch Sellable Stock</span>
               <div className="text-2xl font-black text-slate-900 mt-0.5">
-                {product.stock} <span className="text-xs font-semibold text-slate-500">units</span>
+                {branchCurrentStock} <span className="text-xs font-semibold text-slate-500">units</span>
               </div>
+              {product.stock !== branchCurrentStock && (
+                <span className="text-[10px] text-slate-400 font-medium block">
+                  All-Branch Total: {product.stock}
+                </span>
+              )}
             </div>
 
             <div className="flex flex-col items-center justify-center px-4">
@@ -199,7 +283,7 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
             </div>
 
             <div className="text-right">
-              <span className="text-xs text-slate-500 font-semibold">Projected New Stock</span>
+              <span className="text-xs text-slate-500 font-semibold">Projected Branch Stock</span>
               <div className={`text-2xl font-black mt-0.5 ${
                 (product.minStockAlert > 0 ? projectedStock <= product.minStockAlert : projectedStock <= 0) ? 'text-amber-600' : 'text-indigo-600'
               }`}>
@@ -216,7 +300,8 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
                 type="button"
                 onClick={() => {
                   setAdjustmentType('reduce');
-                  if (reason === 'restock') setReason('damaged');
+                  setSelectedImeisToRemove([]);
+                  if (reason === 'restock') setReason('correction');
                 }}
                 className={`py-2.5 px-3 rounded-xl border-2 flex flex-col items-center justify-center gap-1 transition-all cursor-pointer font-bold text-xs ${
                   adjustmentType === 'reduce'
@@ -228,14 +313,15 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
                   <Minus className="w-3.5 h-3.5" />
                   <span>Deduct Units</span>
                 </div>
-                <span className="text-[10px] font-medium text-slate-500">Damage / Sample / RMA</span>
+                <span className="text-[10px] font-medium text-slate-500">Damage / Sample / Shrinkage</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => {
                   setAdjustmentType('add');
-                  if (reason === 'damaged' || reason === 'sample') setReason('restock');
+                  setSelectedImeisToRemove([]);
+                  if (reason === 'damaged' || reason === 'sample' || reason === 'return_supplier') setReason('restock');
                 }}
                 className={`py-2.5 px-3 rounded-xl border-2 flex flex-col items-center justify-center gap-1 transition-all cursor-pointer font-bold text-xs ${
                   adjustmentType === 'add'
@@ -254,6 +340,8 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
                 type="button"
                 onClick={() => {
                   setAdjustmentType('set_exact');
+                  setExactCountInput(branchCurrentStock);
+                  setSelectedImeisToRemove([]);
                   setReason('correction');
                 }}
                 className={`py-2.5 px-3 rounded-xl border-2 flex flex-col items-center justify-center gap-1 transition-all cursor-pointer font-bold text-xs ${
@@ -281,7 +369,7 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
                 <input
                   type="number"
                   min="1"
-                  max={adjustmentType === 'reduce' ? product.stock : 9999}
+                  max={adjustmentType === 'reduce' ? Math.max(1, branchCurrentStock) : 9999}
                   value={quantityInput}
                   onChange={(e) => setQuantityInput(Math.max(1, parseInt(e.target.value) || 1))}
                   className="flex-1 px-3 py-2.5 bg-slate-50/90 hover:bg-white focus:bg-white border-2 border-slate-200 focus:border-indigo-600 focus:ring-4 focus:ring-indigo-100 rounded-xl font-bold text-slate-900 focus:outline-hidden text-sm"
@@ -304,7 +392,7 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
           ) : (
             <div>
               <label className="block text-xs font-bold text-slate-700 mb-1">
-                New Exact Stock On Hand
+                New Exact Branch Stock On Hand ({activeLocName})
               </label>
               <input
                 type="number"
@@ -327,10 +415,10 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
             >
               {adjustmentType === 'reduce' ? (
                 <>
-                  <option value="damaged">Damaged / Cracked / Defect Write-off</option>
-                  <option value="sample">Showroom / Store Display Demo Sample</option>
-                  <option value="return_supplier">Returned to Supplier (RMA / Defect)</option>
                   <option value="correction">Inventory Recount / Shrinkage Discrepancy</option>
+                  <option value="sample">Showroom / Store Display Demo Sample</option>
+                  <option value="damaged">Damaged / Cracked / Defect Write-off</option>
+                  <option value="return_supplier">Returned to Supplier (RMA / Defect)</option>
                   <option value="physical_audit">Physical Stocktake Variance</option>
                   <option value="other">Other Operational Deduction</option>
                 </>
@@ -349,22 +437,35 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
                 </>
               )}
             </select>
+            {adjustmentType === 'reduce' && (reason === 'damaged' || reason === 'return_supplier') && (
+              <p className="mt-1.5 text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-2.5 py-1.5 flex items-center gap-1.5">
+                <Info className="w-3.5 h-3.5 shrink-0 text-amber-600" />
+                <span>Tip: For damaged/RMA devices needing warranty claims, B-Stock split, or expense tracking, use <strong>Damage &amp; Quarantine</strong>.</span>
+              </p>
+            )}
           </div>
 
           {/* Serialized Device / IMEI Handler */}
-          {isSerialized && (
+          {(showRemoveImeis || showAddImeis) && (
             <div className="p-3 bg-amber-50/60 border border-amber-200/80 rounded-2xl space-y-2">
-              <div className="flex items-center gap-1.5 text-amber-900 font-bold text-xs">
-                <Smartphone className="w-4 h-4 text-amber-600" />
-                <span>Serialized IMEI Device Management</span>
+              <div className="flex items-center justify-between gap-1.5 text-amber-900 font-bold text-xs">
+                <span className="flex items-center gap-1.5">
+                  <Smartphone className="w-4 h-4 text-amber-600" />
+                  <span>Serialized IMEI Device Management</span>
+                </span>
+                {showRemoveImeis && (
+                  <span className="text-[10px] font-mono bg-amber-100 px-2 py-0.5 rounded-md">
+                    Select {Math.abs(quantityChange)} IMEI(s)
+                  </span>
+                )}
               </div>
 
-              {adjustmentType === 'reduce' ? (
+              {showRemoveImeis ? (
                 <div>
                   <p className="text-[11px] text-slate-600 mb-2">
-                    Select specific IMEI(s) being removed from active inventory:
+                    Select the exact {Math.abs(quantityChange)} active IMEI(s) at <strong>{activeLocName}</strong> to remove:
                   </p>
-                  <div className="max-h-28 overflow-y-auto space-y-1 pr-1">
+                  <div className="max-h-32 overflow-y-auto space-y-1 pr-1">
                     {availableImeis.map(imei => (
                       <label 
                         key={imei}
@@ -384,16 +485,16 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
                       </label>
                     ))}
                   </div>
-                  {selectedImeisToRemove.length > 0 && (
-                    <p className="text-[10px] text-rose-700 font-medium mt-1">
-                      {selectedImeisToRemove.length} IMEI(s) tagged for deduction
-                    </p>
-                  )}
+                  <p className={`text-[10px] font-medium mt-1 ${
+                    selectedImeisToRemove.length === Math.abs(quantityChange) ? 'text-emerald-700' : 'text-rose-700'
+                  }`}>
+                    {selectedImeisToRemove.length} / {Math.abs(quantityChange)} IMEI(s) tagged for deduction
+                  </p>
                 </div>
-              ) : adjustmentType === 'add' ? (
+              ) : showAddImeis ? (
                 <div>
                   <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                    New IMEI Numbers (comma or newline separated, optional):
+                    New IMEI Numbers for +{quantityChange} unit(s) (comma or newline separated):
                   </label>
                   <textarea
                     value={newImeisToAdd}
@@ -417,7 +518,7 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
                 value={reasonNotes}
                 onChange={(e) => setReasonNotes(e.target.value)}
                 rows={2}
-                placeholder="e.g. Scratched screen during display setup, moved to RMA bin..."
+                placeholder="e.g. Recount correction after bin check, found extra unit..."
                 className="w-full p-2.5 bg-slate-50/90 hover:bg-white focus:bg-white border-2 border-slate-200 focus:border-indigo-600 focus:ring-4 focus:ring-indigo-100 rounded-xl text-xs sm:text-sm text-slate-900 focus:outline-hidden transition-all shadow-inner font-medium"
               />
             </div>

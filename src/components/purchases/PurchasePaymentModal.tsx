@@ -61,9 +61,21 @@ export const PurchasePaymentModal: React.FC<PurchasePaymentModalProps> = ({
   // Role & Permission verification: checks role permissions system with fallback
   const isAuthorized = hasPermission !== undefined ? hasPermission : (currentRole === 'Owner' || currentRole === 'Manager');
 
+  const isFollowUpSettlement =
+    (purchase.status === 'confirmed' || purchase.status === 'received') &&
+    (purchase.amountPaid || 0) > 0 &&
+    (purchase.balanceDue || 0) > 0;
+  const previouslyPaid = isFollowUpSettlement ? Math.round(Number(purchase.amountPaid) || 0) : 0;
+  const supplierPayableTotal = Math.round((purchase.subtotal || 0) + (purchase.otherCosts || 0));
+  const remainingBalanceToSettle = isFollowUpSettlement
+    ? Math.max(0, Math.round(Number(purchase.balanceDue) || (supplierPayableTotal - previouslyPaid)))
+    : (purchase.grandTotal || purchase.subtotal);
+
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>(purchase.paymentMethod || 'kbz');
-  const [isFullyPaid, setIsFullyPaid] = useState<boolean>(purchase.isFullyPaid ?? true);
-  const [customAmountPaid, setCustomAmountPaid] = useState<number>(purchase.grandTotal || purchase.subtotal);
+  const [isFullyPaid, setIsFullyPaid] = useState<boolean>(
+    isFollowUpSettlement ? true : (purchase.isFullyPaid ?? true)
+  );
+  const [customAmountPaid, setCustomAmountPaid] = useState<number>(remainingBalanceToSettle);
   const [proofImage, setProofImage] = useState<string | null>(purchase.paymentProofUrl || null);
   const [proofFileName, setProofFileName] = useState<string>(purchase.paymentProofFileName || '');
   const [isSupplierVoucherZoomed, setIsSupplierVoucherZoomed] = useState<boolean>(false);
@@ -71,7 +83,10 @@ export const PurchasePaymentModal: React.FC<PurchasePaymentModalProps> = ({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [transferSuccess, setTransferSuccess] = useState<string | null>(null);
 
-  const effectiveAmountPaid = isFullyPaid ? purchase.grandTotal : customAmountPaid;
+  const currentDisbursementAmount = isFullyPaid ? remainingBalanceToSettle : customAmountPaid;
+  const effectiveAmountPaid = isFollowUpSettlement
+    ? Math.min(supplierPayableTotal, previouslyPaid + currentDisbursementAmount)
+    : currentDisbursementAmount;
 
   // Compute live capital & liquid balances
   const liveCapital = React.useMemo(() => {
@@ -87,8 +102,8 @@ export const PurchasePaymentModal: React.FC<PurchasePaymentModalProps> = ({
   const availableDigital = liveCapital.digitalBankBalances || 0;
   const availableDrawer = liveCapital.cashInDrawer || 0;
   const isDigital = paymentMethod !== 'cash';
-  const hasDigitalDeficit = isDigital && effectiveAmountPaid > availableDigital;
-  const digitalDeficit = hasDigitalDeficit ? effectiveAmountPaid - availableDigital : 0;
+  const hasDigitalDeficit = isDigital && currentDisbursementAmount > availableDigital;
+  const digitalDeficit = hasDigitalDeficit ? currentDisbursementAmount - availableDigital : 0;
 
   const handleQuickTransferFromDrawer = (amountToTransfer: number) => {
     try {
@@ -227,11 +242,21 @@ export const PurchasePaymentModal: React.FC<PurchasePaymentModalProps> = ({
               <span className="font-medium text-slate-800">{purchase.items.length} items ({purchase.items.reduce((s, i) => s + i.quantity, 0)} units)</span>
             </div>
             <div className="flex justify-between items-center text-xs pt-2 border-t border-slate-200">
-              <span className="font-bold text-slate-700">Total Payable Amount:</span>
+              <span className="font-bold text-slate-700">Total Order Payable Amount:</span>
               <span className="text-base font-extrabold text-indigo-700 font-mono">
                 {formatCurrency(purchase.grandTotal, settings.currencySymbol)}
               </span>
             </div>
+            {isFollowUpSettlement && (
+              <div className="pt-2 border-t border-amber-200 flex items-center justify-between text-xs bg-amber-50/70 -mx-4 -mb-4 px-4 py-2.5 rounded-b-xl">
+                <span className="text-amber-800">
+                  Previously Paid: <strong className="font-mono">{formatCurrency(previouslyPaid, settings.currencySymbol)}</strong>
+                </span>
+                <span className="text-rose-700 font-bold">
+                  Remaining Balance Due: <strong className="font-mono">{formatCurrency(remainingBalanceToSettle, settings.currencySymbol)}</strong>
+                </span>
+              </div>
+            )}
           </div>
 
           {/* Stage 1 Uploaded Voucher from Supplier Reference Card */}
@@ -416,7 +441,9 @@ export const PurchasePaymentModal: React.FC<PurchasePaymentModalProps> = ({
               {isFullyPaid ? (
                 <span className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 text-xs font-bold">
                   <CheckCircle2 className="w-3.5 h-3.5 mr-1" />
-                  Fully Paid ({formatCurrency(purchase.grandTotal, settings.currencySymbol)})
+                  {isFollowUpSettlement
+                    ? `Settle Full Balance (${formatCurrency(remainingBalanceToSettle, settings.currencySymbol)})`
+                    : `Fully Paid (${formatCurrency(purchase.grandTotal, settings.currencySymbol)})`}
                 </span>
               ) : (
                 <div className="flex items-center space-x-2">
@@ -424,7 +451,7 @@ export const PurchasePaymentModal: React.FC<PurchasePaymentModalProps> = ({
                     type="number"
                     inputMode="decimal"
                     min="0"
-                    max={purchase.grandTotal}
+                    max={remainingBalanceToSettle}
                     step="any"
                     placeholder="0"
                     value={customAmountPaid === 0 ? '' : customAmountPaid}

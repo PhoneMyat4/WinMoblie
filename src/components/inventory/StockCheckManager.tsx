@@ -31,7 +31,10 @@ import {
   AlertCircle,
   Camera,
   Barcode,
-  QrCode
+  QrCode,
+  MapPin,
+  Lock,
+  Play
 } from 'lucide-react';
 import { 
   Product, 
@@ -51,6 +54,19 @@ import {
 import { exportToCsv } from '../../utils/reportUtils';
 import { StockAuditScannerModal } from './StockAuditScannerModal';
 import { isPhoneCategory, canonicalCategory, CANONICAL_CATEGORIES } from '../../data/categoryTaxonomy';
+import { StorageService } from '../../utils/storage';
+import { getBranchSellableInfo } from '../../utils/damageManager';
+import { detectScanCodeCategory } from '../../utils/scannerLookup';
+
+const NON_SELLABLE_AUDIT_STATUSES = new Set([
+  'Quarantined',
+  'Pending RMA',
+  'Written-Off',
+  'In Transit',
+  'Reserved',
+  'Sold',
+  'RMA Resolved',
+]);
 
 interface StockCheckManagerProps {
   products: Product[];
@@ -58,8 +74,12 @@ interface StockCheckManagerProps {
   settings: ShopSettings;
   staffUsers: StaffUser[];
   onSaveAudit: (audit: StockAuditSession) => void;
-  onReconcileAudit: (auditId: string, staffName: string) => void;
-  onDeleteAudit: (auditId: string) => void;
+  onReconcileAudit: (
+    auditId: string,
+    staffName: string,
+    options?: { includeUncounted?: boolean }
+  ) => { success: boolean; error?: string; adjustedCount?: number } | void;
+  onDeleteAudit: (auditId: string) => { success: boolean; error?: string } | void;
   onOpenProductHistory?: (product: Product) => void;
 }
 
@@ -73,11 +93,18 @@ export const StockCheckManager: React.FC<StockCheckManagerProps> = ({
   onDeleteAudit,
   onOpenProductHistory,
 }) => {
+  const activeLocation = StorageService.getActiveLocation();
+  const activeLocId = activeLocation.id;
+  const activeLocName = activeLocation.name || 'Main Store';
+
   // Navigation View: 'active_session' | 'history' | 'new_setup'
   const [currentView, setCurrentView] = useState<'active_session' | 'history' | 'new_setup'>('active_session');
   const [activeSession, setActiveSession] = useState<StockAuditSession | null>(() => {
-    // Find first in-progress audit if any
-    return stockAudits.find(a => a.status === 'in_progress') || null;
+    return (
+      stockAudits.find(a => a.status === 'in_progress' && (!a.locationId || a.locationId === activeLocId)) ||
+      stockAudits.find(a => a.status === 'in_progress') ||
+      null
+    );
   });
 
   // Setup Form State
@@ -86,13 +113,38 @@ export const StockCheckManager: React.FC<StockCheckManagerProps> = ({
   const [selectedBrand, setSelectedBrand] = useState<string>('all');
   const [auditTitle, setAuditTitle] = useState<string>('');
   const [auditorName, setAuditorName] = useState<string>(settings.currentStaffName || 'Staff Auditor');
+  const [setupError, setSetupError] = useState<string | null>(null);
 
   // Active Session Workspace State
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'discrepancy' | 'matched' | 'uncounted'>('all');
   const [expandedImeiProductId, setExpandedImeiProductId] = useState<string | null>(null);
   const [showReconcileConfirmModal, setShowReconcileConfirmModal] = useState<boolean>(false);
+  const [includeUncountedOnReconcile, setIncludeUncountedOnReconcile] = useState<boolean>(false);
   const [selectedAuditToView, setSelectedAuditToView] = useState<StockAuditSession | null>(null);
+
+  // Inline Banner & Custom React Confirmation Dialog (replaces forbidden browser alert/confirm)
+  const [actionBanner, setActionBanner] = useState<{ type: 'success' | 'warning' | 'error'; message: string } | null>(null);
+  const [confirmDialog, setConfirmDialog] = useState<{
+    title: string;
+    message: string;
+    confirmLabel: string;
+    variant: 'danger' | 'warning' | 'indigo';
+    onConfirm: () => void;
+  } | null>(null);
+
+  // Keep activeSession synchronized with updated stockAudits (e.g., from cloud sync or reconciliation)
+  useEffect(() => {
+    if (!activeSession) return;
+    const latest = stockAudits.find(a => a.id === activeSession.id);
+    if (!latest) {
+      setActiveSession(null);
+    } else if (latest.reconciled || latest.status === 'completed' || latest.status === 'cancelled') {
+      setActiveSession(null);
+    } else if (latest !== activeSession) {
+      setActiveSession(latest);
+    }
+  }, [stockAudits, activeSession]);
 
   // Rapid Barcode / IMEI Scanner State
   const [isScannerModalOpen, setIsScannerModalOpen] = useState<boolean>(false);
@@ -180,10 +232,13 @@ export const StockCheckManager: React.FC<StockCheckManagerProps> = ({
       .sort((a, b) => a.brand.localeCompare(b.brand));
   }, [products]);
 
-  // Low stock products count
+  // Low stock products count (scoped to active branch)
   const lowStockCount = useMemo(() => {
-    return products.filter(p => (p.minStockAlert > 0 ? p.stock <= p.minStockAlert : p.stock <= 0)).length;
-  }, [products]);
+    return products.filter(p => {
+      const branchQty = getBranchSellableInfo(p, activeLocId).sellableStock;
+      return p.minStockAlert > 0 ? branchQty <= p.minStockAlert : branchQty <= 0;
+    }).length;
+  }, [products, activeLocId]);
 
   // Product count matching selected category
   const selectedCategoryCount = useMemo(() => {
@@ -208,7 +263,7 @@ export const StockCheckManager: React.FC<StockCheckManagerProps> = ({
 
   // Handle Starting a New Audit Session
   const handleStartNewAudit = () => {
-    // Filter products according to selected scope
+    setSetupError(null);
     let targetProducts = [...products];
 
     if (auditScope === 'category' && selectedCategory !== 'all') {
@@ -225,25 +280,31 @@ export const StockCheckManager: React.FC<StockCheckManagerProps> = ({
     } else if (auditScope === 'brand' && selectedBrand !== 'all') {
       targetProducts = targetProducts.filter(p => p.brand === selectedBrand);
     } else if (auditScope === 'low_stock') {
-      targetProducts = targetProducts.filter(p => (p.minStockAlert > 0 ? p.stock <= p.minStockAlert : p.stock <= 0));
+      targetProducts = targetProducts.filter(p => {
+        const branchQty = getBranchSellableInfo(p, activeLocId).sellableStock;
+        return p.minStockAlert > 0 ? branchQty <= p.minStockAlert : branchQty <= 0;
+      });
     }
 
     if (targetProducts.length === 0) {
       if (auditScope === 'category') {
         const catName = categoryOptions.find(c => c.id === selectedCategory)?.label || selectedCategory;
-        alert(`No products found in the "${catName}" category. Please select a category with active inventory products.`);
+        setSetupError(`No products found in the "${catName}" category. Please select a category with active inventory products.`);
       } else if (auditScope === 'brand') {
-        alert(`No products found for brand "${selectedBrand}". Please select another brand with active inventory.`);
+        setSetupError(`No products found for brand "${selectedBrand}". Please select another brand with active inventory.`);
       } else if (auditScope === 'low_stock') {
-        alert('No products are currently at or below minimum stock alert thresholds.');
+        setSetupError(`No products at ${activeLocName} are currently at or below minimum stock alert thresholds.`);
       } else {
-        alert('No products found matching the selected scope criteria.');
+        setSetupError('No products found matching the selected scope criteria.');
       }
       return;
     }
 
+    // Snapshot ONLY active branch sellable stock and branch-owned sellable IMEIs (_check_company_auto isolation)
     const auditItems: StockAuditItem[] = targetProducts.map(p => {
-      const systemImeis = p.imeiPairs?.map(pair => pair.imei1) || p.imeiList || [];
+      const branchInfo = getBranchSellableInfo(p, activeLocId);
+      const bookStock = branchInfo.sellableStock;
+      const systemImeis = branchInfo.sellableImeis;
       return {
         productId: p.id,
         productName: p.name,
@@ -254,10 +315,10 @@ export const StockCheckManager: React.FC<StockCheckManagerProps> = ({
         barcode: p.barcode,
         costPrice: p.costPrice,
         sellingPrice: p.sellingPrice,
-        bookStock: p.stock,
+        bookStock,
         countedStock: 0,
-        variance: 0 - p.stock, // initially 0 counted = -bookStock
-        varianceCost: (0 - p.stock) * p.costPrice,
+        variance: 0 - bookStock,
+        varianceCost: (0 - bookStock) * p.costPrice,
         status: 'uncounted',
         scannedImeis: [],
         systemImeis: [...systemImeis],
@@ -276,7 +337,16 @@ export const StockCheckManager: React.FC<StockCheckManagerProps> = ({
       scopeLabel = 'Low Stock Alert';
     }
 
-    const newSessionNumber = `AUD-${new Date().getFullYear()}-${String(stockAudits.length + 1).padStart(3, '0')}`;
+    const currentYear = new Date().getFullYear();
+    const yearPrefix = `AUD-${currentYear}-`;
+    const maxSuffix = stockAudits
+      .map(a => a.auditNumber || '')
+      .filter(n => n.startsWith(yearPrefix))
+      .map(n => parseInt(n.replace(yearPrefix, ''), 10))
+      .filter(n => !isNaN(n))
+      .reduce((max, n) => Math.max(max, n), 0);
+    const newSessionNumber = `${yearPrefix}${String(maxSuffix + 1).padStart(3, '0')}`;
+
     const newSession: StockAuditSession = {
       id: `audit-${Date.now()}`,
       auditNumber: newSessionNumber,
@@ -294,42 +364,19 @@ export const StockCheckManager: React.FC<StockCheckManagerProps> = ({
       discrepantItemsCount: auditItems.length,
       conductedBy: auditorName,
       reconciled: false,
+      locationId: activeLocId,
+      locationName: activeLocName,
     };
 
     onSaveAudit(newSession);
     setActiveSession(newSession);
+    setAuditTitle('');
+    setSetupError(null);
     setCurrentView('active_session');
   };
 
-  // Update item count in active session
-  const updateItemCount = (productId: string, newCountedStock: number) => {
-    if (!activeSession) return;
-    const count = Math.max(0, newCountedStock);
-
-    const updatedItems = activeSession.items.map(item => {
-      if (item.productId !== productId) return item;
-
-      const variance = count - item.bookStock;
-      const varianceCost = variance * item.costPrice;
-      const status: StockAuditItem['status'] = 
-        count === 0 && item.bookStock > 0 ? 'shortage' :
-        variance === 0 ? 'matched' :
-        variance > 0 ? 'surplus' : 'shortage';
-
-      return {
-        ...item,
-        countedStock: count,
-        variance,
-        varianceCost,
-        status,
-      };
-    });
-
-    recalculateAndSaveSession(updatedItems);
-  };
-
   // Recalculates metrics and saves session
-  const recalculateAndSaveSession = (updatedItems: StockAuditItem[]) => {
+  const recalculateAndSaveSession = useCallback((updatedItems: StockAuditItem[]) => {
     if (!activeSession) return;
 
     const totalBookQty = updatedItems.reduce((sum, i) => sum + i.bookStock, 0);
@@ -352,10 +399,73 @@ export const StockCheckManager: React.FC<StockCheckManagerProps> = ({
 
     setActiveSession(updatedSession);
     onSaveAudit(updatedSession);
-  };
+  }, [activeSession, onSaveAudit]);
 
-  // Handle Comprehensive Scan Barcode or IMEI with rich feedback
-  const handleProcessScanCode = useCallback((code: string) => {
+  // Update item count manually in active session
+  const updateItemCount = useCallback((productId: string, newCountedStock: number) => {
+    if (!activeSession) return;
+    const count = Math.max(0, newCountedStock);
+
+    const updatedItems = activeSession.items.map(item => {
+      if (item.productId !== productId) return item;
+
+      const variance = count - item.bookStock;
+      const varianceCost = variance * item.costPrice;
+      const status: StockAuditItem['status'] =
+        count === 0 && item.bookStock > 0 ? 'shortage' :
+        variance === 0 ? 'matched' :
+        variance > 0 ? 'surplus' : 'shortage';
+
+      // If explicitly set to 0, clear scannedImeis so missingImeis captures all expected units
+      if (count === 0 && (item.systemImeis?.length || item.scannedImeis?.length)) {
+        return {
+          ...item,
+          countedStock: 0,
+          variance,
+          varianceCost,
+          status,
+          scannedImeis: [],
+          missingImeis: [...(item.systemImeis || [])],
+          extraImeis: [],
+        };
+      }
+
+      return {
+        ...item,
+        countedStock: count,
+        variance,
+        varianceCost,
+        status,
+      };
+    });
+
+    recalculateAndSaveSession(updatedItems);
+  }, [activeSession, recalculateAndSaveSession]);
+
+  // Match single item directly (including marking all systemImeis verified for serialized devices)
+  const handleMatchItem = useCallback((productId: string) => {
+    if (!activeSession) return;
+
+    const updatedItems = activeSession.items.map(item => {
+      if (item.productId !== productId) return item;
+      const sysImeis = item.systemImeis || [];
+      return {
+        ...item,
+        countedStock: item.bookStock,
+        variance: 0,
+        varianceCost: 0,
+        status: 'matched' as const,
+        scannedImeis: [...sysImeis],
+        missingImeis: [],
+        extraImeis: [],
+      };
+    });
+
+    recalculateAndSaveSession(updatedItems);
+  }, [activeSession, recalculateAndSaveSession]);
+
+  // Handle Comprehensive Scan Barcode or IMEI with targetProductId, imei2 normalization, branch checks, and surplus IMEI tracking
+  const handleProcessScanCode = useCallback((code: string, targetProductIdParam?: string | null) => {
     if (!activeSession || !code.trim()) {
       return {
         success: false,
@@ -363,29 +473,97 @@ export const StockCheckManager: React.FC<StockCheckManagerProps> = ({
       };
     }
     const cleanCode = code.trim();
+    const auditLocId = activeSession.locationId || activeLocId;
+    const auditLocName = activeSession.locationName || activeLocName;
+    const scopedItems = targetProductIdParam
+      ? activeSession.items.filter(i => i.productId === targetProductIdParam)
+      : activeSession.items;
 
-    // 1. Check for exact IMEI match in session items
-    let matchedItem = activeSession.items.find(item => {
-      return item.systemImeis?.includes(cleanCode) || item.scannedImeis?.includes(cleanCode);
-    });
-
-    // If not found directly, check if catalog product matches
-    if (!matchedItem) {
+    // Helper: inspect catalog product pairs for IMEI1 or IMEI2 match
+    const findCatalogImeiMatch = (checkImei: string) => {
       for (const p of products) {
-        const hasImei = p.imeiList?.includes(cleanCode) || 
-          p.imeiPairs?.some(pair => pair.imei1 === cleanCode || pair.imei2 === cleanCode);
-        if (hasImei) {
-          matchedItem = activeSession.items.find(item => item.productId === p.id);
-          if (matchedItem) break;
+        if (p.imeiPairs && p.imeiPairs.length > 0) {
+          const pair = p.imeiPairs.find(pr => pr.imei1 === checkImei || pr.imei2 === checkImei);
+          if (pair) {
+            return { product: p, pair, canonicalImei: pair.imei1 };
+          }
         }
+        if (p.imeiList?.includes(checkImei)) {
+          return { product: p, pair: undefined, canonicalImei: checkImei };
+        }
+        if (p.quarantinedImeis?.includes(checkImei)) {
+          return { product: p, pair: { imei1: checkImei, status: 'Quarantined' as const }, canonicalImei: checkImei };
+        }
+      }
+      return null;
+    };
+
+    // 1. Check direct match in session systemImeis / scannedImeis or catalog imeiPairs (including imei2)
+    let matchedItem = scopedItems.find(item =>
+      item.systemImeis?.includes(cleanCode) ||
+      item.scannedImeis?.includes(cleanCode) ||
+      item.extraImeis?.includes(cleanCode)
+    );
+    let canonicalScannedImei = cleanCode;
+
+    const catalogMatch = findCatalogImeiMatch(cleanCode);
+    if (catalogMatch) {
+      if (targetProductIdParam && catalogMatch.product.id !== targetProductIdParam) {
+        playScanBeep(false);
+        setScanFeedback({
+          message: `IMEI ${cleanCode} belongs to "${catalogMatch.product.name}", not the selected item.`,
+          type: 'error',
+        });
+        return {
+          success: false,
+          productName: catalogMatch.product.name,
+          productId: catalogMatch.product.id,
+          isImei: true,
+          message: `Belongs to another product (${catalogMatch.product.name})`,
+        };
+      }
+
+      if (catalogMatch.pair?.locationId && catalogMatch.pair.locationId !== auditLocId) {
+        playScanBeep(false);
+        setScanFeedback({
+          message: `IMEI ${cleanCode} belongs to ${catalogMatch.pair.locationName || catalogMatch.pair.locationId}, not ${auditLocName}.`,
+          type: 'warning',
+        });
+        return {
+          success: false,
+          productName: catalogMatch.product.name,
+          productId: catalogMatch.product.id,
+          isImei: true,
+          message: `Wrong branch (${catalogMatch.pair.locationName || catalogMatch.pair.locationId})`,
+        };
+      }
+
+      if (catalogMatch.pair?.status && NON_SELLABLE_AUDIT_STATUSES.has(catalogMatch.pair.status)) {
+        playScanBeep(false);
+        setScanFeedback({
+          message: `IMEI ${cleanCode} is marked "${catalogMatch.pair.status}" and excluded from sellable shelf count.`,
+          type: 'warning',
+        });
+        return {
+          success: false,
+          productName: catalogMatch.product.name,
+          productId: catalogMatch.product.id,
+          isImei: true,
+          message: `Status is ${catalogMatch.pair.status} (non-sellable)`,
+        };
+      }
+
+      canonicalScannedImei = catalogMatch.canonicalImei;
+      if (!matchedItem) {
+        matchedItem = scopedItems.find(item => item.productId === catalogMatch.product.id);
       }
     }
 
     if (matchedItem) {
       const currentScanned = matchedItem.scannedImeis || [];
-      if (currentScanned.includes(cleanCode)) {
+      if (currentScanned.includes(canonicalScannedImei)) {
         setScanFeedback({
-          message: `IMEI ${cleanCode} has already been counted for ${matchedItem.productName}`,
+          message: `IMEI ${canonicalScannedImei} has already been counted for ${matchedItem.productName}`,
           type: 'warning'
         });
         playScanBeep(false);
@@ -401,7 +579,11 @@ export const StockCheckManager: React.FC<StockCheckManagerProps> = ({
         };
       }
 
-      const newScanned = [...currentScanned, cleanCode];
+      const newScanned = [...currentScanned, canonicalScannedImei];
+      const isExpectedSystemImei = (matchedItem.systemImeis || []).includes(canonicalScannedImei);
+      const newExtra = isExpectedSystemImei
+        ? (matchedItem.extraImeis || [])
+        : Array.from(new Set([...(matchedItem.extraImeis || []), canonicalScannedImei]));
       const newMissing = (matchedItem.systemImeis || []).filter(im => !newScanned.includes(im));
       const newCount = newScanned.length;
       const variance = newCount - matchedItem.bookStock;
@@ -413,16 +595,18 @@ export const StockCheckManager: React.FC<StockCheckManagerProps> = ({
           countedStock: newCount,
           variance,
           varianceCost: variance * i.costPrice,
-          status: variance === 0 ? 'matched' : (variance > 0 ? 'surplus' : 'shortage') as StockAuditItem['status'],
+          status: (variance === 0 ? 'matched' : (variance > 0 ? 'surplus' : 'shortage')) as StockAuditItem['status'],
           scannedImeis: newScanned,
           missingImeis: newMissing,
+          extraImeis: newExtra,
         };
       });
 
       recalculateAndSaveSession(updatedItems);
       playScanBeep(true);
+      const imeiNote = canonicalScannedImei !== cleanCode ? ` (matched via IMEI2 -> ${canonicalScannedImei})` : '';
       setScanFeedback({
-        message: `Scanned IMEI for ${matchedItem.productName} (${newCount}/${matchedItem.bookStock})`,
+        message: `Scanned IMEI for ${matchedItem.productName}${imeiNote} (${newCount}/${matchedItem.bookStock})`,
         type: 'success'
       });
 
@@ -433,12 +617,12 @@ export const StockCheckManager: React.FC<StockCheckManagerProps> = ({
         bookStock: matchedItem.bookStock,
         newCount,
         isImei: true,
-        message: `Verified (${newCount}/${matchedItem.bookStock} units)`,
+        message: `Verified (${newCount}/${matchedItem.bookStock} units)${imeiNote}`,
       };
     }
 
-    // 2. Check for Barcode or SKU match
-    matchedItem = activeSession.items.find(item => {
+    // 2. Check Barcode or SKU match within scoped items
+    matchedItem = scopedItems.find(item => {
       return item.barcode === cleanCode || item.sku?.toLowerCase() === cleanCode.toLowerCase();
     });
 
@@ -462,27 +646,97 @@ export const StockCheckManager: React.FC<StockCheckManagerProps> = ({
       };
     }
 
-    // 3. Fallback: Not found in audit scope
+    // 3. If scanning inside a targeted serialized product modal and code is an untracked IMEI, record as surplus extraImei
+    const detected = detectScanCodeCategory(cleanCode);
+    if (targetProductIdParam && (detected.type === 'imei' || /^\d{14,16}$/.test(cleanCode))) {
+      const targetItem = scopedItems[0];
+      const targetProd = products.find(p => p.id === targetProductIdParam);
+      const isTargetSerialized =
+        targetItem &&
+        ((targetItem.systemImeis && targetItem.systemImeis.length > 0) ||
+          isPhoneCategory(targetItem.category) ||
+          Boolean(targetProd?.dualImei || targetProd?.imeiPairs?.length || targetProd?.imeiList?.length));
+
+      if (targetItem && isTargetSerialized) {
+        const currentScanned = targetItem.scannedImeis || [];
+        if (currentScanned.includes(cleanCode) || (targetItem.extraImeis || []).includes(cleanCode)) {
+          playScanBeep(false);
+          return {
+            success: false,
+            productName: targetItem.productName,
+            productId: targetItem.productId,
+            bookStock: targetItem.bookStock,
+            newCount: currentScanned.length,
+            isDuplicate: true,
+            isImei: true,
+            message: `Surplus IMEI already scanned (${currentScanned.length}/${targetItem.bookStock})`,
+          };
+        }
+
+        const newScanned = [...currentScanned, cleanCode];
+        const newExtra = [...(targetItem.extraImeis || []), cleanCode];
+        const newMissing = (targetItem.systemImeis || []).filter(im => !newScanned.includes(im));
+        const newCount = newScanned.length;
+        const variance = newCount - targetItem.bookStock;
+
+        const updatedItems = activeSession.items.map(i => {
+          if (i.productId !== targetItem.productId) return i;
+          return {
+            ...i,
+            countedStock: newCount,
+            variance,
+            varianceCost: variance * i.costPrice,
+            status: (variance === 0 ? 'matched' : (variance > 0 ? 'surplus' : 'shortage')) as StockAuditItem['status'],
+            scannedImeis: newScanned,
+            missingImeis: newMissing,
+            extraImeis: newExtra,
+          };
+        });
+
+        recalculateAndSaveSession(updatedItems);
+        playScanBeep(true);
+        setScanFeedback({
+          message: `Recorded untracked surplus IMEI ${cleanCode} for ${targetItem.productName} (${newCount}/${targetItem.bookStock})`,
+          type: 'success',
+        });
+
+        return {
+          success: true,
+          productName: targetItem.productName,
+          productId: targetItem.productId,
+          bookStock: targetItem.bookStock,
+          newCount,
+          isImei: true,
+          message: `Surplus IMEI Added (${newCount}/${targetItem.bookStock} units)`,
+        };
+      }
+    }
+
+    // 4. Fallback: Not found in audit scope
     playScanBeep(false);
     setScanFeedback({
-      message: `No item with barcode/IMEI "${cleanCode}" found in this audit scope.`,
+      message: targetProductIdParam
+        ? `Code "${cleanCode}" does not match the selected item.`
+        : `No item with barcode/IMEI "${cleanCode}" found in this audit scope.`,
       type: 'error'
     });
 
     return {
       success: false,
-      message: `Code "${cleanCode}" not found in current audit scope`,
+      message: targetProductIdParam
+        ? `Code "${cleanCode}" does not match selected product`
+        : `Code "${cleanCode}" not found in current audit scope`,
     };
-  }, [activeSession, products, recalculateAndSaveSession, updateItemCount]);
+  }, [activeSession, activeLocId, activeLocName, products, recalculateAndSaveSession, updateItemCount]);
 
   // Handle Quick Scan Barcode or IMEI from inline input
   const handleProcessScan = (code: string) => {
-    handleProcessScanCode(code);
+    handleProcessScanCode(code, null);
     setScanInput('');
   };
 
   // Batch Multi-IMEI Paste Processing
-  const handleBatchCountImeis = useCallback((codes: string[]) => {
+  const handleBatchCountImeis = useCallback((codes: string[], targetProductIdParam?: string | null) => {
     if (!activeSession || codes.length === 0) {
       return { processedCount: 0, matchedProductsCount: 0, skippedCount: 0 };
     }
@@ -490,36 +744,72 @@ export const StockCheckManager: React.FC<StockCheckManagerProps> = ({
     let processedCount = 0;
     let skippedCount = 0;
     const affectedProductIds = new Set<string>();
+    const auditLocId = activeSession.locationId || activeLocId;
 
-    let updatedItems = [...activeSession.items];
+    const updatedItems = [...activeSession.items];
 
     codes.forEach(rawCode => {
       const cleanCode = rawCode.trim();
       if (!cleanCode) return;
 
-      // Check IMEI match first
-      let itemIndex = updatedItems.findIndex(item => 
-        item.systemImeis?.includes(cleanCode) || item.scannedImeis?.includes(cleanCode)
-      );
+      let canonicalImei = cleanCode;
+      let catalogProd: Product | undefined;
+      let catalogStatus: string | undefined;
+      let catalogLocId: string | undefined;
 
-      if (itemIndex === -1) {
-        for (const p of products) {
-          const hasImei = p.imeiList?.includes(cleanCode) || 
-            p.imeiPairs?.some(pair => pair.imei1 === cleanCode || pair.imei2 === cleanCode);
-          if (hasImei) {
-            itemIndex = updatedItems.findIndex(item => item.productId === p.id);
-            if (itemIndex !== -1) break;
+      for (const p of products) {
+        if (p.imeiPairs && p.imeiPairs.length > 0) {
+          const pair = p.imeiPairs.find(pr => pr.imei1 === cleanCode || pr.imei2 === cleanCode);
+          if (pair) {
+            catalogProd = p;
+            canonicalImei = pair.imei1;
+            catalogStatus = pair.status;
+            catalogLocId = pair.locationId;
+            break;
           }
         }
+        if (p.imeiList?.includes(cleanCode) || p.quarantinedImeis?.includes(cleanCode)) {
+          catalogProd = p;
+          catalogStatus = p.quarantinedImeis?.includes(cleanCode) ? 'Quarantined' : undefined;
+          break;
+        }
       }
+
+      if (catalogProd) {
+        if (targetProductIdParam && catalogProd.id !== targetProductIdParam) {
+          skippedCount++;
+          return;
+        }
+        if (catalogLocId && catalogLocId !== auditLocId) {
+          skippedCount++;
+          return;
+        }
+        if (catalogStatus && NON_SELLABLE_AUDIT_STATUSES.has(catalogStatus)) {
+          skippedCount++;
+          return;
+        }
+      }
+
+      // Check IMEI match in session
+      let itemIndex = updatedItems.findIndex(item =>
+        (!targetProductIdParam || item.productId === targetProductIdParam) &&
+        (item.systemImeis?.includes(canonicalImei) ||
+          item.scannedImeis?.includes(canonicalImei) ||
+          item.extraImeis?.includes(canonicalImei) ||
+          (catalogProd && item.productId === catalogProd.id))
+      );
 
       if (itemIndex !== -1) {
         const item = updatedItems[itemIndex];
         const currentScanned = item.scannedImeis || [];
-        if (currentScanned.includes(cleanCode)) {
+        if (currentScanned.includes(canonicalImei)) {
           skippedCount++;
         } else {
-          const newScanned = [...currentScanned, cleanCode];
+          const newScanned = [...currentScanned, canonicalImei];
+          const isExpected = (item.systemImeis || []).includes(canonicalImei);
+          const newExtra = isExpected
+            ? (item.extraImeis || [])
+            : Array.from(new Set([...(item.extraImeis || []), canonicalImei]));
           const newMissing = (item.systemImeis || []).filter(im => !newScanned.includes(im));
           const newCount = newScanned.length;
           const variance = newCount - item.bookStock;
@@ -532,6 +822,7 @@ export const StockCheckManager: React.FC<StockCheckManagerProps> = ({
             status: (variance === 0 ? 'matched' : (variance > 0 ? 'surplus' : 'shortage')) as StockAuditItem['status'],
             scannedImeis: newScanned,
             missingImeis: newMissing,
+            extraImeis: newExtra,
           };
           processedCount++;
           affectedProductIds.add(item.productId);
@@ -540,8 +831,9 @@ export const StockCheckManager: React.FC<StockCheckManagerProps> = ({
       }
 
       // Check Barcode / SKU match
-      itemIndex = updatedItems.findIndex(item => 
-        item.barcode === cleanCode || item.sku?.toLowerCase() === cleanCode.toLowerCase()
+      itemIndex = updatedItems.findIndex(item =>
+        (!targetProductIdParam || item.productId === targetProductIdParam) &&
+        (item.barcode === cleanCode || item.sku?.toLowerCase() === cleanCode.toLowerCase())
       );
 
       if (itemIndex !== -1) {
@@ -561,6 +853,37 @@ export const StockCheckManager: React.FC<StockCheckManagerProps> = ({
         return;
       }
 
+      // If targeting a specific serialized product and code is an untracked IMEI, record as surplus extraImei
+      const detected = detectScanCodeCategory(cleanCode);
+      if (targetProductIdParam && !catalogProd && (detected.type === 'imei' || /^\d{14,16}$/.test(cleanCode))) {
+        const tIdx = updatedItems.findIndex(item => item.productId === targetProductIdParam);
+        if (tIdx !== -1) {
+          const item = updatedItems[tIdx];
+          const currentScanned = item.scannedImeis || [];
+          if (!currentScanned.includes(cleanCode)) {
+            const newScanned = [...currentScanned, cleanCode];
+            const newExtra = [...(item.extraImeis || []), cleanCode];
+            const newMissing = (item.systemImeis || []).filter(im => !newScanned.includes(im));
+            const newCount = newScanned.length;
+            const variance = newCount - item.bookStock;
+
+            updatedItems[tIdx] = {
+              ...item,
+              countedStock: newCount,
+              variance,
+              varianceCost: variance * item.costPrice,
+              status: (variance === 0 ? 'matched' : (variance > 0 ? 'surplus' : 'shortage')) as StockAuditItem['status'],
+              scannedImeis: newScanned,
+              missingImeis: newMissing,
+              extraImeis: newExtra,
+            };
+            processedCount++;
+            affectedProductIds.add(item.productId);
+            return;
+          }
+        }
+      }
+
       skippedCount++;
     });
 
@@ -573,51 +896,79 @@ export const StockCheckManager: React.FC<StockCheckManagerProps> = ({
       matchedProductsCount: affectedProductIds.size,
       skippedCount,
     };
-  }, [activeSession, products, recalculateAndSaveSession]);
+  }, [activeSession, activeLocId, products, recalculateAndSaveSession]);
 
-  // Quick Action: Match All Book Quantities (Quick Baseline)
+  // Quick Action: Match All Book Quantities (Custom React Confirm)
   const handleQuickMatchAll = () => {
     if (!activeSession) return;
-    if (!window.confirm('Set all counted quantities to equal system book stock?')) return;
-
-    const updatedItems = activeSession.items.map(item => ({
-      ...item,
-      countedStock: item.bookStock,
-      variance: 0,
-      varianceCost: 0,
-      status: 'matched' as const,
-      scannedImeis: [...(item.systemImeis || [])],
-      missingImeis: [],
-      extraImeis: [],
-    }));
-
-    recalculateAndSaveSession(updatedItems);
+    setConfirmDialog({
+      title: 'Quick Match All Book Quantities?',
+      message: 'This will set all counted quantities to equal system book stock and mark all expected branch IMEIs as verified.',
+      confirmLabel: 'Match All Quantities',
+      variant: 'indigo',
+      onConfirm: () => {
+        const updatedItems = activeSession.items.map(item => ({
+          ...item,
+          countedStock: item.bookStock,
+          variance: 0,
+          varianceCost: 0,
+          status: 'matched' as const,
+          scannedImeis: [...(item.systemImeis || [])],
+          missingImeis: [],
+          extraImeis: [],
+        }));
+        recalculateAndSaveSession(updatedItems);
+        setConfirmDialog(null);
+      },
+    });
   };
 
-  // Quick Action: Reset All Counts to 0
+  // Quick Action: Reset All Counts to 0 (Custom React Confirm)
   const handleResetAllCounts = () => {
     if (!activeSession) return;
-    if (!window.confirm('Reset all counted stock quantities back to 0?')) return;
-
-    const updatedItems = activeSession.items.map(item => ({
-      ...item,
-      countedStock: 0,
-      variance: 0 - item.bookStock,
-      varianceCost: (0 - item.bookStock) * item.costPrice,
-      status: 'uncounted' as const,
-      scannedImeis: [],
-      missingImeis: [...(item.systemImeis || [])],
-      extraImeis: [],
-    }));
-
-    recalculateAndSaveSession(updatedItems);
+    setConfirmDialog({
+      title: 'Reset All Counts to Zero?',
+      message: 'This clears every physical count and scanned IMEI in this session back to uncounted (0).',
+      confirmLabel: 'Reset All Counts',
+      variant: 'warning',
+      onConfirm: () => {
+        const updatedItems = activeSession.items.map(item => ({
+          ...item,
+          countedStock: 0,
+          variance: 0 - item.bookStock,
+          varianceCost: (0 - item.bookStock) * item.costPrice,
+          status: 'uncounted' as const,
+          scannedImeis: [],
+          missingImeis: [...(item.systemImeis || [])],
+          extraImeis: [],
+        }));
+        recalculateAndSaveSession(updatedItems);
+        setConfirmDialog(null);
+      },
+    });
   };
 
   // Execute Final Reconciliation
   const handleExecuteReconciliation = () => {
     if (!activeSession) return;
-    onReconcileAudit(activeSession.id, auditorName);
+    const actor = activeSession.conductedBy || auditorName || settings.currentStaffName || 'Staff Auditor';
+    const res = onReconcileAudit(activeSession.id, actor, {
+      includeUncounted: includeUncountedOnReconcile,
+    });
+    if (res && res.success === false) {
+      setActionBanner({
+        type: 'error',
+        message: res.error || 'Failed to reconcile stock audit session.',
+      });
+      setShowReconcileConfirmModal(false);
+      return;
+    }
+    setActionBanner({
+      type: 'success',
+      message: `Audit ${activeSession.auditNumber} reconciled at ${activeSession.locationName || activeLocName}. ${res && typeof res.adjustedCount === 'number' ? `${res.adjustedCount} adjustment(s) applied.` : ''}`,
+    });
     setShowReconcileConfirmModal(false);
+    setIncludeUncountedOnReconcile(false);
     setActiveSession(null);
     setCurrentView('history');
   };
@@ -799,13 +1150,47 @@ export const StockCheckManager: React.FC<StockCheckManagerProps> = ({
         </div>
       </div>
 
+      {/* Top Action Feedback Banner */}
+      {actionBanner && (
+        <div className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 text-xs font-bold shadow-xs ${
+          actionBanner.type === 'success' ? 'bg-emerald-50 border-emerald-300 text-emerald-900' :
+          actionBanner.type === 'warning' ? 'bg-amber-50 border-amber-300 text-amber-900' :
+          'bg-rose-50 border-rose-300 text-rose-900'
+        }`}>
+          <div className="flex items-center gap-2">
+            {actionBanner.type === 'success' ? <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" /> : <AlertTriangle className="w-4 h-4 shrink-0" />}
+            <span>{actionBanner.message}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionBanner(null)}
+            className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
       {/* VIEW 1: NEW AUDIT SETUP */}
       {currentView === 'new_setup' && (
         <div className="bg-white/95 backdrop-blur-md rounded-3xl border border-slate-300/90 p-6 sm:p-8 shadow-xl shadow-slate-300/30 max-w-3xl mx-auto space-y-6 ring-1 ring-slate-900/5">
-          <div className="pb-4 border-b border-slate-200">
-            <h2 className="text-lg font-bold text-slate-900">Start New Physical Stock Audit</h2>
-            <p className="text-xs text-slate-500">Configure your count scope and assign staff auditors.</p>
+          <div className="pb-4 border-b border-slate-200 flex items-start justify-between gap-3 flex-wrap">
+            <div>
+              <h2 className="text-lg font-bold text-slate-900">Start New Physical Stock Audit</h2>
+              <p className="text-xs text-slate-500">Configure your count scope and assign staff auditors.</p>
+            </div>
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-indigo-50 text-indigo-800 border border-indigo-200 text-xs font-bold">
+              <MapPin className="w-3.5 h-3.5" />
+              <span>Branch: {activeLocName}</span>
+            </span>
           </div>
+
+          {setupError && (
+            <div className="p-3.5 bg-rose-50 border border-rose-300 rounded-2xl flex items-center gap-2 text-rose-800 text-xs font-bold">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>{setupError}</span>
+            </div>
+          )}
 
           <div className="space-y-4">
             {/* Audit Scope Selection */}
@@ -1025,6 +1410,10 @@ export const StockCheckManager: React.FC<StockCheckManagerProps> = ({
                     </span>
                     <span className="px-2.5 py-0.5 rounded-md bg-slate-800 text-slate-300 font-mono font-bold text-xs">
                       {activeSession.auditNumber}
+                    </span>
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-indigo-500/25 text-indigo-200 font-bold text-xs border border-indigo-400/30">
+                      <MapPin className="w-3 h-3" />
+                      <span>{activeSession.locationName || activeLocName}</span>
                     </span>
                     <span className="text-xs text-slate-400">
                       Started: {formatDateTime(activeSession.createdAt)}
@@ -1431,15 +1820,20 @@ export const StockCheckManager: React.FC<StockCheckManagerProps> = ({
                                     onChange={(e) => updateItemCount(item.productId, parseInt(e.target.value) || 0)}
                                     className="w-14 text-center py-1 bg-white border border-slate-300 rounded-lg font-black text-sm text-indigo-950 focus:ring-2 focus:ring-indigo-500/20"
                                   />
-                                  <button
-                                    type="button"
-                                    onClick={() => updateItemCount(item.productId, item.countedStock + 1)}
-                                    className="w-7 h-7 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-black flex items-center justify-center transition-colors cursor-pointer"
-                                  >
-                                    +
-                                  </button>
-                                </div>
-                              </td>
+                                    <button
+                                      type="button"
+                                      onClick={() => updateItemCount(item.productId, item.countedStock + 1)}
+                                      className="w-7 h-7 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-black flex items-center justify-center transition-colors cursor-pointer"
+                                    >
+                                      +
+                                    </button>
+                                  </div>
+                                  {(item.systemImeis?.length || 0) > 0 && item.status !== 'uncounted' && item.countedStock !== (item.scannedImeis?.length || 0) && (
+                                    <span className="block text-[10px] text-amber-700 font-bold mt-1">
+                                      {item.scannedImeis?.length || 0} IMEI(s) verified
+                                    </span>
+                                  )}
+                                </td>
 
                               {/* Variance */}
                               <td className="py-3.5 px-3 text-center font-black font-mono">
@@ -1501,9 +1895,9 @@ export const StockCheckManager: React.FC<StockCheckManagerProps> = ({
                                   </button>
                                   <button
                                     type="button"
-                                    onClick={() => updateItemCount(item.productId, item.bookStock)}
+                                    onClick={() => handleMatchItem(item.productId)}
                                     className="px-2 py-1 rounded-lg bg-slate-100 hover:bg-indigo-50 hover:text-indigo-700 text-slate-600 text-[11px] font-bold transition-colors cursor-pointer"
-                                    title="Set count = book stock"
+                                    title="Set count = book stock & verify expected IMEIs"
                                   >
                                     Match
                                   </button>
@@ -1660,6 +2054,11 @@ export const StockCheckManager: React.FC<StockCheckManagerProps> = ({
                           }`}>
                             {audit.reconciled ? '✓ Reconciled & Applied' : 'Pending Reconcile'}
                           </span>
+                          {audit.locationName && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 text-[11px] font-bold">
+                              <MapPin className="w-3 h-3" /> {audit.locationName}
+                            </span>
+                          )}
                         </div>
                         <h4 className="font-bold text-slate-900 text-base mt-1.5">
                           {audit.title}
@@ -1678,18 +2077,40 @@ export const StockCheckManager: React.FC<StockCheckManagerProps> = ({
                         >
                           <Download className="w-4 h-4" />
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (window.confirm(`Delete audit log ${audit.auditNumber}?`)) {
-                              onDeleteAudit(audit.id);
-                            }
-                          }}
-                          className="p-2 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-xl transition-colors cursor-pointer"
-                          title="Delete audit log"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
+                        {audit.reconciled || audit.status === 'completed' ? (
+                          <span
+                            className="p-2 text-emerald-600/80 bg-emerald-50 rounded-xl"
+                            title="Reconciled audit records are locked and cannot be deleted"
+                          >
+                            <Lock className="w-4 h-4" />
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmDialog({
+                                title: `Discard Draft Audit ${audit.auditNumber}?`,
+                                message: 'This will remove this un-reconciled draft audit session without changing stock.',
+                                confirmLabel: 'Discard Draft',
+                                variant: 'danger',
+                                onConfirm: () => {
+                                  const res = onDeleteAudit(audit.id);
+                                  if (res && res.success === false) {
+                                    setActionBanner({ type: 'error', message: res.error || 'Could not delete audit log.' });
+                                  } else {
+                                    if (activeSession?.id === audit.id) setActiveSession(null);
+                                    setActionBanner({ type: 'success', message: `Draft audit ${audit.auditNumber} deleted.` });
+                                  }
+                                  setConfirmDialog(null);
+                                },
+                              });
+                            }}
+                            className="p-2 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-xl transition-colors cursor-pointer"
+                            title="Discard draft audit log"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        )}
                       </div>
                     </div>
 
@@ -1721,17 +2142,32 @@ export const StockCheckManager: React.FC<StockCheckManagerProps> = ({
                       </p>
                     )}
 
-                    <div className="pt-2 flex items-center justify-between border-t border-slate-100">
+                    <div className="pt-2 flex items-center justify-between border-t border-slate-100 gap-2">
                       <span className="text-[11px] text-slate-400">
                         {audit.items.length} items checked
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => setSelectedAuditToView(audit)}
-                        className="px-3.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs transition-colors cursor-pointer"
-                      >
-                        View Full Sheet
-                      </button>
+                      <div className="flex items-center gap-2">
+                        {!audit.reconciled && audit.status === 'in_progress' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActiveSession(audit);
+                              setCurrentView('active_session');
+                            }}
+                            className="px-3.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs transition-colors cursor-pointer inline-flex items-center gap-1"
+                          >
+                            <Play className="w-3 h-3" />
+                            <span>Resume</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setSelectedAuditToView(audit)}
+                          className="px-3.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs transition-colors cursor-pointer"
+                        >
+                          View Full Sheet
+                        </button>
+                      </div>
                     </div>
                   </div>
                 );
@@ -1742,73 +2178,150 @@ export const StockCheckManager: React.FC<StockCheckManagerProps> = ({
       )}
 
       {/* CONFIRM RECONCILIATION MODAL */}
-      {showReconcileConfirmModal && activeSession && (
-        <div 
+      {showReconcileConfirmModal && activeSession && (() => {
+        const uncountedItems = activeSession.items.filter(i => i.status === 'uncounted');
+        const countedItems = activeSession.items.filter(i => i.status !== 'uncounted');
+        const targetItemsForApply = includeUncountedOnReconcile ? activeSession.items : countedItems;
+        const discrepantToApply = targetItemsForApply.filter(i => i.variance !== 0);
+        const netDeltaToApply = targetItemsForApply.reduce((s, i) => s + i.variance, 0);
+        const costImpactToApply = targetItemsForApply.reduce((s, i) => s + i.varianceCost, 0);
+
+        return (
+          <div 
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-modal-backdrop"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setShowReconcileConfirmModal(false);
+            }}
+          >
+            <div className="bg-white rounded-3xl shadow-2xl max-w-lg w-full p-6 space-y-5 border border-slate-200 animate-modal-content">
+              <div className="flex items-center gap-3">
+                <div className="w-11 h-11 rounded-2xl bg-emerald-100 text-emerald-800 flex items-center justify-center shrink-0 shadow-xs">
+                  <ShieldCheck className="w-6 h-6" />
+                </div>
+                <div>
+                  <h3 className="text-lg font-black text-slate-900">
+                    Confirm Stock Reconciliation
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Audit #{activeSession.auditNumber} • Branch: <strong>{activeSession.locationName || activeLocName}</strong>
+                  </p>
+                </div>
+              </div>
+
+              <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200 space-y-2 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-500">Counted / Verified Items:</span>
+                  <strong className="text-slate-900">{countedItems.length} of {activeSession.items.length} Products</strong>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-500">Matched Items:</span>
+                  <strong className="text-emerald-700 font-bold">{activeSession.matchedItemsCount} Items</strong>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-500">Discrepancies to Adjust:</span>
+                  <strong className="text-rose-700 font-bold">{discrepantToApply.length} Items</strong>
+                </div>
+                <div className="flex items-center justify-between pt-2 border-t border-slate-200">
+                  <span className="text-slate-700 font-bold">Net Branch Quantity Adjustment:</span>
+                  <strong className="font-mono text-sm text-slate-900">
+                    {netDeltaToApply > 0 ? `+${netDeltaToApply}` : netDeltaToApply} Units
+                  </strong>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-700 font-bold">Cost Valuation Impact:</span>
+                  <strong className="font-mono text-sm text-indigo-950">
+                    {formatCurrency(costImpactToApply, settings.currencySymbol)}
+                  </strong>
+                </div>
+              </div>
+
+              {uncountedItems.length > 0 && (
+                <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-2xl space-y-2 text-xs text-amber-950">
+                  <div className="flex items-start gap-2 font-bold">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                    <span>
+                      {uncountedItems.length} product(s) are still marked Uncounted.
+                    </span>
+                  </div>
+                  <label className="flex items-start gap-2 cursor-pointer text-[11px] font-semibold text-amber-900">
+                    <input
+                      type="checkbox"
+                      checked={includeUncountedOnReconcile}
+                      onChange={(e) => setIncludeUncountedOnReconcile(e.target.checked)}
+                      className="mt-0.5 rounded text-rose-600 focus:ring-rose-500"
+                    />
+                    <span>
+                      Also zero out uncounted items (unchecked by default so uncounted shelves keep their existing branch stock).
+                    </span>
+                  </label>
+                </div>
+              )}
+
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Applying reconciliation will permanently adjust <strong>{activeSession.locationName || activeLocName}</strong> stock levels and device IMEIs to match counted quantities, lock this audit document, and record audit vouchers.
+              </p>
+
+              <div className="flex items-center justify-end gap-3 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowReconcileConfirmModal(false)}
+                  className="px-4 py-2.5 rounded-xl border border-slate-200 text-slate-600 font-bold text-xs hover:bg-slate-50 transition-colors cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExecuteReconciliation}
+                  className="px-6 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow-md shadow-emerald-200 transition-all cursor-pointer"
+                >
+                  Confirm & Apply Adjustments
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* CUSTOM CONFIRMATION DIALOG (Replaces browser confirm()) */}
+      {confirmDialog && (
+        <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-modal-backdrop"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setShowReconcileConfirmModal(false);
+            if (e.target === e.currentTarget) setConfirmDialog(null);
           }}
         >
-          <div className="bg-white rounded-3xl shadow-2xl max-w-lg w-full p-6 space-y-5 border border-slate-200 animate-modal-content">
-            <div className="flex items-center gap-3">
-              <div className="w-11 h-11 rounded-2xl bg-emerald-100 text-emerald-800 flex items-center justify-center shrink-0 shadow-xs">
-                <ShieldCheck className="w-6 h-6" />
+          <div className="bg-white rounded-3xl shadow-2xl max-w-md w-full p-6 space-y-4 border border-slate-200 animate-modal-content">
+            <div className="flex items-start gap-3">
+              <div className={`w-10 h-10 rounded-2xl flex items-center justify-center shrink-0 ${
+                confirmDialog.variant === 'danger' ? 'bg-rose-100 text-rose-600' :
+                confirmDialog.variant === 'warning' ? 'bg-amber-100 text-amber-600' :
+                'bg-indigo-100 text-indigo-600'
+              }`}>
+                <AlertTriangle className="w-5 h-5" />
               </div>
               <div>
-                <h3 className="text-lg font-black text-slate-900">
-                  Confirm Stock Reconciliation
-                </h3>
-                <p className="text-xs text-slate-500">
-                  Audit #{activeSession.auditNumber} • Reconciling inventory records
-                </p>
+                <h3 className="text-base font-black text-slate-900">{confirmDialog.title}</h3>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">{confirmDialog.message}</p>
               </div>
             </div>
-
-            <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200 space-y-2 text-xs">
-              <div className="flex items-center justify-between">
-                <span className="text-slate-500">Total Items in Audit:</span>
-                <strong className="text-slate-900">{activeSession.items.length} Products</strong>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-slate-500">Matched Items:</span>
-                <strong className="text-emerald-700 font-bold">{activeSession.matchedItemsCount} Items</strong>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-slate-500">Discrepancies to Adjust:</span>
-                <strong className="text-rose-700 font-bold">{activeSession.discrepantItemsCount} Items</strong>
-              </div>
-              <div className="flex items-center justify-between pt-2 border-t border-slate-200">
-                <span className="text-slate-700 font-bold">Net Quantity Adjustment:</span>
-                <strong className="font-mono text-sm text-slate-900">
-                  {activeSession.totalVarianceQuantity > 0 ? `+${activeSession.totalVarianceQuantity}` : activeSession.totalVarianceQuantity} Units
-                </strong>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-slate-700 font-bold">Total Cost Valuation Impact:</span>
-                <strong className="font-mono text-sm text-indigo-950">
-                  {formatCurrency(activeSession.totalVarianceCost, settings.currencySymbol)}
-                </strong>
-              </div>
-            </div>
-
-            <p className="text-xs text-slate-600 leading-relaxed">
-              Applying reconciliation will permanently adjust real-time stock levels in your inventory to match the physically counted quantities, and record audit adjustment vouchers under stock history.
-            </p>
-
-            <div className="flex items-center justify-end gap-3 pt-2">
+            <div className="flex items-center justify-end gap-2.5 pt-2">
               <button
                 type="button"
-                onClick={() => setShowReconcileConfirmModal(false)}
-                className="px-4 py-2.5 rounded-xl border border-slate-200 text-slate-600 font-bold text-xs hover:bg-slate-50 transition-colors cursor-pointer"
+                onClick={() => setConfirmDialog(null)}
+                className="px-4 py-2 rounded-xl border border-slate-200 text-slate-600 font-bold text-xs hover:bg-slate-50 cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="button"
-                onClick={handleExecuteReconciliation}
-                className="px-6 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow-md shadow-emerald-200 transition-all cursor-pointer"
+                onClick={confirmDialog.onConfirm}
+                className={`px-5 py-2 rounded-xl text-white font-bold text-xs shadow-sm cursor-pointer ${
+                  confirmDialog.variant === 'danger' ? 'bg-rose-600 hover:bg-rose-700' :
+                  confirmDialog.variant === 'warning' ? 'bg-amber-600 hover:bg-amber-700' :
+                  'bg-indigo-600 hover:bg-indigo-700'
+                }`}
               >
-                Confirm & Apply Adjustments
+                {confirmDialog.confirmLabel}
               </button>
             </div>
           </div>
@@ -1826,13 +2339,18 @@ export const StockCheckManager: React.FC<StockCheckManagerProps> = ({
           <div className="bg-white rounded-3xl shadow-2xl max-w-4xl w-full max-h-[90vh] flex flex-col overflow-hidden border border-slate-200 animate-modal-content">
             <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 bg-slate-50">
               <div>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
                   <span className="px-2 py-0.5 rounded-md bg-indigo-100 text-indigo-800 font-mono font-bold text-xs">
                     {selectedAuditToView.auditNumber}
                   </span>
                   <h3 className="font-bold text-slate-900 text-lg">
                     {selectedAuditToView.title}
                   </h3>
+                  {selectedAuditToView.locationName && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-200 text-slate-700 text-xs font-bold">
+                      <MapPin className="w-3 h-3" /> {selectedAuditToView.locationName}
+                    </span>
+                  )}
                 </div>
                 <p className="text-xs text-slate-500 mt-0.5">
                   Conducted by {selectedAuditToView.conductedBy} on {formatDateTime(selectedAuditToView.createdAt)}

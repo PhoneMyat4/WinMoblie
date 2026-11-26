@@ -36,6 +36,37 @@ export function resolveSaleItemUnitCost(
     : 0;
 }
 
+export function isRevenueBearingSale(sale: Pick<Sale, 'status'> | null | undefined): boolean {
+  return Boolean(sale && (sale.status === 'completed' || sale.status === 'partially_refunded'));
+}
+
+export function getSaleNetRevenue(sale: Pick<Sale, 'status' | 'grandTotal' | 'totalRefundedAmount'>): number {
+  if (!isRevenueBearingSale(sale)) return 0;
+  const gross = Math.max(0, Number(sale.grandTotal) || 0);
+  const refunded = sale.status === 'partially_refunded' ? Math.max(0, Number(sale.totalRefundedAmount) || 0) : 0;
+  return Math.max(0, gross - Math.min(gross, refunded));
+}
+
+export function getSaleItemActiveQuantity(item: Pick<SaleItem, 'quantity' | 'refundedQuantity'>): number {
+  const qty = Math.max(0, Number(item.quantity) || 0);
+  const refunded = Math.max(0, Number(item.refundedQuantity) || 0);
+  return Math.max(0, qty - Math.min(qty, refunded));
+}
+
+export function getSaleItemNetRevenue(
+  item: Pick<SaleItem, 'quantity' | 'refundedQuantity' | 'unitPrice' | 'discount' | 'finalPrice' | 'isFoc'>
+): number {
+  if (item.isFoc) return 0;
+  const origQty = Math.max(1, Number(item.quantity) || 1);
+  const activeQty = getSaleItemActiveQuantity(item);
+  if (activeQty <= 0) return 0;
+  const fullLineNet = item.finalPrice !== undefined
+    ? Math.max(0, Number(item.finalPrice) || 0)
+    : Math.max(0, (Number(item.unitPrice) || 0) * origQty - (Number(item.discount) || 0));
+  if (activeQty >= origQty) return fullLineNet;
+  return Math.round((fullLineNet / origQty) * activeQty);
+}
+
 export type TimeframePreset = 
   | 'today'
   | 'yesterday'
@@ -206,9 +237,12 @@ export function computeMostSoldItems(
   products.forEach(p => prodMap.set(p.id, p));
 
   sales.forEach((sale) => {
-    // Only completed sales count for best sellers (or reduce for refunds)
-    if (sale.status === 'completed') {
+    // Include completed & partially refunded sales, excluding returned item quantities
+    if (isRevenueBearingSale(sale)) {
       sale.items.forEach((item) => {
+        const activeQty = getSaleItemActiveQuantity(item);
+        if (activeQty <= 0) return;
+
         const itemCanonical = canonicalCategory(item.category);
         if (categoryFilter !== 'all' && itemCanonical !== canonicalCategory(categoryFilter)) {
           return;
@@ -216,12 +250,12 @@ export function computeMostSoldItems(
 
         const key = item.productId || item.name;
         const existing = itemMap.get(key);
-        const rev = item.finalPrice || (item.unitPrice * item.quantity - item.discount);
+        const rev = getSaleItemNetRevenue(item);
         const fallbackCost = prodMap.get(item.productId)?.costPrice ?? 0;
-        const cost = resolveSaleItemUnitCost(item, fallbackCost) * item.quantity;
+        const cost = resolveSaleItemUnitCost(item, fallbackCost) * activeQty;
 
         if (existing) {
-          existing.unitsSold += item.quantity;
+          existing.unitsSold += activeQty;
           existing.totalRevenue += rev;
           existing.totalCost += cost;
           existing.orderCount += 1;
@@ -231,7 +265,7 @@ export function computeMostSoldItems(
             name: item.name,
             brand: item.brand,
             category: itemCanonical,
-            unitsSold: item.quantity,
+            unitsSold: activeQty,
             totalRevenue: rev,
             totalCost: cost,
             orderCount: 1,

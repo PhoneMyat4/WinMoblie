@@ -27,7 +27,7 @@ import {
 import { BrowserMultiFormatReader, IScannerControls } from '@zxing/browser';
 import { Product, Customer, Sale, DamageLog, ShopSettings, StaffUser, DamageReason, Supplier } from '../../types';
 import { StorageService } from '../../utils/storage';
-import { processCustomerDefectiveReturn } from '../../utils/damageManager';
+import { getBranchSellableInfo, processCustomerDefectiveReturn } from '../../utils/damageManager';
 import { formatCurrency, formatImei } from '../../utils/formatters';
 import { compressImageToBase64 } from '../../utils/imageCompression';
 import { resolveSaleItemUnitCost } from '../../utils/reportUtils';
@@ -88,10 +88,12 @@ export const CustomerErrorReturnModal: React.FC<CustomerErrorReturnModalProps> =
   const [selectedItem, setSelectedItem] = useState<PurchasedItemRecord | null>(null);
 
   // Defect details
-  const [defectReason, setDefectReason] = useState<DamageReason>('Customer return');
+  const [defectReason, setDefectReason] = useState<DamageReason>('Customer return defect');
   const [defectNotes, setDefectNotes] = useState<string>('');
   const [photoProof, setPhotoProof] = useState<string>('');
-  const [reporterName, setReporterName] = useState<string>(currentStaffUser?.name || 'Staff Member');
+  const [reporterName, setReporterName] = useState<string>(
+    currentStaffUser?.name || settings.currentStaffName || 'Staff Member'
+  );
 
   // Resolution 2 Options:
   // Option 1: 'replace_from_stock'
@@ -167,26 +169,45 @@ export const CustomerErrorReturnModal: React.FC<CustomerErrorReturnModalProps> =
     );
   }, [allCustomers, customerSearchQuery]);
 
-  // Load all items bought by the selected customer
+  // Load all eligible items bought by the selected customer
   const customerPurchasedItems: PurchasedItemRecord[] = useMemo(() => {
     if (!selectedCustomer) return [];
     const sales = StorageService.getSales();
+    const existingLogs = StorageService.getDamageLogs();
     const results: PurchasedItemRecord[] = [];
 
-    // Match sales by customerId, phone, or name
-    const matchingSales = sales.filter(s =>
-      (s.customerId && s.customerId === selectedCustomer.id) ||
-      (s.customerPhone && selectedCustomer.phone && s.customerPhone.replace(/[^0-9]/g, '') === selectedCustomer.phone.replace(/[^0-9]/g, '') && s.customerPhone !== 'N/A') ||
-      (s.customerName && selectedCustomer.name && s.customerName.toLowerCase() === selectedCustomer.name.toLowerCase())
-    );
+    // Match active (non-refunded, non-voided) sales by customerId, phone, or name
+    const matchingSales = sales.filter(s => {
+      if (s.status === 'refunded' || s.status === 'voided') return false;
+      return (
+        (s.customerId && s.customerId === selectedCustomer.id) ||
+        (s.customerPhone && selectedCustomer.phone && s.customerPhone.replace(/[^0-9]/g, '') === selectedCustomer.phone.replace(/[^0-9]/g, '') && s.customerPhone !== 'N/A') ||
+        (s.customerName && selectedCustomer.name && s.customerName.toLowerCase() === selectedCustomer.name.toLowerCase())
+      );
+    });
 
-    // Map sales items to records
+    // Map sales items to eligible records
     for (const s of matchingSales) {
       if (!s.items) continue;
       for (const item of s.items) {
-        // Find matching live product in store inventory
+        // Skip fully refunded line items or already-refunded IMEIs
+        const remainingQty = (item.quantity || 1) - (item.refundedQuantity || 0);
+        if (remainingQty <= 0) continue;
+        if (item.imei && item.refundedImeis?.includes(item.imei)) continue;
+
+        // Skip items already logged as a customer return for this invoice/IMEI
+        const alreadyReturned = existingLogs.some(
+          l =>
+            l.isCustomerReturn &&
+            l.originalInvoiceNumber === s.invoiceNumber &&
+            l.productId === item.productId &&
+            (item.imei ? l.serialOrImei === item.imei : true)
+        );
+        if (alreadyReturned) continue;
+
+        // Find matching live product in store inventory & check active branch sellable stock
         const liveProd = products.find(p => p.id === item.productId || p.name === item.name);
-        const availStock = liveProd ? Math.max(0, liveProd.stock) : 0;
+        const availStock = liveProd ? getBranchSellableInfo(liveProd).sellableStock : 0;
 
         results.push({
           saleId: s.id,
@@ -236,12 +257,10 @@ export const CustomerErrorReturnModal: React.FC<CustomerErrorReturnModalProps> =
     });
   }, [customerPurchasedItems, itemSearchQuery]);
 
-  // Available replacement IMEIs for Option 1
+  // Available replacement IMEIs for Option 1 (branch-scoped & strictly Available)
   const availableReplacementImeis = useMemo(() => {
-    if (!selectedItem?.currentProduct?.imeiPairs) return [];
-    return selectedItem.currentProduct.imeiPairs
-      .filter(p => p.status === 'Available' || !p.status || p.status === 'In Stock')
-      .map(p => p.imei1);
+    if (!selectedItem?.currentProduct) return [];
+    return getBranchSellableInfo(selectedItem.currentProduct).sellableImeis;
   }, [selectedItem]);
 
   // Reset modal state on open/close
@@ -253,38 +272,33 @@ export const CustomerErrorReturnModal: React.FC<CustomerErrorReturnModalProps> =
       setSelectedCustomerIdDropdown('');
       setItemSearchQuery('');
       setSelectedItem(null);
-      setDefectReason('Customer return');
+      setDefectReason('Customer return defect');
       setDefectNotes('');
       setPhotoProof('');
+      setReporterName(currentStaffUser?.name || settings.currentStaffName || 'Staff Member');
       setReplacementImei('');
       setVendorName('');
       setErrorMessage(null);
       setCompletedResult(null);
       setResolutionOption('replace_from_stock');
     }
-  }, [isOpen]);
+  }, [isOpen, currentStaffUser, settings.currentStaffName]);
 
-  // Whenever an item is selected, initialize resolution options based on stock
+  // Whenever an item is selected, initialize resolution options based on active branch stock
   useEffect(() => {
     if (selectedItem) {
       const stock = selectedItem.availableStock;
       if (stock > 0) {
         setResolutionOption('replace_from_stock');
-        // Pick first available replacement IMEI if serialized
-        if (selectedItem.currentProduct?.imeiPairs) {
-          const avail = selectedItem.currentProduct.imeiPairs.find(
-            p => p.status === 'Available' || !p.status || p.status === 'In Stock'
-          );
-          if (avail) {
-            setReplacementImei(avail.imei1);
-          } else {
-            setReplacementImei('');
-          }
+        // Pick first branch-available replacement IMEI if serialized
+        if (selectedItem.currentProduct) {
+          const branchImeis = getBranchSellableInfo(selectedItem.currentProduct).sellableImeis;
+          setReplacementImei(branchImeis[0] || '');
         } else {
           setReplacementImei('');
         }
       } else {
-        // No stock left: auto-route to Option 2: Return to Vendor
+        // No stock left in branch: auto-route to Option 2: Return to Vendor
         setResolutionOption('return_to_vendor');
         setReplacementImei('');
       }
@@ -396,6 +410,8 @@ export const CustomerErrorReturnModal: React.FC<CustomerErrorReturnModalProps> =
         customerName: selectedCustomer.name,
         customerPhone: selectedCustomer.phone,
         originalInvoiceNumber: selectedItem.invoiceNumber,
+        saleId: selectedItem.saleId,
+        originalUnitCost: selectedItem.costPrice,
         productId: selectedItem.productId,
         productName: selectedItem.productName,
         defectiveSerialOrImei: selectedItem.serialOrImei,
@@ -947,10 +963,13 @@ export const CustomerErrorReturnModal: React.FC<CustomerErrorReturnModalProps> =
                           className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500"
                           required
                         >
-                          <option value="Customer return">Customer Return Defect</option>
+                          <option value="Customer return defect">Customer Return Defect</option>
                           <option value="Out-of-box failure">Out-of-box failure (DOA)</option>
-                          <option value="Water damage">Water / Liquid Damage</option>
-                          <option value="Dropped in store">Physical Impact / Broken Screen</option>
+                          <option value="Screen cracked / Display defect">Screen Cracked / Display Defect</option>
+                          <option value="Water / Liquid damage">Water / Liquid Damage</option>
+                          <option value="Battery defect / Swelling">Battery Defect / Swelling</option>
+                          <option value="Motherboard / Power failure">Motherboard / Power Failure</option>
+                          <option value="Other">Other Defect</option>
                         </select>
                       </div>
 

@@ -12,7 +12,13 @@ import {
   ExpenseRecord
 } from '../types';
 import { canonicalCategory } from '../data/categoryTaxonomy';
-import { resolveSaleItemUnitCost } from './reportUtils';
+import {
+  resolveSaleItemUnitCost,
+  isRevenueBearingSale,
+  getSaleNetRevenue,
+  getSaleItemActiveQuantity,
+  getSaleItemNetRevenue,
+} from './reportUtils';
 
 /**
  * Extracts and consolidates all serialized device items across products, sales, and purchases.
@@ -177,6 +183,12 @@ export function getAllSerializedDevices(
       const imeiClean = saleItem.imei.split('/')[0]?.trim();
       if (!imeiClean) return;
 
+      const isImeiRefunded =
+        sale.status === 'refunded' ||
+        (sale.status === 'partially_refunded' &&
+          (saleItem.refundedImeis?.includes(imeiClean) ||
+            (saleItem.refundedQuantity || 0) >= (saleItem.quantity || 1)));
+
       let item = map.get(imeiClean);
       if (!item) {
         // Create record from sale item
@@ -191,14 +203,14 @@ export function getAllSerializedDevices(
           condition: 'brand_new',
           costPrice: resolveSaleItemUnitCost(saleItem),
           sellingPrice: saleItem.finalPrice || saleItem.unitPrice,
-          status: sale.status === 'refunded' ? 'In Stock' : 'Sold',
+          status: isImeiRefunded ? 'In Stock' : 'Sold',
           receivedDate: new Date(new Date(sale.date).getTime() - 14 * 86400000).toISOString(),
           history: [],
         };
         map.set(imeiClean, item);
       }
 
-      if (sale.status === 'completed') {
+      if (isRevenueBearingSale(sale) && !isImeiRefunded) {
         item.status = 'Sold';
         item.soldDate = sale.date;
         item.soldInvoiceNumber = sale.invoiceNumber;
@@ -227,7 +239,7 @@ export function getAllSerializedDevices(
             referenceDoc: sale.invoiceNumber,
           });
         }
-      } else if (sale.status === 'refunded') {
+      } else if (isImeiRefunded) {
         item.status = 'In Stock';
         const hasRefundEvent = item.history.some(h => h.action === 'refunded' && h.referenceDoc === sale.invoiceNumber);
         if (!hasRefundEvent) {
@@ -525,14 +537,16 @@ export function calculateCategoryProfitability(
   products.forEach(p => productCostMap.set(p.id, p.costPrice));
 
   sales.forEach(sale => {
-    if (sale.status !== 'completed') return;
+    if (!isRevenueBearingSale(sale)) return;
 
     sale.items.forEach(item => {
       const cat = canonicalCategory(item.category || 'brand_new_phones');
       if (!categoryStats[cat]) return;
 
-      const itemQty = item.quantity || 1;
-      const itemRev = (item.finalPrice !== undefined ? item.finalPrice : item.unitPrice * itemQty);
+      const itemQty = getSaleItemActiveQuantity(item);
+      if (itemQty <= 0) return;
+
+      const itemRev = getSaleItemNetRevenue(item);
       const unitCost = resolveSaleItemUnitCost(item, productCostMap.get(item.productId) || 0);
       const itemCogs = unitCost * itemQty;
 
@@ -631,9 +645,12 @@ export function calculateShiftReconciliation(
 ): ShiftReconciliationRecord {
   const targetDate = shiftDateStr.slice(0, 10);
 
-  // 1. Filter completed sales for that date
-  const daySales = sales.filter(s => s.date.slice(0, 10) === targetDate && s.status === 'completed');
-  const dayRefunds = sales.filter(s => s.refundedAt && s.refundedAt.slice(0, 10) === targetDate);
+  // 1. Filter non-voided sales on that date for inflow tracking; net revenue sums completed + partially refunded
+  const daySales = sales.filter(s => s.date.slice(0, 10) === targetDate && s.status !== 'voided');
+  const dayActiveSales = daySales.filter(s => isRevenueBearingSale(s));
+  const dayRefunds = sales.filter(
+    s => (s.status === 'refunded' || s.status === 'partially_refunded') && s.refundedAt && s.refundedAt.slice(0, 10) === targetDate
+  );
 
   let cashSalesTotal = 0;
   let cashSalesCount = 0;
@@ -650,8 +667,11 @@ export function calculateShiftReconciliation(
     totalDigital: 0,
   };
 
+  dayActiveSales.forEach(s => {
+    totalGrossRevenue += getSaleNetRevenue(s);
+  });
+
   daySales.forEach(s => {
-    totalGrossRevenue += s.grandTotal;
 
     if (s.paymentMethod === 'cash') {
       cashSalesTotal += s.amountPaid;
@@ -744,10 +764,17 @@ export function calculateShiftReconciliation(
     }
   });
 
-  // 4. Cash Refunds on that date
+  // 4. Cash Refunds on that date (respect partial vs full refund amounts)
   let refundsCashTotal = 0;
   dayRefunds.forEach(ref => {
-    if (ref.paymentMethod === 'cash' || ref.paymentDetails?.cashAmount) {
+    if (ref.status === 'partially_refunded') {
+      const refundedAmt = Math.round(Number(ref.totalRefundedAmount) || 0);
+      if (ref.paymentMethod === 'cash') {
+        refundsCashTotal += refundedAmt;
+      } else if (ref.paymentDetails?.cashAmount) {
+        refundsCashTotal += Math.min(refundedAmt, Math.round(Number(ref.paymentDetails.cashAmount) || 0));
+      }
+    } else if (ref.paymentMethod === 'cash' || ref.paymentDetails?.cashAmount) {
       refundsCashTotal += Math.round(Number(ref.paymentDetails?.cashAmount || ref.amountPaid) || 0);
     }
   });
@@ -778,11 +805,11 @@ export function calculateShiftReconciliation(
     id: `rec-${targetDate.replace(/-/g, '')}-01`,
     reconciliationNumber: `REC-${targetDate.replace(/-/g, '')}-01`,
     shiftDate: targetDate,
-    openedAt: `${targetDate}T08:30:00.000Z`,
-    closedAt: new Date().toISOString(),
-    cashierId: 'staff-cashier-1',
-    cashierName: 'Aung Kyaw (Terminal 1)',
-    managerName: 'Daw Khin Htwe (Store Owner)',
+    openedAt: cashDrawer.openedAt || `${targetDate}T08:30:00.000Z`,
+    closedAt: cashDrawer.closedAt || new Date().toISOString(),
+    cashierId: cashDrawer.openedBy || 'staff-cashier',
+    cashierName: cashDrawer.openedBy || 'Shift Cashier',
+    managerName: cashDrawer.closedBy || 'Store Manager',
     openingFloat,
     cashSalesTotal,
     cashSalesCount,
@@ -793,11 +820,11 @@ export function calculateShiftReconciliation(
     expectedCashTotal,
     digitalSales,
     totalGrossRevenue,
-    totalInvoicesCount: daySales.length,
+    totalInvoicesCount: dayActiveSales.length,
     actualCashCounted,
     denominations: denominationsInput,
     variance,
     varianceStatus,
-    status: 'draft',
+    status: cashDrawer.status === 'closed' ? 'verified_by_manager' : 'draft',
   };
 }

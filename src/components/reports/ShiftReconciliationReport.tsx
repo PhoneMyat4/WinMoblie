@@ -104,7 +104,7 @@ export const ShiftReconciliationReport: React.FC<ShiftReconciliationReportProps>
   };
 
   const handlePrintZReport = () => {
-    window.print();
+    handleExportPdf();
   };
 
   const handleExportCsv = () => {

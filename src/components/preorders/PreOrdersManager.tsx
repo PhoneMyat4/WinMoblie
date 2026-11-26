@@ -62,12 +62,14 @@ export const PreOrdersManager: React.FC<PreOrdersManagerProps> = ({
   const [statusFilter, setStatusFilter] = useState<'all' | 'Pending' | 'Stock Arrived' | 'Completed' | 'Cancelled'>('all');
   const [isNewModalOpen, setIsNewModalOpen] = useState<boolean>(false);
   const [selectedOrderForEdit, setSelectedOrderForEdit] = useState<PreOrder | null>(null);
+  const [openModalInVoucherMode, setOpenModalInVoucherMode] = useState<boolean>(false);
 
   // Cancellation & Deletion custom dialog states (replaces iframe-blocked native confirm)
   const [orderToCancel, setOrderToCancel] = useState<PreOrder | null>(null);
   const [cancelReason, setCancelReason] = useState<string>('Customer Request');
   const [refundDepositOption, setRefundDepositOption] = useState<boolean>(true);
   const [orderToDelete, setOrderToDelete] = useState<PreOrder | null>(null);
+  const [deleteBlockReason, setDeleteBlockReason] = useState<{ preOrderNumber: string; reason: string } | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const showToast = (msg: string) => {
@@ -102,7 +104,9 @@ export const PreOrdersManager: React.FC<PreOrdersManagerProps> = ({
     const stockArrivedCount = preOrders.filter(p => p.status === 'Stock Arrived').length;
     const completedCount = preOrders.filter(p => p.status === 'Completed').length;
     const cancelledCount = preOrders.filter(p => p.status === 'Cancelled').length;
-    const totalDeposits = preOrders.reduce((sum, p) => sum + (p.depositAmount || 0), 0);
+    const totalDeposits = preOrders
+      .filter(p => p.status !== 'Cancelled' && !p.depositRefunded)
+      .reduce((sum, p) => sum + (p.depositAmount || 0), 0);
     const activeBalanceValue = preOrders
       .filter(p => p.status === 'Pending' || p.status === 'Stock Arrived')
       .reduce((sum, p) => sum + (p.remainingBalance || 0), 0);
@@ -126,17 +130,28 @@ export const PreOrdersManager: React.FC<PreOrdersManagerProps> = ({
 
   const handleConfirmCancelOrder = () => {
     if (!orderToCancel) return;
+    // Prevent double-cancellation or cancelling a completed order
+    if (orderToCancel.status === 'Cancelled' || orderToCancel.status === 'Completed') {
+      setOrderToCancel(null);
+      return;
+    }
 
     const orderId = orderToCancel.id;
-    const reasonText = cancelReason.trim();
+    const reasonText = cancelReason.trim() || 'Customer Request';
+    const hasUnrefundedDeposit = (orderToCancel.depositAmount || 0) > 0 && !orderToCancel.depositRefunded;
+    const willRefundDeposit = refundDepositOption && hasUnrefundedDeposit;
 
     // 1. If stock was allocated, unallocate it
-    if (orderToCancel.allocatedImei || orderToCancel.productId) {
+    if (
+      orderToCancel.allocatedImei ||
+      (orderToCancel.allocatedImeis && orderToCancel.allocatedImeis.length > 0) ||
+      orderToCancel.productId
+    ) {
       StorageService.unallocatePreOrder(orderId);
     }
 
-    // 2. If deposit was paid in cash and refund is selected, record cash out from cash drawer
-    if (refundDepositOption && orderToCancel.depositAmount > 0 && orderToCancel.depositPaymentMethod === 'cash') {
+    // 2. If deposit was paid in cash and refund is selected, record cash out from cash drawer (once only)
+    if (willRefundDeposit && orderToCancel.depositPaymentMethod === 'cash') {
       StorageService.recordCashTransaction(
         'out',
         orderToCancel.depositAmount,
@@ -144,32 +159,80 @@ export const PreOrdersManager: React.FC<PreOrdersManagerProps> = ({
       );
     }
 
-    // 3. Mark pre-order status as Cancelled
-    const updatedNotes = reasonText
-      ? `${orderToCancel.notes ? orderToCancel.notes + ' | ' : ''}Cancellation: ${reasonText}${refundDepositOption ? ' (Deposit Refunded)' : ''}`
-      : orderToCancel.notes;
+    // 3. Mark pre-order status as Cancelled with full refund/cancellation audit trail
+    const refundTag = willRefundDeposit
+      ? ` (Deposit Refunded via ${(orderToCancel.depositPaymentMethod || 'cash').toUpperCase()})`
+      : hasUnrefundedDeposit
+      ? ' (Deposit Retained / Forfeited)'
+      : '';
+    const updatedNotes = `${orderToCancel.notes ? orderToCancel.notes + ' | ' : ''}Cancellation: ${reasonText}${refundTag}`;
+    const nowIso = new Date().toISOString();
 
     StorageService.updatePreOrderStatus(orderId, 'Cancelled', {
-      notes: updatedNotes
+      notes: updatedNotes,
+      cancellationReason: reasonText,
+      cancelledAt: nowIso,
+      ...(willRefundDeposit ? {
+        depositRefunded: true,
+        depositRefundAmount: orderToCancel.depositAmount,
+        depositRefundedAt: nowIso,
+        depositRefundMethod: orderToCancel.depositPaymentMethod || 'cash',
+      } : {}),
     });
 
     onRefreshData();
-    showToast(`Pre-Order #${orderToCancel.preOrderNumber} was marked as Cancelled`);
+    showToast(
+      willRefundDeposit
+        ? `Pre-Order #${orderToCancel.preOrderNumber} cancelled & deposit refund logged`
+        : `Pre-Order #${orderToCancel.preOrderNumber} was marked as Cancelled`
+    );
     setOrderToCancel(null);
   };
 
   const handleRestoreOrder = (order: PreOrder) => {
+    if (order.status !== 'Cancelled') return;
+    // Odoo Deposit Integrity: If deposit was already refunded on cancellation, reset deposit to 0 so it can never be double-refunded or re-deducted at POS
+    const wasRefunded = Boolean(order.depositRefunded);
+    const nextDeposit = wasRefunded ? 0 : (order.depositAmount || 0);
+    const nextRemaining = Math.max(0, (order.fullPrice || 0) - nextDeposit);
+
     StorageService.updatePreOrderStatus(order.id, 'Pending', {
-      notes: `${order.notes ? order.notes + ' | ' : ''}Reopened from Cancelled on ${new Date().toLocaleDateString()}`
+      depositAmount: nextDeposit,
+      remainingBalance: nextRemaining,
+      notes: `${order.notes ? order.notes + ' | ' : ''}Reopened from Cancelled on ${new Date().toLocaleDateString()}${wasRefunded ? ' (Deposit reset to 0 because prior deposit was refunded)' : ''}`
     });
     onRefreshData();
-    showToast(`Pre-Order #${order.preOrderNumber} restored to Pending`);
+    showToast(
+      wasRefunded
+        ? `Pre-Order #${order.preOrderNumber} reopened (Deposit reset to 0 — prior deposit was already refunded)`
+        : `Pre-Order #${order.preOrderNumber} restored to Pending`
+    );
+  };
+
+  const handleRequestDeleteOrder = (order: PreOrder) => {
+    const check = StorageService.canDeletePreOrder(order);
+    if (!check.allowed) {
+      setDeleteBlockReason({
+        preOrderNumber: order.preOrderNumber,
+        reason: check.reason || 'This pre-order cannot be deleted.',
+      });
+      return;
+    }
+    setOrderToDelete(order);
   };
 
   const handleConfirmDeleteOrder = () => {
     if (!orderToDelete) return;
     const num = orderToDelete.preOrderNumber;
-    StorageService.deletePreOrder(orderToDelete.id);
+    const res = StorageService.deletePreOrder(orderToDelete.id);
+    if (!res.deleted) {
+      setOrderToDelete(null);
+      setDeleteBlockReason({
+        preOrderNumber: num,
+        reason: res.reason || 'This pre-order cannot be deleted.',
+      });
+      return;
+    }
     onRefreshData();
     showToast(`Pre-Order #${num} deleted`);
     setOrderToDelete(null);
@@ -214,6 +277,7 @@ export const PreOrdersManager: React.FC<PreOrdersManagerProps> = ({
             id="capture-new-preorder-btn"
             onClick={() => {
               setSelectedOrderForEdit(null);
+              setOpenModalInVoucherMode(false);
               setIsNewModalOpen(true);
             }}
             className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 active:scale-95 text-white font-bold text-xs rounded-xl shadow-md transition-all flex items-center gap-2 cursor-pointer"
@@ -345,6 +409,7 @@ export const PreOrdersManager: React.FC<PreOrdersManagerProps> = ({
               type="button"
               onClick={() => {
                 setSelectedOrderForEdit(null);
+                setOpenModalInVoucherMode(false);
                 setIsNewModalOpen(true);
               }}
               className="mt-4 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl shadow-xs inline-flex items-center gap-1.5 cursor-pointer"
@@ -508,8 +573,9 @@ export const PreOrdersManager: React.FC<PreOrdersManagerProps> = ({
                   <div>
                     <span className="text-[10px] text-emerald-600 font-bold uppercase block">
                       Deposit ({(order.depositPaymentMethod || 'cash').toUpperCase()})
+                      {order.depositRefunded && <span className="ml-1 text-rose-600">(REFUNDED)</span>}
                     </span>
-                    <span className="font-mono text-xs font-bold text-emerald-700">
+                    <span className={`font-mono text-xs font-bold ${order.depositRefunded ? 'text-slate-400 line-through' : 'text-emerald-700'}`}>
                       -{formatCurrency(order.depositAmount, settings.currencySymbol)}
                     </span>
                   </div>
@@ -541,11 +607,12 @@ export const PreOrdersManager: React.FC<PreOrdersManagerProps> = ({
                     </button>
                   )}
 
-                  {/* Print Booking Voucher */}
+                  {/* Print Booking Voucher (Read-only Voucher View) */}
                   <button
                     type="button"
                     onClick={() => {
                       setSelectedOrderForEdit(order);
+                      setOpenModalInVoucherMode(true);
                       setIsNewModalOpen(true);
                     }}
                     title="View & Print Voucher"
@@ -560,6 +627,7 @@ export const PreOrdersManager: React.FC<PreOrdersManagerProps> = ({
                       type="button"
                       onClick={() => {
                         setSelectedOrderForEdit(order);
+                        setOpenModalInVoucherMode(false);
                         setIsNewModalOpen(true);
                       }}
                       title="Edit Pre-Order"
@@ -577,7 +645,7 @@ export const PreOrdersManager: React.FC<PreOrdersManagerProps> = ({
                       onClick={() => {
                         setOrderToCancel(order);
                         setCancelReason('Customer Request');
-                        setRefundDepositOption(order.depositAmount > 0);
+                        setRefundDepositOption(order.depositAmount > 0 && !order.depositRefunded);
                       }}
                       title="Cancel Pre-Order & Handle Deposit"
                       className="p-2 bg-rose-50 hover:bg-rose-100 text-rose-600 hover:text-rose-700 rounded-xl transition-colors cursor-pointer border border-rose-200 flex items-center justify-center"
@@ -599,11 +667,11 @@ export const PreOrdersManager: React.FC<PreOrdersManagerProps> = ({
                     </button>
                   )}
 
-                  {/* Delete record */}
+                  {/* Delete record (Odoo @api.ondelete protected) */}
                   <button
                     type="button"
                     id={`delete-preorder-btn-${order.id}`}
-                    onClick={() => setOrderToDelete(order)}
+                    onClick={() => handleRequestDeleteOrder(order)}
                     title="Delete Record"
                     className="p-2 bg-slate-100 hover:bg-rose-50 text-slate-400 hover:text-rose-600 rounded-xl transition-colors cursor-pointer"
                   >
@@ -732,7 +800,7 @@ export const PreOrdersManager: React.FC<PreOrdersManagerProps> = ({
               </div>
 
               {/* Deposit Refund Handling */}
-              {orderToCancel.depositAmount > 0 && (
+              {orderToCancel.depositAmount > 0 && !orderToCancel.depositRefunded && (
                 <div className="p-3.5 bg-slate-50 rounded-2xl border border-slate-200 space-y-2">
                   <label className="flex items-center gap-2 cursor-pointer select-none">
                     <input
@@ -748,6 +816,11 @@ export const PreOrdersManager: React.FC<PreOrdersManagerProps> = ({
                   {refundDepositOption && orderToCancel.depositPaymentMethod === 'cash' && (
                     <p className="text-[11px] text-emerald-700 bg-emerald-50 px-2.5 py-1 rounded-lg border border-emerald-200 font-medium">
                       ✓ A cash refund entry will automatically be logged in the Cash Drawer.
+                    </p>
+                  )}
+                  {refundDepositOption && orderToCancel.depositPaymentMethod !== 'cash' && (
+                    <p className="text-[11px] text-indigo-700 bg-indigo-50 px-2.5 py-1 rounded-lg border border-indigo-200 font-medium">
+                      ✓ Deposit refund via {(orderToCancel.depositPaymentMethod || 'digital').toUpperCase()} will be logged on this order for reconciliation (Cash Drawer is not deducted for non-cash refunds).
                     </p>
                   )}
                 </div>
@@ -830,6 +903,45 @@ export const PreOrdersManager: React.FC<PreOrdersManagerProps> = ({
         </div>
       )}
 
+      {/* Odoo @api.ondelete Deletion Blocker Modal */}
+      {deleteBlockReason && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-fade-in">
+          <div
+            className="bg-white rounded-3xl max-w-md w-full overflow-hidden shadow-2xl border border-slate-200 animate-scale-up"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="p-5 bg-amber-50 border-b border-amber-100 flex items-center gap-3">
+              <div className="w-10 h-10 rounded-2xl bg-amber-100 border border-amber-200 flex items-center justify-center text-amber-700">
+                <ShieldAlert className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-black text-slate-900">Deletion Protected</h3>
+                <p className="text-xs text-amber-800 font-mono font-bold mt-0.5">
+                  Order #{deleteBlockReason.preOrderNumber}
+                </p>
+              </div>
+            </div>
+
+            <div className="p-6 text-xs text-slate-700 space-y-3">
+              <p className="leading-relaxed font-medium">{deleteBlockReason.reason}</p>
+              <p className="text-[11px] text-slate-500 bg-slate-50 p-3 rounded-xl border border-slate-200">
+                Only Cancelled pre-orders or Pending bookings with 0 deposit and no allocated IMEI can be permanently deleted.
+              </p>
+            </div>
+
+            <div className="p-5 bg-slate-50 border-t border-slate-100 flex items-center justify-end">
+              <button
+                type="button"
+                onClick={() => setDeleteBlockReason(null)}
+                className="px-5 py-2.5 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs rounded-xl shadow-xs cursor-pointer"
+              >
+                Understood
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Pre-Order Capture Modal */}
       {isNewModalOpen && (
         <PreOrderFormModal
@@ -837,10 +949,12 @@ export const PreOrdersManager: React.FC<PreOrdersManagerProps> = ({
           onClose={() => {
             setIsNewModalOpen(false);
             setSelectedOrderForEdit(null);
+            setOpenModalInVoucherMode(false);
           }}
           onSavePreOrder={handleSaveOrder}
           onSaveCustomer={onSaveCustomer}
           existingPreOrder={selectedOrderForEdit}
+          initialViewVoucher={openModalInVoucherMode}
           customers={customers}
           products={products}
           settings={settings}

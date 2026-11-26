@@ -52,6 +52,7 @@ import { formatCurrency, formatImei, getCategoryLabel, getConditionLabel } from 
 import { getColorDotHex } from '../../utils/variantUtils';
 import { exportToCsv } from '../../utils/reportUtils';
 import { StorageService } from '../../utils/storage';
+import { AuditLogger } from '../../utils/auditLogger';
 import { NewProductModal } from '../modals/NewProductModal';
 import { ProductDetailModal } from '../modals/ProductDetailModal';
 import { BarcodeLabelModal } from '../modals/BarcodeLabelModal';
@@ -129,6 +130,9 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({
   const [isBulkImportOpen, setIsBulkImportOpen] = useState<boolean>(false);
   const [isWholeLogModalOpen, setIsWholeLogModalOpen] = useState<boolean>(false);
   const [stockAdjustModalProduct, setStockAdjustModalProduct] = useState<Product | null>(null);
+  const [deleteBlockInfo, setDeleteBlockInfo] = useState<{ productName: string; reasons: string[] } | null>(null);
+  const [confirmDeleteTarget, setConfirmDeleteTarget] = useState<{ id: string; name: string } | null>(null);
+  const [confirmClearAllOpen, setConfirmClearAllOpen] = useState<boolean>(false);
   const [isCategoryDropdownOpen, setIsCategoryDropdownOpen] = useState<boolean>(false);
   const categoryDropdownRef = useRef<HTMLDivElement>(null);
 
@@ -919,10 +923,82 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({
     setIsModalOpen(true);
   };
 
+  // Odoo @api.ondelete equivalent: block deleting products with active stock, quarantine, transfers, or pre-orders
   const handleDelete = (id: string, name: string) => {
-    if (confirm(`Are you sure you want to delete ${name} from inventory?`)) {
-      onDeleteProduct(id);
+    const product = products.find(p => p.id === id);
+    const reasons: string[] = [];
+
+    if ((Number(product?.stock) || 0) > 0) {
+      reasons.push(`Still has ${product!.stock} sellable unit(s) in stock. Reduce stock to 0 via POS or Stock Adjustment first.`);
     }
+    if ((Number(product?.quarantinedStock) || 0) > 0) {
+      reasons.push(`Has ${product!.quarantinedStock} unit(s) in Quarantine / RMA. Resolve Quarantine records first.`);
+    }
+
+    const branchEntries = StorageService.getBranchInventoryList().filter(
+      b => b.productId === id && ((Number(b.onHandStock) || 0) > 0 || (Number(b.reservedStock) || 0) > 0)
+    );
+    if (branchEntries.length > 0) {
+      const totalOnHand = branchEntries.reduce((s, b) => s + (Number(b.onHandStock) || 0), 0);
+      const totalReserved = branchEntries.reduce((s, b) => s + (Number(b.reservedStock) || 0), 0);
+      reasons.push(`Branch inventory still records ${totalOnHand} on-hand and ${totalReserved} reserved unit(s) across ${branchEntries.length} branch(es).`);
+    }
+
+    const activeTransfers = StorageService.getStockTransfers().filter(
+      t =>
+        (t.status === 'requested' || t.status === 'approved' || t.status === 'dispatched') &&
+        t.items.some(item => item.productId === id)
+    );
+    if (activeTransfers.length > 0) {
+      const refs = activeTransfers.map(t => t.transferNumber).slice(0, 3).join(', ');
+      reasons.push(`Referenced in ${activeTransfers.length} active Stock Transfer(s): ${refs}. Complete or reject them first.`);
+    }
+
+    const activePreOrders = StorageService.getPreOrders().filter(
+      po => (po.status === 'Pending' || po.status === 'Stock Arrived') && po.productId === id
+    );
+    if (activePreOrders.length > 0) {
+      const refs = activePreOrders.map(po => po.preOrderNumber).slice(0, 3).join(', ');
+      reasons.push(`Linked to ${activePreOrders.length} active Pre-Order(s): ${refs}. Fulfill or cancel them first.`);
+    }
+
+    if (reasons.length > 0) {
+      setDeleteBlockInfo({ productName: name, reasons });
+      return;
+    }
+
+    setConfirmDeleteTarget({ id, name });
+  };
+
+  // Odoo @api.ondelete equivalent for Clear All Products
+  const handleClearAllRequest = () => {
+    const reasons: string[] = [];
+    const stockedCount = safeProducts.filter(p => (Number(p.stock) || 0) > 0).length;
+    if (stockedCount > 0) {
+      reasons.push(`${stockedCount} product(s) still have sellable stock (> 0 units).`);
+    }
+    const quarantinedCountInCatalog = safeProducts.filter(p => (Number(p.quarantinedStock) || 0) > 0).length;
+    if (quarantinedCountInCatalog > 0) {
+      reasons.push(`${quarantinedCountInCatalog} product(s) have units in Quarantine / RMA.`);
+    }
+    const activeTransfers = StorageService.getStockTransfers().filter(
+      t => t.status === 'requested' || t.status === 'approved' || t.status === 'dispatched'
+    );
+    if (activeTransfers.length > 0) {
+      reasons.push(`${activeTransfers.length} active Stock Transfer(s) are still pending or in transit.`);
+    }
+    const activePreOrders = StorageService.getPreOrders().filter(
+      po => po.status === 'Pending' || po.status === 'Stock Arrived'
+    );
+    if (activePreOrders.length > 0) {
+      reasons.push(`${activePreOrders.length} active Pre-Order(s) are awaiting fulfillment.`);
+    }
+
+    if (reasons.length > 0) {
+      setDeleteBlockInfo({ productName: `All Catalog Products (${safeProducts.length})`, reasons });
+      return;
+    }
+    setConfirmClearAllOpen(true);
   };
 
   const handleExportCsv = () => {
@@ -1275,11 +1351,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({
             <button
               id="clear-all-products-btn"
               type="button"
-              onClick={() => {
-                if (window.confirm('Are you sure you want to remove all products from inventory? This cannot be undone.')) {
-                  onClearAllProducts();
-                }
-              }}
+              onClick={handleClearAllRequest}
               className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 bg-rose-50 hover:bg-rose-100 text-rose-800 font-bold text-xs rounded-xl border border-rose-300 shadow-sm hover:shadow-md hover:-translate-y-0.5 transition-all cursor-pointer"
               title="Remove all products from inventory"
             >
@@ -3232,16 +3304,137 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({
           onClose={() => setStockAdjustModalProduct(null)}
           onConfirm={(adjustment) => {
             StorageService.adjustStock(adjustment);
-            const updated = {
-              ...stockAdjustModalProduct,
-              stock: adjustment.newStock,
-              imeiList: adjustment.imeiList || stockAdjustModalProduct.imeiList,
-            };
-            onSaveProduct(updated);
+            const matchedActor = staffUsers.find(u => u.name === adjustment.adjustedBy) || null;
+            AuditLogger.logInventory(
+              'STOCK_ADJUSTED',
+              `Stock adjusted for ${adjustment.productName}: ${adjustment.quantityChange > 0 ? '+' : ''}${adjustment.quantityChange} (${adjustment.reason})`,
+              matchedActor,
+              {
+                targetId: adjustment.productId,
+                targetName: adjustment.productName,
+                previousValue: adjustment.previousStock,
+                newValue: adjustment.newStock,
+                quantityChange: adjustment.quantityChange,
+                reason: adjustment.reason,
+              }
+            );
             setStockAdjustModalProduct(null);
           }}
           staffUsers={staffUsers}
         />
+      )}
+
+      {/* Odoo-Style Deletion Blocker Modal (@api.ondelete Guard) */}
+      {deleteBlockInfo && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-rose-50 text-rose-600 flex items-center justify-center shrink-0">
+                <ShieldAlert className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-black text-slate-900">Cannot Delete Product</h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  <strong>{deleteBlockInfo.productName}</strong> cannot be deleted while active inventory or workflow documents depend on it:
+                </p>
+              </div>
+            </div>
+
+            <ul className="space-y-1.5 bg-rose-50/70 border border-rose-200 rounded-xl p-3 text-xs text-rose-900 list-disc pl-6">
+              {deleteBlockInfo.reasons.map((reason, idx) => (
+                <li key={idx}>{reason}</li>
+              ))}
+            </ul>
+
+            <div className="flex justify-end pt-1">
+              <button
+                type="button"
+                onClick={() => setDeleteBlockInfo(null)}
+                className="px-4 py-2 text-xs font-bold text-white bg-slate-900 hover:bg-slate-800 rounded-xl cursor-pointer"
+              >
+                Understood
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Clean Delete Confirmation Modal */}
+      {confirmDeleteTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
+          <div className="bg-white rounded-2xl max-w-sm w-full p-6 shadow-2xl border border-slate-200 space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-rose-50 text-rose-600 flex items-center justify-center shrink-0">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-black text-slate-900">Delete Product</h3>
+                <p className="text-xs text-slate-500">This product has 0 stock and no active transfers or pre-orders.</p>
+              </div>
+            </div>
+            <p className="text-xs text-slate-700">
+              Permanently remove <strong>{confirmDeleteTarget.name}</strong> from the inventory catalog?
+            </p>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteTarget(null)}
+                className="px-3.5 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-xl cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onDeleteProduct(confirmDeleteTarget.id);
+                  setConfirmDeleteTarget(null);
+                }}
+                className="px-4 py-2 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded-xl cursor-pointer"
+              >
+                Confirm Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Clean Clear-All Confirmation Modal */}
+      {confirmClearAllOpen && onClearAllProducts && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
+          <div className="bg-white rounded-2xl max-w-sm w-full p-6 shadow-2xl border border-slate-200 space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-rose-50 text-rose-600 flex items-center justify-center shrink-0">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-black text-slate-900">Clear All Catalog Products</h3>
+                <p className="text-xs text-slate-500">All products have 0 stock and no active dependencies.</p>
+              </div>
+            </div>
+            <p className="text-xs text-slate-700">
+              Permanently remove all <strong>{safeProducts.length}</strong> catalog products? This cannot be undone.
+            </p>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setConfirmClearAllOpen(false)}
+                className="px-3.5 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-xl cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onClearAllProducts();
+                  setConfirmClearAllOpen(false);
+                }}
+                className="px-4 py-2 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded-xl cursor-pointer"
+              >
+                Clear All
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
     </div>

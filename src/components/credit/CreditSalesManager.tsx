@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import { 
   DollarSign, 
   Search, 
@@ -30,7 +30,9 @@ import {
   AlertCircle,
   TrendingUp,
   Percent,
-  MessageSquare
+  MessageSquare,
+  RotateCcw,
+  Ban
 } from 'lucide-react';
 import { 
   CreditSaleRecord, 
@@ -89,12 +91,36 @@ export const CreditSalesManager: React.FC<CreditSalesManagerProps> = ({
   const [repayMethod, setRepayMethod] = useState<PaymentMethod>('cash');
   const [repayRef, setRepayRef] = useState<string>('');
   const [repayNotes, setRepayNotes] = useState<string>('');
+  const [repayError, setRepayError] = useState<string | null>(null);
+
+  // In-app Feedback Banner & Confirmation Modal (Zero browser alert/confirm)
+  const [bannerMessage, setBannerMessage] = useState<{
+    type: 'success' | 'error' | 'info';
+    text: string;
+    receiptVoucher?: { repayment: CreditRepaymentRecord; creditSale: CreditSaleRecord };
+  } | null>(null);
+  const [pendingStatusConfirm, setPendingStatusConfirm] = useState<{
+    id: string;
+    creditNumber: string;
+    newStatus: CreditSaleStatus;
+  } | null>(null);
+  const [statusNoteInput, setStatusNoteInput] = useState<string>('');
 
   const perms = getEffectiveUserPermissions(activeStaff, rolePermissions);
 
-  const refreshData = () => {
-    setCreditSales(StorageService.getCreditSales());
-  };
+  const refreshData = useCallback(() => {
+    const latest = StorageService.getCreditSales();
+    setCreditSales(latest);
+    setSelectedCreditForDetail(prev => (prev ? latest.find(c => c.id === prev.id) || null : null));
+  }, []);
+
+  useEffect(() => {
+    const handleStorageUpdate = () => {
+      refreshData();
+    };
+    window.addEventListener('mobileshop_data_updated', handleStorageUpdate);
+    return () => window.removeEventListener('mobileshop_data_updated', handleStorageUpdate);
+  }, [refreshData]);
 
   // Recalculate overdue statuses on mount / active check
   const processedCreditSales = useMemo(() => {
@@ -152,11 +178,19 @@ export const CreditSalesManager: React.FC<CreditSalesManagerProps> = ({
 
   // Open Repayment Modal
   const handleOpenRepayModal = (credit: CreditSaleRecord) => {
+    if (credit.status === 'bad_debt' || credit.status === 'cancelled' || credit.status === 'paid' || credit.remainingBalance <= 0) {
+      setBannerMessage({
+        type: 'error',
+        text: `Cannot collect repayment while contract #${credit.creditNumber} is "${credit.status.replace(/_/g, ' ')}".`,
+      });
+      return;
+    }
     setCreditToRepay(credit);
+    setRepayError(null);
     // Suggest first unpaid installment amount or full remaining
     const nextUnpaidInst = credit.installments?.find(i => i.status !== 'paid');
     if (nextUnpaidInst) {
-      setRepayAmount(Math.max(0, nextUnpaidInst.amountDue - (nextUnpaidInst.amountPaid || 0)));
+      setRepayAmount(Math.min(credit.remainingBalance, Math.max(0, nextUnpaidInst.amountDue - (nextUnpaidInst.amountPaid || 0))));
     } else {
       setRepayAmount(credit.remainingBalance);
     }
@@ -168,10 +202,17 @@ export const CreditSalesManager: React.FC<CreditSalesManagerProps> = ({
   // Submit Repayment
   const handleSubmitRepayment = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!creditToRepay || repayAmount <= 0) return;
+    setRepayError(null);
+    if (!creditToRepay) return;
 
-    if (repayAmount > creditToRepay.remainingBalance) {
-      alert(`Repayment amount cannot exceed remaining balance of ${formatCurrency(creditToRepay.remainingBalance, settings.currencySymbol)}`);
+    const cleanAmount = Math.round(Number(repayAmount) || 0);
+    if (cleanAmount <= 0) {
+      setRepayError('Please enter a collection amount greater than 0.');
+      return;
+    }
+
+    if (cleanAmount > creditToRepay.remainingBalance) {
+      setRepayError(`Repayment amount cannot exceed remaining balance of ${formatCurrency(creditToRepay.remainingBalance, settings.currencySymbol)}.`);
       return;
     }
 
@@ -184,19 +225,24 @@ export const CreditSalesManager: React.FC<CreditSalesManagerProps> = ({
       customerId: creditToRepay.customerId,
       customerName: creditToRepay.customerName,
       date: new Date().toISOString(),
-      amount: repayAmount,
+      amount: cleanAmount,
       paymentMethod: repayMethod,
       paymentRef: repayRef,
-      collectedBy: currentUser?.name || settings.currentStaffName || 'Cashier',
-      collectedById: currentUser?.id,
+      collectedBy: activeStaff?.name || settings.currentStaffName || 'Cashier',
+      collectedById: activeStaff?.id || settings.currentStaffId,
       receiptVoucherNumber,
       notes: repayNotes,
       recordedInCashDrawer: repayMethod === 'cash',
       previousBalance: creditToRepay.remainingBalance,
-      newBalance: Math.max(0, creditToRepay.remainingBalance - repayAmount),
+      newBalance: Math.max(0, creditToRepay.remainingBalance - cleanAmount),
     };
 
-    StorageService.recordCreditRepayment(repaymentRecord);
+    const result = StorageService.recordCreditRepayment(repaymentRecord);
+    if (!result.success || !result.creditSale) {
+      setRepayError(result.error || 'Failed to record credit repayment.');
+      return;
+    }
+
     refreshData();
 
     try {
@@ -209,27 +255,64 @@ export const CreditSalesManager: React.FC<CreditSalesManagerProps> = ({
       // ignore
     }
 
-    const updatedList = StorageService.getCreditSales();
-    const updatedCredit = updatedList.find(c => c.id === creditToRepay.id);
-
-    // Offer immediate receipt export
-    if (updatedCredit && confirm('Repayment recorded successfully! Would you like to export the Official Receipt Voucher PDF now?')) {
-      exportCreditRepaymentReceiptPdf(repaymentRecord, updatedCredit, settings);
-    }
+    const updatedCredit = result.creditSale;
+    setBannerMessage({
+      type: 'success',
+      text: `Repayment ${repaymentRecord.receiptVoucherNumber} (${formatCurrency(cleanAmount, settings.currencySymbol)}) recorded for ${creditToRepay.customerName}.`,
+      receiptVoucher: { repayment: repaymentRecord, creditSale: updatedCredit },
+    });
 
     setCreditToRepay(null);
-    if (selectedCreditForDetail && updatedCredit) {
+    if (selectedCreditForDetail) {
       setSelectedCreditForDetail(updatedCredit);
     }
   };
 
-  // Status Change Handler
-  const handleUpdateStatus = (id: string, newStatus: CreditSaleStatus) => {
-    if (!confirm(`Are you sure you want to change this credit record status to "${newStatus.replace(/_/g, ' ')}"?`)) return;
-    StorageService.updateCreditSaleStatus(id, newStatus);
+  // Status Change Handler (opens inline confirmation modal)
+  const requestUpdateStatus = (credit: CreditSaleRecord, newStatus: CreditSaleStatus) => {
+    setStatusNoteInput('');
+    setPendingStatusConfirm({
+      id: credit.id,
+      creditNumber: credit.creditNumber,
+      newStatus,
+    });
+  };
+
+  const confirmUpdateStatus = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pendingStatusConfirm) return;
+    const { id, creditNumber, newStatus } = pendingStatusConfirm;
+    const result = StorageService.updateCreditSaleStatus(id, newStatus, statusNoteInput.trim() || undefined, activeStaff);
+    if (!result.success) {
+      setBannerMessage({ type: 'error', text: result.error || 'Failed to update credit contract status.' });
+      setPendingStatusConfirm(null);
+      return;
+    }
     refreshData();
-    if (selectedCreditForDetail && selectedCreditForDetail.id === id) {
-      setSelectedCreditForDetail(prev => prev ? { ...prev, status: newStatus } : null);
+    if (selectedCreditForDetail && selectedCreditForDetail.id === id && result.creditSale) {
+      setSelectedCreditForDetail(result.creditSale);
+    }
+    setBannerMessage({
+      type: 'success',
+      text: `Credit contract #${creditNumber} updated to "${(result.creditSale?.status || newStatus).replace(/_/g, ' ').toUpperCase()}".`,
+    });
+    setPendingStatusConfirm(null);
+  };
+
+  const handleOpenLinkedInvoice = (credit: CreditSaleRecord) => {
+    const allSales = StorageService.getSales();
+    const matchedSale = allSales.find(
+      s => (credit.saleId && s.id === credit.saleId) || s.invoiceNumber === credit.invoiceNumber
+    );
+    if (matchedSale && onViewInvoice) {
+      onViewInvoice(matchedSale);
+    } else if (onNavigateToSale && credit.saleId) {
+      onNavigateToSale(credit.saleId);
+    } else {
+      setBannerMessage({
+        type: 'info',
+        text: `Original invoice #${credit.invoiceNumber} could not be found in active sales history (it may have been archived).`,
+      });
     }
   };
 
@@ -243,8 +326,11 @@ export const CreditSalesManager: React.FC<CreditSalesManagerProps> = ({
       `Agreed Due Date: ${formatDate(credit.dueDate)}${daysOverdue > 0 ? ` (${daysOverdue} days overdue)` : ''}\n\n` +
       `Please arrange payment at your earliest convenience or contact us at ${settings.phone}. Thank you!`;
 
-    navigator.clipboard.writeText(msg);
-    alert('Payment reminder message template copied to clipboard! You can paste it into Viber, WhatsApp, or SMS.');
+    navigator.clipboard.writeText(msg).catch(() => {});
+    setBannerMessage({
+      type: 'info',
+      text: `Payment reminder template for ${credit.customerName} (#${credit.creditNumber}) copied to clipboard! Paste into Viber, WhatsApp, or SMS.`,
+    });
     setCreditForReminder(null);
   };
 
@@ -288,6 +374,55 @@ export const CreditSalesManager: React.FC<CreditSalesManagerProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Inline Feedback Banner */}
+      {bannerMessage && (
+        <div
+          className={`p-4 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs shadow-2xs ${
+            bannerMessage.type === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+              : bannerMessage.type === 'error'
+              ? 'bg-rose-50 border-rose-200 text-rose-900'
+              : 'bg-indigo-50 border-indigo-200 text-indigo-900'
+          }`}
+        >
+          <div className="flex items-center gap-2.5 font-semibold">
+            {bannerMessage.type === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            ) : bannerMessage.type === 'error' ? (
+              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+            ) : (
+              <AlertCircle className="w-4 h-4 text-indigo-600 shrink-0" />
+            )}
+            <span>{bannerMessage.text}</span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {bannerMessage.receiptVoucher && (
+              <button
+                type="button"
+                onClick={() =>
+                  exportCreditRepaymentReceiptPdf(
+                    bannerMessage.receiptVoucher!.repayment,
+                    bannerMessage.receiptVoucher!.creditSale,
+                    settings
+                  )
+                }
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold cursor-pointer"
+              >
+                <FileDown className="w-3.5 h-3.5" />
+                <span>Download Receipt Voucher PDF</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setBannerMessage(null)}
+              className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* KPI Metric Summary Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -363,6 +498,7 @@ export const CreditSalesManager: React.FC<CreditSalesManagerProps> = ({
               { id: 'overdue', label: 'Overdue', count: processedCreditSales.filter(c => c.status === 'overdue').length, badgeColor: 'bg-rose-500 text-white' },
               { id: 'paid', label: 'Fully Paid / Settled', count: processedCreditSales.filter(c => c.status === 'paid').length },
               { id: 'bad_debt', label: 'Bad Debt', count: processedCreditSales.filter(c => c.status === 'bad_debt').length },
+              { id: 'cancelled', label: 'Cancelled', count: processedCreditSales.filter(c => c.status === 'cancelled').length },
             ].map((tab) => (
               <button
                 key={tab.id}
@@ -446,9 +582,14 @@ export const CreditSalesManager: React.FC<CreditSalesManagerProps> = ({
                         <div className="font-bold text-slate-900 font-mono flex items-center gap-1">
                           <span>{credit.creditNumber}</span>
                         </div>
-                        <span className="text-[10px] text-slate-500 block font-mono">
+                        <button
+                          type="button"
+                          onClick={() => handleOpenLinkedInvoice(credit)}
+                          className="text-[10px] text-indigo-600 hover:text-indigo-800 hover:underline block font-mono cursor-pointer"
+                          title="Open Linked POS Invoice"
+                        >
                           Inv: #{credit.invoiceNumber}
-                        </span>
+                        </button>
                         <span className="text-[9px] text-slate-400">
                           {formatDate(credit.startDate)}
                         </span>
@@ -456,9 +597,20 @@ export const CreditSalesManager: React.FC<CreditSalesManagerProps> = ({
 
                       {/* Customer & Guarantor */}
                       <td className="py-3.5 px-4">
-                        <div className="font-bold text-slate-900">
-                          {credit.customerName}
-                        </div>
+                        {onNavigateToCustomer && credit.customerId ? (
+                          <button
+                            type="button"
+                            onClick={() => onNavigateToCustomer(credit.customerId)}
+                            className="font-bold text-slate-900 hover:text-indigo-600 hover:underline text-left cursor-pointer"
+                            title="View Customer CRM Profile"
+                          >
+                            {credit.customerName}
+                          </button>
+                        ) : (
+                          <div className="font-bold text-slate-900">
+                            {credit.customerName}
+                          </div>
+                        )}
                         {credit.customerPhone && (
                           <div className="text-[11px] text-slate-500 font-mono">
                             {credit.customerPhone}
@@ -545,6 +697,8 @@ export const CreditSalesManager: React.FC<CreditSalesManagerProps> = ({
                             ? 'bg-blue-100 text-blue-800'
                             : credit.status === 'bad_debt'
                             ? 'bg-slate-200 text-slate-700'
+                            : credit.status === 'cancelled'
+                            ? 'bg-rose-50 text-rose-700 border border-rose-200'
                             : 'bg-purple-100 text-purple-800'
                         }`}>
                           {credit.status.replace(/_/g, ' ')}
@@ -554,8 +708,11 @@ export const CreditSalesManager: React.FC<CreditSalesManagerProps> = ({
                       {/* Actions */}
                       <td className="py-3.5 px-4 text-center">
                         <div className="flex items-center justify-center gap-1.5">
-                          {/* Collect Repayment Button */}
-                          {credit.remainingBalance > 0 && perms.canCollectCreditRepayment && (
+                          {/* Collect Repayment Button (blocked for bad_debt or cancelled) */}
+                          {credit.remainingBalance > 0 &&
+                            credit.status !== 'bad_debt' &&
+                            credit.status !== 'cancelled' &&
+                            perms.canCollectCreditRepayment && (
                             <button
                               type="button"
                               onClick={() => handleOpenRepayModal(credit)}
@@ -588,7 +745,7 @@ export const CreditSalesManager: React.FC<CreditSalesManagerProps> = ({
                           </button>
 
                           {/* Send WhatsApp/Viber Reminder */}
-                          {credit.remainingBalance > 0 && (
+                          {credit.remainingBalance > 0 && credit.status !== 'bad_debt' && credit.status !== 'cancelled' && (
                             <button
                               type="button"
                               onClick={() => handleSendReminder(credit)}
@@ -633,6 +790,12 @@ export const CreditSalesManager: React.FC<CreditSalesManagerProps> = ({
 
             {/* Form */}
             <form onSubmit={handleSubmitRepayment} className="p-6 space-y-4 text-xs">
+              {repayError && (
+                <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-rose-800 font-semibold flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <span>{repayError}</span>
+                </div>
+              )}
               
               {/* Outstanding Balance Banner */}
               <div className="bg-slate-50 p-4 rounded-xl border border-slate-200 flex items-center justify-between">
@@ -781,7 +944,17 @@ export const CreditSalesManager: React.FC<CreditSalesManagerProps> = ({
                       #{selectedCreditForDetail.creditNumber}
                     </span>
                   </div>
-                  <p className="text-xs text-slate-400">Linked Invoice #{selectedCreditForDetail.invoiceNumber} • Financed on {formatDate(selectedCreditForDetail.startDate)}</p>
+                  <p className="text-xs text-slate-400">
+                    Linked Invoice{' '}
+                    <button
+                      type="button"
+                      onClick={() => handleOpenLinkedInvoice(selectedCreditForDetail)}
+                      className="text-indigo-300 hover:text-indigo-200 underline font-mono cursor-pointer"
+                    >
+                      #{selectedCreditForDetail.invoiceNumber}
+                    </button>{' '}
+                    • Financed on {formatDate(selectedCreditForDetail.startDate)}
+                  </p>
                 </div>
               </div>
               <button
@@ -895,7 +1068,10 @@ export const CreditSalesManager: React.FC<CreditSalesManagerProps> = ({
               <div>
                 <h4 className="font-bold text-slate-900 uppercase text-[11px] tracking-wider mb-2 flex items-center justify-between">
                   <span>Repayments Collection History ({selectedCreditForDetail.repayments?.length || 0})</span>
-                  {selectedCreditForDetail.remainingBalance > 0 && perms.canCollectCreditRepayment && (
+                  {selectedCreditForDetail.remainingBalance > 0 &&
+                    selectedCreditForDetail.status !== 'bad_debt' &&
+                    selectedCreditForDetail.status !== 'cancelled' &&
+                    perms.canCollectCreditRepayment && (
                     <button
                       type="button"
                       onClick={() => handleOpenRepayModal(selectedCreditForDetail)}
@@ -959,15 +1135,39 @@ export const CreditSalesManager: React.FC<CreditSalesManagerProps> = ({
             </div>
 
             {/* Footer */}
-            <div className="px-6 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-between shrink-0">
-              <div className="flex items-center gap-2">
-                {perms.canApproveCreditSale && selectedCreditForDetail.status !== 'bad_debt' && (
+            <div className="px-6 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-between flex-wrap gap-2 shrink-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                {perms.canApproveCreditSale &&
+                  selectedCreditForDetail.status !== 'paid' &&
+                  selectedCreditForDetail.status !== 'bad_debt' &&
+                  selectedCreditForDetail.status !== 'cancelled' && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => requestUpdateStatus(selectedCreditForDetail, 'bad_debt')}
+                      className="px-3 py-1.5 text-rose-600 hover:bg-rose-50 border border-rose-200 rounded-xl font-bold text-xs cursor-pointer"
+                    >
+                      Mark as Bad Debt
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => requestUpdateStatus(selectedCreditForDetail, 'cancelled')}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 text-slate-600 hover:bg-slate-200 border border-slate-300 rounded-xl font-bold text-xs cursor-pointer"
+                    >
+                      <Ban className="w-3.5 h-3.5" />
+                      <span>Cancel Contract</span>
+                    </button>
+                  </>
+                )}
+                {perms.canApproveCreditSale &&
+                  (selectedCreditForDetail.status === 'bad_debt' || selectedCreditForDetail.status === 'cancelled') && (
                   <button
                     type="button"
-                    onClick={() => handleUpdateStatus(selectedCreditForDetail.id, 'bad_debt')}
-                    className="px-3 py-1.5 text-rose-600 hover:bg-rose-50 border border-rose-200 rounded-xl font-bold text-xs cursor-pointer"
+                    onClick={() => requestUpdateStatus(selectedCreditForDetail, 'active')}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-xl font-bold text-xs cursor-pointer"
                   >
-                    Mark as Bad Debt
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Reactivate Contract</span>
                   </button>
                 )}
               </div>
@@ -984,6 +1184,60 @@ export const CreditSalesManager: React.FC<CreditSalesManagerProps> = ({
               </div>
             </div>
 
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================= */}
+      {/* MODAL 3: Status Transition Confirmation Modal             */}
+      {/* ========================================================= */}
+      {pendingStatusConfirm && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-modal-backdrop">
+          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-md w-full overflow-hidden animate-modal-content">
+            <div className="px-6 py-4 bg-slate-900 text-white flex items-center justify-between">
+              <h3 className="text-sm font-bold">Confirm Contract Status Change</h3>
+              <button
+                type="button"
+                onClick={() => setPendingStatusConfirm(null)}
+                className="p-1 text-slate-400 hover:text-white rounded-lg cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={confirmUpdateStatus} className="p-6 space-y-4 text-xs">
+              <p className="text-slate-700 leading-relaxed">
+                Update credit contract <strong className="font-mono">#{pendingStatusConfirm.creditNumber}</strong> status to{' '}
+                <strong className="uppercase text-slate-900">
+                  {pendingStatusConfirm.newStatus.replace(/_/g, ' ')}
+                </strong>
+                ?
+              </p>
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">Reason / Audit Note (Optional)</label>
+                <input
+                  type="text"
+                  value={statusNoteInput}
+                  onChange={(e) => setStatusNoteInput(e.target.value)}
+                  placeholder="Enter reason for status update..."
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl"
+                />
+              </div>
+              <div className="pt-2 border-t border-slate-200 flex items-center justify-between">
+                <button
+                  type="button"
+                  onClick={() => setPendingStatusConfirm(null)}
+                  className="px-4 py-2 font-bold text-slate-600 hover:text-slate-900 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="px-5 py-2 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-xl cursor-pointer"
+                >
+                  Confirm Status Change
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

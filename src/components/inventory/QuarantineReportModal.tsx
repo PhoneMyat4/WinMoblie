@@ -13,7 +13,7 @@ import {
   Info
 } from 'lucide-react';
 import { Product, ImeiPair, ShopSettings } from '../../types';
-import { quarantineItem, searchItemsForQuarantine } from '../../utils/damageManager';
+import { getBranchSellableInfo, quarantineItem, searchItemsForQuarantine } from '../../utils/damageManager';
 import { formatCurrency } from '../../utils/formatters';
 
 interface QuarantineReportModalProps {
@@ -38,7 +38,7 @@ export const QuarantineReportModal: React.FC<QuarantineReportModalProps> = ({
   const [searchInput, setSearchInput] = useState<string>('');
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(preSelectedProduct || null);
   const [selectedImei, setSelectedImei] = useState<string>('');
-  const [reporterName, setReporterName] = useState<string>('Staff Member');
+  const [reporterName, setReporterName] = useState<string>(settings.currentStaffName || 'Staff Member');
   const [damageNotes, setDamageNotes] = useState<string>('');
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -53,15 +53,16 @@ export const QuarantineReportModal: React.FC<QuarantineReportModalProps> = ({
 
   // Sync preSelectedProduct when modal opens
   React.useEffect(() => {
+    setReporterName(settings.currentStaffName || 'Staff Member');
     if (preSelectedProduct) {
       setSelectedProduct(preSelectedProduct);
-      if (preSelectedProduct.imeiPairs && preSelectedProduct.imeiPairs.length > 0) {
-        const availablePair = preSelectedProduct.imeiPairs.find(
-          p => p.status !== 'Quarantined' && p.status !== 'Pending RMA' && p.status !== 'Written-Off'
-        );
-        if (availablePair) {
-          setSelectedImei(availablePair.imei1);
-        }
+      const info = getBranchSellableInfo(preSelectedProduct);
+      if (info.sellablePairs.length > 0) {
+        setSelectedImei(info.sellablePairs[0].imei1);
+      } else if (info.sellableImeis.length > 0) {
+        setSelectedImei(info.sellableImeis[0]);
+      } else {
+        setSelectedImei('');
       }
     } else {
       setSelectedProduct(null);
@@ -70,7 +71,30 @@ export const QuarantineReportModal: React.FC<QuarantineReportModalProps> = ({
     setErrorMsg(null);
     setSuccessResult(null);
     setDamageNotes('');
-  }, [preSelectedProduct, isOpen]);
+  }, [preSelectedProduct, isOpen, settings.currentStaffName]);
+
+  // Branch-scoped sellable info for selected product
+  const branchInfo = useMemo(() => {
+    if (!selectedProduct) return null;
+    return getBranchSellableInfo(selectedProduct);
+  }, [selectedProduct]);
+
+  const sellableImeiSet = useMemo(() => {
+    return new Set(branchInfo?.sellablePairs.map(p => p.imei1) || []);
+  }, [branchInfo]);
+
+  const selectedUnitCost = useMemo(() => {
+    if (!selectedProduct) return 0;
+    if (selectedImei && selectedProduct.imeiPairs) {
+      const matched = selectedProduct.imeiPairs.find(
+        p => p.imei1 === selectedImei || p.imei2 === selectedImei
+      );
+      if (matched && typeof matched.costPrice === 'number' && matched.costPrice > 0) {
+        return matched.costPrice;
+      }
+    }
+    return selectedProduct.costPrice;
+  }, [selectedProduct, selectedImei]);
 
   // Search results for item selection
   const searchResults = useMemo(() => {
@@ -83,15 +107,13 @@ export const QuarantineReportModal: React.FC<QuarantineReportModalProps> = ({
   const handleSelectProduct = (product: Product, specificImei?: string) => {
     setSelectedProduct(product);
     setErrorMsg(null);
-    if (specificImei) {
+    const info = getBranchSellableInfo(product);
+    if (specificImei && info.sellableImeis.includes(specificImei)) {
       setSelectedImei(specificImei);
-    } else if (product.imeiPairs && product.imeiPairs.length > 0) {
-      const avail = product.imeiPairs.find(
-        p => p.status !== 'Quarantined' && p.status !== 'Pending RMA' && p.status !== 'Written-Off'
-      );
-      if (avail) setSelectedImei(avail.imei1);
-    } else if (product.imeiList && product.imeiList.length > 0) {
-      setSelectedImei(product.imeiList[0]);
+    } else if (info.sellablePairs.length > 0) {
+      setSelectedImei(info.sellablePairs[0].imei1);
+    } else if (info.sellableImeis.length > 0) {
+      setSelectedImei(info.sellableImeis[0]);
     } else {
       setSelectedImei('');
     }
@@ -109,13 +131,13 @@ export const QuarantineReportModal: React.FC<QuarantineReportModalProps> = ({
 
   const handleSubmitQuarantine = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedProduct) {
+    if (!selectedProduct || !branchInfo) {
       setErrorMsg('Please select an item to quarantine.');
       return;
     }
 
-    if (selectedProduct.stock <= 0) {
-      setErrorMsg(`"${selectedProduct.name}" has 0 sellable units remaining in stock.`);
+    if (branchInfo.sellableStock <= 0) {
+      setErrorMsg(`"${selectedProduct.name}" has 0 sellable units remaining in this branch.`);
       return;
     }
 
@@ -295,7 +317,9 @@ export const QuarantineReportModal: React.FC<QuarantineReportModalProps> = ({
                               <span className="font-bold text-slate-900">
                                 {formatCurrency(item.product.costPrice, settings.currencySymbol)} (Cost)
                               </span>
-                              <p className="text-[10px] text-slate-500">{item.product.stock} in stock</p>
+                              <p className="text-[10px] text-slate-500">
+                                {getBranchSellableInfo(item.product).sellableStock} sellable in branch
+                              </p>
                             </div>
                           </button>
                         ))}
@@ -331,13 +355,13 @@ export const QuarantineReportModal: React.FC<QuarantineReportModalProps> = ({
                       <div className="bg-white/80 p-2.5 rounded-xl border border-amber-100">
                         <span className="text-[10px] text-slate-500 font-semibold block">Original Unit Cost</span>
                         <span className="text-xs font-bold text-slate-900">
-                          {formatCurrency(selectedProduct.costPrice, settings.currencySymbol)}
+                          {formatCurrency(selectedUnitCost, settings.currencySymbol)}
                         </span>
                       </div>
                       <div className="bg-white/80 p-2.5 rounded-xl border border-amber-100">
-                        <span className="text-[10px] text-slate-500 font-semibold block">Active Sellable Stock</span>
-                        <span className={`text-xs font-bold ${selectedProduct.stock <= 0 ? 'text-rose-600' : 'text-emerald-700'}`}>
-                          {selectedProduct.stock} units
+                        <span className="text-[10px] text-slate-500 font-semibold block">Branch Sellable Stock</span>
+                        <span className={`text-xs font-bold ${(branchInfo?.sellableStock || 0) <= 0 ? 'text-rose-600' : 'text-emerald-700'}`}>
+                          {branchInfo?.sellableStock || 0} units
                         </span>
                       </div>
                       <div className="bg-white/80 p-2.5 rounded-xl border border-amber-100">
@@ -356,7 +380,7 @@ export const QuarantineReportModal: React.FC<QuarantineReportModalProps> = ({
                 <div className="space-y-2">
                   <label className="block font-bold text-slate-800 flex items-center justify-between">
                     <span>Select Specific Unit (Serial / Dual IMEI)</span>
-                    <span className="text-[11px] font-normal text-slate-500">Pick which physical device is damaged</span>
+                    <span className="text-[11px] font-normal text-slate-500">Pick which physical device in this branch is damaged</span>
                   </label>
                   <select
                     value={selectedImei}
@@ -365,14 +389,19 @@ export const QuarantineReportModal: React.FC<QuarantineReportModalProps> = ({
                   >
                     <option value="">-- General Unit (No specific IMEI attached) --</option>
                     {selectedProduct.imeiPairs.map((pair, pIdx) => {
-                      const isAlreadyQuarantined = pair.status === 'Quarantined';
+                      const isSellableInBranch = sellableImeiSet.has(pair.imei1);
+                      const disabledLabel = !isSellableInBranch
+                        ? pair.locationId && branchInfo && pair.locationId !== branchInfo.locationId
+                          ? '(Other Branch)'
+                          : `(${pair.status || 'Unavailable'})`
+                        : '(In Stock)';
                       return (
                         <option 
                           key={pIdx} 
                           value={pair.imei1}
-                          disabled={isAlreadyQuarantined}
+                          disabled={!isSellableInBranch}
                         >
-                          {pair.imei1} {pair.imei2 ? ` / ${pair.imei2}` : ''} {isAlreadyQuarantined ? '(Already Quarantined)' : '(In Stock)'}
+                          {pair.imei1} {pair.imei2 ? ` / ${pair.imei2}` : ''} {disabledLabel}
                         </option>
                       );
                     })}
@@ -438,7 +467,7 @@ export const QuarantineReportModal: React.FC<QuarantineReportModalProps> = ({
                 <button
                   id="confirm-quarantine-btn"
                   type="submit"
-                  disabled={!selectedProduct || isSubmitting || selectedProduct.stock <= 0}
+                  disabled={!selectedProduct || isSubmitting || !branchInfo || branchInfo.sellableStock <= 0}
                   className="inline-flex items-center gap-2 px-5 py-2.5 bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white font-bold rounded-xl shadow-sm transition-all cursor-pointer"
                 >
                   <ShieldAlert className="w-4 h-4" />

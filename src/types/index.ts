@@ -135,6 +135,8 @@ export interface StockAdjustment {
   adjustedBy: string;
   auditSessionId?: string;
   imeiList?: string[];
+  locationId?: string;
+  locationName?: string;
 }
 
 export interface FocDistributionRecord {
@@ -207,6 +209,8 @@ export interface StockAuditSession {
   reconciled: boolean;
   reconciledAt?: string;
   reconciledBy?: string;
+  locationId?: string;
+  locationName?: string;
   notes?: string;
 }
 
@@ -283,7 +287,7 @@ export interface ProductHistoryEvent {
   extraMeta?: Record<string, unknown>;
 }
 
-export type ImeiStatus = 'In Stock' | 'Sold' | 'RMA' | 'Reserved' | 'Defective' | 'Quarantined' | 'Pending RMA' | 'Written-Off' | 'Available' | 'In Transit' | 'Returned' | 'Transferred';
+export type ImeiStatus = 'In Stock' | 'Sold' | 'RMA' | 'Reserved' | 'Defective' | 'Quarantined' | 'Pending RMA' | 'Written-Off' | 'Available' | 'In Transit' | 'Returned' | 'Transferred' | 'RMA Resolved';
 
 export interface ImeiHistoryEvent {
   id: string;
@@ -331,17 +335,27 @@ export interface SerializedDeviceItem {
   history: ImeiHistoryEvent[];
 }
 
-export type ItemInventoryStatus = 'Available' | 'Quarantined' | 'Pending RMA' | 'Written-Off';
+export type ItemInventoryStatus = 'Available' | 'Quarantined' | 'Pending RMA' | 'Written-Off' | 'RMA Resolved';
 
 export type DamageReason = 
   | 'Out-of-box failure' 
   | 'Dropped in store' 
   | 'Water damage' 
-  | 'Customer return';
+  | 'Customer return'
+  | 'Screen cracked / Display defect'
+  | 'Water / Liquid damage'
+  | 'Customer return defect'
+  | 'Transit / Delivery damage'
+  | 'Cosmetic blemish / Scratches'
+  | 'Battery defect / Swelling'
+  | 'Motherboard / Power failure'
+  | 'Other';
 
 export type DamagePhase = 'quarantine' | 'assessment' | 'disposed';
 
 export type DamageDispositionAction = 'rma' | 'write_off' | 'b_stock';
+
+export type RmaResolutionOutcome = 'vendor_replaced_repaired' | 'vendor_credit_refund' | 'warranty_rejected';
 
 export interface DamageLog {
   id: string;
@@ -363,7 +377,7 @@ export interface DamageLog {
   transferId?: string; // Linked Stock Transfer ID if caused by in-transit discrepancy
   
   // Phase 1: Quarantine (Isolation)
-  status: ItemInventoryStatus; // 'Available' | 'Quarantined' | 'Pending RMA' | 'Written-Off'
+  status: ItemInventoryStatus; // 'Available' | 'Quarantined' | 'Pending RMA' | 'Written-Off' | 'RMA Resolved'
   phase: DamagePhase; // 'quarantine' | 'assessment' | 'disposed'
   reportedAt: string;
   reportedBy: string;
@@ -387,6 +401,12 @@ export interface DamageLog {
   rmaVendorContact?: string;
   rmaTrackingNumber?: string;
   rmaNotes?: string;
+  rmaResolution?: RmaResolutionOutcome;
+  rmaResolvedAt?: string;
+  rmaResolvedBy?: string;
+  rmaReplacementImei?: string;
+  rmaCreditAmount?: number;
+  rmaResolutionNotes?: string;
 
   // Write-Off (Scrap) details:
   scrapReason?: string;
@@ -398,13 +418,15 @@ export interface DamageLog {
   bStockDiscountedPrice?: number;
   bStockCondition?: string; // "Open-Box/Refurbished"
   bStockNotes?: string;
+  bStockProductId?: string; // Dedicated B-Stock SKU product ID when split from brand-new stock
 
-  // Customer Defective Return details:
+  // Customer Defective Return / Refund Quarantine details:
   isCustomerReturn?: boolean;
   customerId?: string;
   customerName?: string;
   customerPhone?: string;
   originalInvoiceNumber?: string;
+  sourceRefundSaleId?: string;
   returnExchangeType?: 'replace_from_stock' | 'return_to_vendor';
   replacementSerialOrImei?: string;
 }
@@ -416,6 +438,9 @@ export interface ImeiPair {
   costPrice?: number;
   sellingPrice?: number;
   receivedDate?: string;
+  locationId?: string;
+  locationName?: string;
+  activeTransferId?: string;
   allocatedPreOrderId?: string;
   allocatedPreOrderNumber?: string;
   allocatedCustomerName?: string;
@@ -587,7 +612,7 @@ export interface Sale {
   cashierName?: string;
   locationId?: string; // Branch / Store location where sale occurred
   locationName?: string;
-  status: 'completed' | 'refunded' | 'partially_refunded';
+  status: 'completed' | 'refunded' | 'partially_refunded' | 'voided';
   refundReason?: string;
   refundedAt?: string;
   refundedBy?: string;
@@ -648,6 +673,15 @@ export interface PreOrder {
   fulfilledSaleId?: string;
   fulfilledInvoiceNumber?: string;
   fulfilledBy?: string;
+
+  // Cancellation & Deposit Refund Audit Trail (Odoo Deposit Integrity)
+  depositRefunded?: boolean;
+  depositRefundAmount?: number;
+  depositRefundedAt?: string;
+  depositRefundMethod?: PaymentMethod;
+  cancellationReason?: string;
+  cancelledAt?: string;
+
   notes?: string;
   createdBy: string;
   createdAt: string; // ISO string
@@ -883,12 +917,12 @@ export interface CashDrawerRecord {
   openingFloat: number;
   openingBalance?: number;
   cashSales: number;
-  cashInManual: { reason: string; amount: number; time: string; entryType?: 'manual' | 'sale' | 'expense' | 'refund'; cashierId?: string; terminalId?: string }[];
-  cashOutManual: { reason: string; amount: number; time: string; entryType?: 'manual' | 'sale' | 'expense' | 'refund'; cashierId?: string; terminalId?: string }[];
+  cashInManual: { reason: string; amount: number; time: string; entryType?: 'manual' | 'sale' | 'expense' | 'refund' | 'credit_repayment'; cashierId?: string; terminalId?: string }[];
+  cashOutManual: { reason: string; amount: number; time: string; entryType?: 'manual' | 'sale' | 'expense' | 'refund' | 'credit_repayment'; cashierId?: string; terminalId?: string }[];
   
   totalCashIn?: number;
   totalCashOut?: number;
-  transactions?: { id: string; timestamp: string; type: string; description: string; amount: number; entryType?: 'manual' | 'sale' | 'expense' | 'refund'; cashierId?: string; terminalId?: string }[];
+  transactions?: { id: string; timestamp: string; type: string; description: string; amount: number; entryType?: 'manual' | 'sale' | 'expense' | 'refund' | 'credit_repayment'; cashierId?: string; terminalId?: string }[];
 
   expectedInDrawer: number;
   actualCounted?: number;
@@ -1644,9 +1678,14 @@ export type AuditActionType =
   // Cash Drawer & Operational Expenses
   | 'CASH_DRAWER_IN'
   | 'CASH_DRAWER_OUT'
+  | 'CASH_SHIFT_OPENED'
   | 'CASH_SHIFT_CLOSED'
   | 'EXPENSE_RECORDED'
   | 'EXPENSE_DELETED'
+  // CRM & Directory
+  | 'CUSTOMER_UPDATED'
+  | 'CUSTOMER_DELETED'
+  | 'SUPPLIER_DELETED'
   // System & Settings
   | 'SETTINGS_UPDATED'
   | 'DATA_RESET'

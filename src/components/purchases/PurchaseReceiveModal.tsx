@@ -335,6 +335,11 @@ export const PurchaseReceiveModal: React.FC<PurchaseReceiveModalProps> = ({
       const newPair: ImeiPair = {
         imei1: i1,
         imei2: i2 ? i2 : undefined,
+        costPrice:
+          target.isFoc && (target.focType === 'supplier_bonus' || target.focType === 'shop_funded_expensed')
+            ? 0
+            : target.unitCost,
+        ...(target.sellingPrice > 0 ? { sellingPrice: target.sellingPrice } : {}),
         allocatedPreOrderId: allocatedPreOrder?.id || target.allocatedPreOrderId,
         allocatedPreOrderNumber: allocatedPreOrder?.preOrderNumber || target.allocatedPreOrderNumber,
         allocatedCustomerName: allocatedPreOrder?.customerName || target.allocatedCustomerName,
@@ -439,10 +444,19 @@ export const PurchaseReceiveModal: React.FC<PurchaseReceiveModalProps> = ({
       const needed = Math.max(0, target.quantity - currentPairs.length);
 
       const generated: ImeiPair[] = [];
+      const pairCost =
+        target.isFoc && (target.focType === 'supplier_bonus' || target.focType === 'shop_funded_expensed')
+          ? 0
+          : target.unitCost;
       for (let i = 0; i < needed; i++) {
         const randImei1 = `86${Math.floor(1000000000000 + Math.random() * 9000000000000)}`;
         const randImei2 = target.dualImei ? `86${Math.floor(1000000000000 + Math.random() * 9000000000000)}` : undefined;
-        generated.push({ imei1: randImei1, imei2: randImei2 });
+        generated.push({
+          imei1: randImei1,
+          imei2: randImei2,
+          costPrice: pairCost,
+          ...(target.sellingPrice > 0 ? { sellingPrice: target.sellingPrice } : {}),
+        });
       }
 
       const updatedPairs = [...currentPairs, ...generated];
@@ -496,6 +510,22 @@ export const PurchaseReceiveModal: React.FC<PurchaseReceiveModalProps> = ({
       return;
     }
     if (!isUnlocked) return;
+
+    // Odoo Serial/Lot Validation: Every serialized phone line MUST have exact IMEI count matching ordered quantity
+    for (let idx = 0; idx < items.length; idx++) {
+      const itm = items[idx];
+      const requiresImei = overrideSerialized[idx] !== undefined ? overrideSerialized[idx] : isPhoneItem(itm);
+      if (requiresImei) {
+        const captured = (itm.imeiPairs || []).filter(p => String(p?.imei1 || '').trim().length > 0).length;
+        if (captured !== itm.quantity) {
+          setExpandedItemIndex(idx);
+          setSubmitError(
+            `IMEI Count Mismatch on "${itm.name}": Ordered quantity is ${itm.quantity} unit(s), but ${captured} IMEI(s) were recorded. Please scan all ${itm.quantity} IMEIs (or switch the line to Bulk if non-serialized) before confirming receipt.`
+          );
+          return;
+        }
+      }
+    }
 
     setIsSubmitting(true);
     try {

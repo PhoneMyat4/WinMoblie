@@ -532,7 +532,7 @@ export const PriceListReport: React.FC<PriceListReportProps> = ({
   };
 
   const handlePrint = () => {
-    window.print();
+    handleExportPdf();
   };
 
   const COLORS = ['#6366f1', '#10b981', '#f59e0b', '#3b82f6', '#8b5cf6', '#ec4899'];
@@ -835,15 +835,15 @@ export const PriceListReport: React.FC<PriceListReportProps> = ({
               <span>Export PDF</span>
             </button>
 
-            {/* Print */}
+            {/* Download Printable PDF */}
             <button
               type="button"
               onClick={handlePrint}
               className="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl transition-colors cursor-pointer"
-              title="Print Price List Sheet"
+              title="Download Printable PDF Price List Sheet"
             >
               <Printer className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Print</span>
+              <span>PDF Sheet</span>
             </button>
 
           </div>

@@ -56,15 +56,17 @@ import {
   Pie, 
   Cell 
 } from 'recharts';
-import { 
-  Sale, 
-  ExpenseRecord, 
-  Product, 
-  StaffUser, 
-  ShopSettings, 
+import jsPDF from 'jspdf';
+import autoTable from 'jspdf-autotable';
+import {
+  Sale,
+  ExpenseRecord,
+  Product,
+  StaffUser,
+  ShopSettings,
   ProductCategory,
   AppTab,
-  MonthlyCapitalSnapshot
+  MonthlyCapitalSnapshot,
 } from '../../types';
 import { formatCurrency } from '../../utils/formatters';
 import { canonicalCategory, CANONICAL_CATEGORIES } from '../../data/categoryTaxonomy';
@@ -72,7 +74,14 @@ import { StorageService } from '../../utils/storage';
 import { calculateRunningCapital, calculateCapitalMatchNetProfit } from '../../utils/capitalUtils';
 import { CapitalReconciliationView } from './CapitalReconciliationView';
 import { useFinancialPrivacy, PrivacyToggleButton } from '../../utils/useFinancialPrivacy';
-import { resolveSaleItemUnitCost } from '../../utils/reportUtils';
+import { drawExecutiveHeader, drawExecutiveFooter } from '../../utils/pdfLayoutStyles';
+import {
+  resolveSaleItemUnitCost,
+  isRevenueBearingSale,
+  getSaleNetRevenue,
+  getSaleItemActiveQuantity,
+  getSaleItemNetRevenue,
+} from '../../utils/reportUtils';
 
 export interface MonthlyProfitManagerProps {
   sales: Sale[];
@@ -235,7 +244,7 @@ export const MonthlyProfitManager: React.FC<MonthlyProfitManagerProps> = ({
 
   // Helper to calculate financials for any specific month
   const calculateMonthFinancials = (monthYM: string) => {
-    const mSales = sales.filter(s => s.status === 'completed' && s.date && s.date.startsWith(monthYM));
+    const mSales = sales.filter(s => isRevenueBearingSale(s) && s.date && s.date.startsWith(monthYM));
     const mExpenses = expenses.filter(e => e.date && e.date.startsWith(monthYM));
 
     let grossRevenue = 0;
@@ -243,9 +252,10 @@ export const MonthlyProfitManager: React.FC<MonthlyProfitManagerProps> = ({
     let totalUnits = 0;
 
     mSales.forEach(sale => {
-      grossRevenue += sale.grandTotal || 0;
+      grossRevenue += getSaleNetRevenue(sale);
       sale.items.forEach(item => {
-        const qty = item.quantity || 1;
+        const qty = getSaleItemActiveQuantity(item);
+        if (qty <= 0) return;
         totalUnits += qty;
         const unitCost = resolveSaleItemUnitCost(item, productCostMap.get(item.productId) || 0);
         totalCogs += unitCost * qty;
@@ -449,7 +459,7 @@ export const MonthlyProfitManager: React.FC<MonthlyProfitManagerProps> = ({
       cumulativeNetProfit: number;
     }[] = [];
 
-    const monthSales = sales.filter(s => s.status === 'completed' && s.date && s.date.startsWith(selectedMonth));
+    const monthSales = sales.filter(s => isRevenueBearingSale(s) && s.date && s.date.startsWith(selectedMonth));
     const monthExpenses = expenses.filter(e => e.date && e.date.startsWith(selectedMonth));
 
     let runningCumulativeProfit = 0;
@@ -464,9 +474,10 @@ export const MonthlyProfitManager: React.FC<MonthlyProfitManagerProps> = ({
       let dayRev = 0;
       let dayCogs = 0;
       daySales.forEach(s => {
-        dayRev += s.grandTotal || 0;
+        dayRev += getSaleNetRevenue(s);
         s.items.forEach(item => {
-          const qty = item.quantity || 1;
+          const qty = getSaleItemActiveQuantity(item);
+          if (qty <= 0) return;
           const unitCost = resolveSaleItemUnitCost(item, productCostMap.get(item.productId) || 0);
           dayCogs += unitCost * qty;
         });
@@ -495,7 +506,7 @@ export const MonthlyProfitManager: React.FC<MonthlyProfitManagerProps> = ({
 
   // 3. Category Profitability Breakdown
   const categoryBreakdown = useMemo(() => {
-    const monthSales = sales.filter(s => s.status === 'completed' && s.date && s.date.startsWith(selectedMonth));
+    const monthSales = sales.filter(s => isRevenueBearingSale(s) && s.date && s.date.startsWith(selectedMonth));
     
     // Category aggregation accumulator
     const stats: Record<string, {
@@ -509,11 +520,10 @@ export const MonthlyProfitManager: React.FC<MonthlyProfitManagerProps> = ({
 
     monthSales.forEach(sale => {
       sale.items.forEach(item => {
+        const qty = getSaleItemActiveQuantity(item);
+        if (qty <= 0) return;
         const canonical = canonicalCategory(item.category);
-        const qty = item.quantity || 1;
-        const lineRev = item.finalPrice !== undefined 
-          ? item.finalPrice 
-          : (item.unitPrice * qty - (item.discount || 0));
+        const lineRev = getSaleItemNetRevenue(item);
         const unitCost = resolveSaleItemUnitCost(item, productCostMap.get(item.productId) || 0);
         const lineCogs = unitCost * qty;
         const lineGp = lineRev - lineCogs;
@@ -569,7 +579,7 @@ export const MonthlyProfitManager: React.FC<MonthlyProfitManagerProps> = ({
 
   // 4. Staff Performance & Commission Leaderboard
   const staffLeaderboard = useMemo(() => {
-    const monthSales = sales.filter(s => s.status === 'completed' && s.date && s.date.startsWith(selectedMonth));
+    const monthSales = sales.filter(s => isRevenueBearingSale(s) && s.date && s.date.startsWith(selectedMonth));
 
     // Map by cashier identifier
     const staffMap = new Map<string, {
@@ -608,20 +618,20 @@ export const MonthlyProfitManager: React.FC<MonthlyProfitManagerProps> = ({
       }
 
       const record = staffMap.get(cashierId)!;
+      const saleNetRev = getSaleNetRevenue(sale);
       record.invoicesCount += 1;
-      record.revenue += sale.grandTotal || 0;
+      record.revenue += saleNetRev;
 
+      let saleCogs = 0;
       sale.items.forEach(item => {
-        const qty = item.quantity || 1;
+        const qty = getSaleItemActiveQuantity(item);
+        if (qty <= 0) return;
         record.unitsSold += qty;
         const unitCost = resolveSaleItemUnitCost(item, productCostMap.get(item.productId) || 0);
-        const itemRev = item.finalPrice !== undefined 
-          ? item.finalPrice 
-          : (item.unitPrice * qty - (item.discount || 0));
-        const itemCogs = unitCost * qty;
-        record.cogs += itemCogs;
-        record.grossProfit += (itemRev - itemCogs);
+        saleCogs += unitCost * qty;
       });
+      record.cogs += saleCogs;
+      record.grossProfit += (saleNetRev - saleCogs);
     });
 
     const list = Array.from(staffMap.values()).map(s => {
@@ -647,39 +657,61 @@ export const MonthlyProfitManager: React.FC<MonthlyProfitManagerProps> = ({
     });
   }, [selectedMonth, sales, staffUsers, productCostMap, staffSortField]);
 
-  // 5. Export Button Handler (Stub with rich console log and user toast)
+  // 5. Export Monthly Financial Dossier PDF
   const handleExportPdf = () => {
-    const exportDossierPayload = {
-      month: selectedMonth,
-      monthName: `${MONTH_NAMES[selectedMonthIndex]} ${selectedYear}`,
-      shopName: settings.shopName,
-      currency: currencySymbol,
-      kpis: {
-        grossRevenue: currentMonthData.grossRevenue,
-        totalCogs: currentMonthData.totalCogs,
-        grossProfit: currentMonthData.grossProfit,
-        grossMarginPct: currentMonthData.grossMarginPct,
-        operatingExpenses: currentMonthData.totalExpenses,
-        netOperatingProfit: currentMonthData.netOperatingProfit,
-        netMarginPct: currentMonthData.netMarginPct,
-      },
-      momGrowth: {
-        revenue: momRevenue.pct,
-        grossProfit: momGrossProfit.pct,
-        netProfit: momNetProfit.pct,
-      },
-      categories: categoryBreakdown,
-      staffPerformance: staffLeaderboard,
-      dailyTrendCount: dailyTrendData.length,
-      generatedAt: new Date().toISOString(),
-    };
+    const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
+    const monthTitle = `${MONTH_NAMES[selectedMonthIndex]} ${selectedYear}`;
+    drawExecutiveHeader(
+      doc,
+      settings,
+      `MONTHLY PROFIT & P&L DOSSIER`,
+      `Fiscal Month: ${monthTitle} (${selectedMonth}) • ${currentMonthData.salesCount} Active Invoices`,
+      `${currentMonthData.netMarginPct.toFixed(1)}% NET MARGIN`,
+      [79, 70, 229]
+    );
 
-    console.log('Export Monthly Dossier (PDF) payload prepared:', exportDossierPayload);
+    autoTable(doc, {
+      startY: 48,
+      head: [['Monthly Financial Summary', 'Amount', 'MoM Variance / Ratio']],
+      body: [
+        ['Net Sales Revenue', `${Math.round(currentMonthData.grossRevenue).toLocaleString()} ${currencySymbol}`, `${momRevenue.pct >= 0 ? '+' : ''}${momRevenue.pct.toFixed(1)}% MoM`],
+        ['Cost of Goods Sold (COGS)', `${Math.round(currentMonthData.totalCogs).toLocaleString()} ${currencySymbol}`, `${momCogs.pct >= 0 ? '+' : ''}${momCogs.pct.toFixed(1)}% MoM`],
+        ['Gross Profit', `${Math.round(currentMonthData.grossProfit).toLocaleString()} ${currencySymbol}`, `${currentMonthData.grossMarginPct.toFixed(1)}% Gross Margin`],
+        ['Operating Expenses & Write-Offs', `${Math.round(currentMonthData.totalExpenses).toLocaleString()} ${currencySymbol}`, `${momExpenses.pct >= 0 ? '+' : ''}${momExpenses.pct.toFixed(1)}% MoM`],
+        ['NET OPERATING PROFIT', `${Math.round(currentMonthData.netOperatingProfit).toLocaleString()} ${currencySymbol}`, `${currentMonthData.netMarginPct.toFixed(1)}% Net Margin`],
+      ],
+      theme: 'grid',
+      headStyles: { fillColor: [15, 23, 42], textColor: 255, fontSize: 8.5, fontStyle: 'bold' },
+      bodyStyles: { fontSize: 8.5 },
+      margin: { left: 14, right: 14 },
+    });
 
-    setToastMessage(`Export Monthly Dossier (${MONTH_NAMES[selectedMonthIndex]} ${selectedYear}): Dossier structure compiled successfully. Ready for jsPDF / autoTable integration.`);
-    setTimeout(() => {
-      setToastMessage(null);
-    }, 4500);
+    const catY = ((doc as unknown as { lastAutoTable?: { finalY?: number } }).lastAutoTable?.finalY || 95) + 8;
+    autoTable(doc, {
+      startY: catY,
+      head: [['Category', 'Units Sold', 'Revenue', 'COGS', 'Gross Profit', 'Margin %']],
+      body:
+        categoryBreakdown.length === 0
+          ? [['—', '0', '0', '0', '0', '0.0%']]
+          : categoryBreakdown.map(c => [
+              c.categoryLabel,
+              String(c.units),
+              `${Math.round(c.revenue).toLocaleString()} ${currencySymbol}`,
+              `${Math.round(c.cogs).toLocaleString()} ${currencySymbol}`,
+              `${Math.round(c.grossProfit).toLocaleString()} ${currencySymbol}`,
+              `${c.marginPct.toFixed(1)}%`,
+            ]),
+      theme: 'striped',
+      headStyles: { fillColor: [79, 70, 229], textColor: 255, fontSize: 8 },
+      bodyStyles: { fontSize: 8 },
+      margin: { left: 14, right: 14, bottom: 20 },
+    });
+
+    drawExecutiveFooter(doc, settings, `Monthly Profit Dossier • ${monthTitle}`);
+    doc.save(`monthly_profit_dossier_${selectedMonth}.pdf`);
+
+    setToastMessage(`Exported Monthly Profit Dossier PDF for ${monthTitle}.`);
+    setTimeout(() => setToastMessage(null), 4000);
   };
 
   // Quick CSV Export for immediate user utility

@@ -27,7 +27,7 @@ import {
   Cell 
 } from 'recharts';
 import { Customer, Sale, ShopSettings } from '../../types';
-import { exportToCsv } from '../../utils/reportUtils';
+import { exportToCsv, isRevenueBearingSale, getSaleNetRevenue } from '../../utils/reportUtils';
 import { exportReportToPdf } from '../../utils/pdfExportUtils';
 import { formatCurrency, formatDateTime } from '../../utils/formatters';
 import { ColumnVisibilityFilter, ColumnDefinition } from '../common/ColumnVisibilityFilter';
@@ -106,7 +106,7 @@ export const CustomerReport: React.FC<CustomerReportProps> = ({
     }>();
 
     sales.forEach((s) => {
-      if (s.status === 'completed') {
+      if (isRevenueBearingSale(s)) {
         const key = s.customerId || s.customerPhone || s.customerName;
         const existing = map.get(key) || {
           customerId: s.customerId,
@@ -118,7 +118,7 @@ export const CustomerReport: React.FC<CustomerReportProps> = ({
           invoices: [],
         };
 
-        existing.periodSpent += s.grandTotal;
+        existing.periodSpent += getSaleNetRevenue(s);
         existing.periodOrders += 1;
         existing.invoices.push(s);
         if (new Date(s.date) > new Date(existing.lastDate)) {

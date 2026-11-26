@@ -36,10 +36,24 @@ import {
   ExpenseRecord, 
   ShiftReconciliationRecord,
   ProductCategory,
-  StaffUser
+  StaffUser,
+  StaffRole,
+  RolePermissions
 } from '../../types';
 import { StorageService } from '../../utils/storage';
-import { TimeframePreset, getDateRangeBounds, filterSalesByTimeframe, exportToCsv, resolveSaleItemUnitCost } from '../../utils/reportUtils';
+import { checkUserPermission } from '../../utils/permissionUtils';
+import { exportReportToPdf } from '../../utils/pdfExportUtils';
+import {
+  TimeframePreset,
+  getDateRangeBounds,
+  filterSalesByTimeframe,
+  exportToCsv,
+  resolveSaleItemUnitCost,
+  isRevenueBearingSale,
+  getSaleNetRevenue,
+  getSaleItemActiveQuantity,
+  getSaleItemNetRevenue,
+} from '../../utils/reportUtils';
 import { MostSoldItemsReport } from './MostSoldItemsReport';
 import { StockInventoryReport } from './StockInventoryReport';
 import { SalesLedgerReport } from './SalesLedgerReport';
@@ -256,6 +270,8 @@ interface ReportsManagerProps {
   customers: Customer[];
   settings: ShopSettings;
   staffUsers?: StaffUser[];
+  currentStaffUser?: StaffUser | null;
+  rolePermissions?: Record<StaffRole, RolePermissions>;
   purchases?: PurchaseRecord[];
   cashDrawer?: CashDrawerRecord;
   expenses?: ExpenseRecord[];
@@ -271,6 +287,8 @@ export const ReportsManager: React.FC<ReportsManagerProps> = ({
   customers,
   settings,
   staffUsers,
+  currentStaffUser,
+  rolePermissions,
   purchases = [],
   cashDrawer = {
     id: 'DRAWER-TODAY',
@@ -294,6 +312,9 @@ export const ReportsManager: React.FC<ReportsManagerProps> = ({
   onOpenBarcodeModal,
   onSaveShiftSettlement,
 }) => {
+  const canViewCostAndProfit = currentStaffUser
+    ? checkUserPermission(currentStaffUser, 'canViewCostAndProfit', rolePermissions)
+    : true;
   const [activeReportTab, setActiveReportTab] = useState<ReportSubTab>('sales_kpi');
   const [isReportDropdownOpen, setIsReportDropdownOpen] = useState<boolean>(false);
   const [reportSearchQuery, setReportSearchQuery] = useState<string>('');
@@ -334,14 +355,27 @@ export const ReportsManager: React.FC<ReportsManagerProps> = ({
     };
   }, [isReportDropdownOpen]);
 
+  const visibleReportOptions = useMemo(() => {
+    if (canViewCostAndProfit) return REPORT_OPTIONS;
+    return REPORT_OPTIONS.filter(
+      (r) => r.id !== 'monthly_profit' && r.id !== 'annual_profit' && r.id !== 'category_profitability'
+    );
+  }, [canViewCostAndProfit]);
+
+  useEffect(() => {
+    if (!visibleReportOptions.some((r) => r.id === activeReportTab)) {
+      setActiveReportTab(visibleReportOptions[0]?.id || 'daily_sales');
+    }
+  }, [visibleReportOptions, activeReportTab]);
+
   // Current active report item configuration
   const currentReport = useMemo(() => {
-    return REPORT_OPTIONS.find(r => r.id === activeReportTab) || REPORT_OPTIONS[0];
-  }, [activeReportTab]);
+    return visibleReportOptions.find(r => r.id === activeReportTab) || visibleReportOptions[0];
+  }, [visibleReportOptions, activeReportTab]);
 
   // Filter report options by search query and group
   const filteredReportOptions = useMemo(() => {
-    return REPORT_OPTIONS.filter((item) => {
+    return visibleReportOptions.filter((item) => {
       const matchesGroup = reportGroupFilter === 'all' || item.group === reportGroupFilter;
       const q = reportSearchQuery.trim().toLowerCase();
       const matchesSearch = !q || 
@@ -351,21 +385,23 @@ export const ReportsManager: React.FC<ReportsManagerProps> = ({
         item.groupLabel.toLowerCase().includes(q);
       return matchesGroup && matchesSearch;
     });
-  }, [reportGroupFilter, reportSearchQuery]);
+  }, [visibleReportOptions, reportGroupFilter, reportSearchQuery]);
 
   // Quick navigation indices (prev / next report)
   const currentReportIndex = useMemo(() => {
-    return REPORT_OPTIONS.findIndex(r => r.id === activeReportTab);
-  }, [activeReportTab]);
+    return visibleReportOptions.findIndex(r => r.id === activeReportTab);
+  }, [visibleReportOptions, activeReportTab]);
 
   const handlePrevReport = () => {
-    const prevIndex = currentReportIndex > 0 ? currentReportIndex - 1 : REPORT_OPTIONS.length - 1;
-    setActiveReportTab(REPORT_OPTIONS[prevIndex].id);
+    if (visibleReportOptions.length === 0) return;
+    const prevIndex = currentReportIndex > 0 ? currentReportIndex - 1 : visibleReportOptions.length - 1;
+    setActiveReportTab(visibleReportOptions[prevIndex].id);
   };
 
   const handleNextReport = () => {
-    const nextIndex = currentReportIndex < REPORT_OPTIONS.length - 1 ? currentReportIndex + 1 : 0;
-    setActiveReportTab(REPORT_OPTIONS[nextIndex].id);
+    if (visibleReportOptions.length === 0) return;
+    const nextIndex = currentReportIndex < visibleReportOptions.length - 1 ? currentReportIndex + 1 : 0;
+    setActiveReportTab(visibleReportOptions[nextIndex].id);
   };
 
   // Calculate dynamic date bounds based on timeframe preset
@@ -417,16 +453,22 @@ export const ReportsManager: React.FC<ReportsManagerProps> = ({
     const targetCanonical = canonicalCategory(selectedCategory);
 
     return timeframeSales
-      .map(sale => {
+      .map((sale): Sale | null => {
         const matchingItems = sale.items.filter(item => canonicalCategory(item.category) === targetCanonical);
         if (matchingItems.length === 0) return null;
 
-        // Recalculate line total for this category
-        const categoryGrandTotal = matchingItems.reduce((sum, item) => sum + (item.finalPrice || (item.unitPrice * item.quantity)), 0);
+        // Recalculate net line total for this category (accounting for partial refunds)
+        const categoryGrandTotal = matchingItems.reduce((sum, item) => {
+          if (sale.status === 'refunded') {
+            return sum + (item.finalPrice ?? item.unitPrice * item.quantity);
+          }
+          return sum + getSaleItemNetRevenue(item);
+        }, 0);
         return {
           ...sale,
           items: matchingItems,
           grandTotal: categoryGrandTotal,
+          totalRefundedAmount: 0,
         };
       })
       .filter((s): s is Sale => s !== null);
@@ -447,15 +489,18 @@ export const ReportsManager: React.FC<ReportsManagerProps> = ({
     const productCostMap = new Map(products.map(p => [p.id, p.costPrice || 0]));
 
     categoryFilteredSales.forEach((s) => {
-      if (s.status === 'completed') {
+      if (isRevenueBearingSale(s)) {
+        const saleNet = getSaleNetRevenue(s);
         completedInvoices++;
-        completedRevenue += s.grandTotal;
+        completedRevenue += saleNet;
         let cogs = 0;
         s.items.forEach(i => {
-          completedUnits += i.quantity;
-          cogs += resolveSaleItemUnitCost(i, productCostMap.get(i.productId) ?? 0) * i.quantity;
+          const activeQty = getSaleItemActiveQuantity(i);
+          if (activeQty <= 0) return;
+          completedUnits += activeQty;
+          cogs += resolveSaleItemUnitCost(i, productCostMap.get(i.productId) ?? 0) * activeQty;
         });
-        completedProfit += (s.grandTotal - cogs);
+        completedProfit += (saleNet - cogs);
       }
     });
 
@@ -482,8 +527,41 @@ export const ReportsManager: React.FC<ReportsManagerProps> = ({
     };
   }, [categoryFilteredSales, categoryFilteredProducts, products]);
 
-  const handlePrint = () => {
-    window.print();
+  const handleExportPeriodSummaryPdf = () => {
+    const categoryLabel = selectedCategory === 'all' ? 'All Categories' : getCategoryLabel(selectedCategory);
+    const headers = ['KPI Metric', 'Value', 'Scope / Notes'];
+    const rows: (string | number)[][] = [
+      ['Report Period', dateRange.label, `${dateRange.startDate.toISOString().slice(0, 10)} to ${dateRange.endDate.toISOString().slice(0, 10)}`],
+      ['Category Filter', categoryLabel, `${categoryFilteredProducts.length} catalog products`],
+      ['Net Sales Revenue', formatCurrency(periodKpis.completedRevenue, settings.currencySymbol), `${periodKpis.completedInvoices} revenue-bearing invoices`],
+      ['Net Units Sold', periodKpis.completedUnits, 'Excludes refunded/returned quantities'],
+    ];
+    if (canViewCostAndProfit) {
+      rows.push(
+        ['Realized Gross Profit', formatCurrency(periodKpis.completedProfit, settings.currencySymbol), `Gross Margin: ${periodKpis.marginPercent.toFixed(1)}%`],
+        ['Active Stock Valuation (Cost)', formatCurrency(periodKpis.totalStockValuation, settings.currencySymbol), `${periodKpis.totalStockUnits} sellable units on hand`]
+      );
+    }
+
+    exportReportToPdf({
+      title: `Executive Analytics Summary — ${currentReport?.shortTitle || 'Business Reports'}`,
+      subtitle: `Category: ${categoryLabel} • Generated via Odoo-style ERP Reporting Suite`,
+      timeframeLabel: dateRange.label,
+      filename: `Executive_Summary_${dateRange.label.replace(/\s+/g, '_')}.pdf`,
+      headers,
+      rows,
+      settings,
+      summaryMetrics: [
+        { label: 'Net Revenue', value: formatCurrency(periodKpis.completedRevenue, settings.currencySymbol) },
+        { label: 'Units Sold', value: `${periodKpis.completedUnits} (${periodKpis.completedInvoices} sales)` },
+        ...(canViewCostAndProfit
+          ? [
+              { label: 'Gross Profit', value: `${formatCurrency(periodKpis.completedProfit, settings.currencySymbol)} (${periodKpis.marginPercent.toFixed(1)}%)` },
+              { label: 'Stock Valuation', value: formatCurrency(periodKpis.totalStockValuation, settings.currencySymbol) },
+            ]
+          : []),
+      ],
+    });
   };
 
   return (
@@ -539,14 +617,14 @@ export const ReportsManager: React.FC<ReportsManagerProps> = ({
               )}
             </div>
 
-            {/* Print Action */}
+            {/* Export Summary PDF Action */}
             <button
               type="button"
-              onClick={handlePrint}
+              onClick={handleExportPeriodSummaryPdf}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl transition-colors cursor-pointer"
             >
-              <Printer className="w-3.5 h-3.5" />
-              Print Report
+              <Download className="w-3.5 h-3.5" />
+              Export PDF Summary
             </button>
 
             {/* Pop-out in New Tab using global data-open-new-tab */}
@@ -657,10 +735,14 @@ export const ReportsManager: React.FC<ReportsManagerProps> = ({
             <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
               {selectedCategory === 'all' ? 'Gross Profit' : 'Category Profit'}
             </span>
-            <div className="text-base font-black text-purple-700">
-              {formatCurrency(periodKpis.completedProfit, settings.currencySymbol)}
-              <span className="text-[10px] font-bold text-emerald-600 ml-1">({periodKpis.marginPercent.toFixed(1)}%)</span>
-            </div>
+            {canViewCostAndProfit ? (
+              <div className="text-base font-black text-purple-700">
+                {formatCurrency(periodKpis.completedProfit, settings.currencySymbol)}
+                <span className="text-[10px] font-bold text-emerald-600 ml-1">({periodKpis.marginPercent.toFixed(1)}%)</span>
+              </div>
+            ) : (
+              <div className="text-xs font-bold text-slate-400 mt-1">Restricted</div>
+            )}
           </div>
           <div className="bg-slate-50 p-3 rounded-2xl border border-slate-200/60">
             <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Units Sold</span>
@@ -672,10 +754,16 @@ export const ReportsManager: React.FC<ReportsManagerProps> = ({
             <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
               {selectedCategory === 'all' ? 'Stock Valuation' : 'Category Stock Value'}
             </span>
-            <div className="text-base font-black text-emerald-700">
-              {formatCurrency(periodKpis.totalStockValuation, settings.currencySymbol)}
-              <span className="text-[10px] font-normal text-slate-500 ml-1">({periodKpis.totalStockUnits} in stock)</span>
-            </div>
+            {canViewCostAndProfit ? (
+              <div className="text-base font-black text-emerald-700">
+                {formatCurrency(periodKpis.totalStockValuation, settings.currencySymbol)}
+                <span className="text-[10px] font-normal text-slate-500 ml-1">({periodKpis.totalStockUnits} in stock)</span>
+              </div>
+            ) : (
+              <div className="text-base font-black text-slate-700">
+                {periodKpis.totalStockUnits} <span className="text-xs font-normal text-slate-500">units on hand</span>
+              </div>
+            )}
           </div>
         </div>
 
@@ -745,7 +833,7 @@ export const ReportsManager: React.FC<ReportsManagerProps> = ({
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                All (11)
+                All ({visibleReportOptions.length})
               </button>
               <button
                 type="button"
@@ -759,7 +847,7 @@ export const ReportsManager: React.FC<ReportsManagerProps> = ({
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                Sales (5)
+                Sales ({visibleReportOptions.filter(r => r.group === 'sales').length})
               </button>
               <button
                 type="button"
@@ -773,7 +861,7 @@ export const ReportsManager: React.FC<ReportsManagerProps> = ({
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                Inventory (4)
+                Inventory ({visibleReportOptions.filter(r => r.group === 'inventory').length})
               </button>
               <button
                 type="button"
@@ -787,7 +875,7 @@ export const ReportsManager: React.FC<ReportsManagerProps> = ({
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                Operations (2)
+                Operations ({visibleReportOptions.filter(r => r.group === 'operations').length})
               </button>
             </div>
 
@@ -802,7 +890,7 @@ export const ReportsManager: React.FC<ReportsManagerProps> = ({
                 <ChevronLeft className="w-4 h-4" />
               </button>
               <div className="text-[11px] font-bold text-slate-500 px-2 select-none">
-                {currentReportIndex + 1} / {REPORT_OPTIONS.length}
+                {currentReportIndex + 1} / {visibleReportOptions.length}
               </div>
               <button
                 type="button"
@@ -831,7 +919,7 @@ export const ReportsManager: React.FC<ReportsManagerProps> = ({
                     Select Report Category
                   </h3>
                   <p className="text-xs text-slate-500">
-                    Choose from 10 specialized intelligence and audit reporting modules
+                    Choose from {visibleReportOptions.length} specialized intelligence and audit reporting modules
                   </p>
                 </div>
                 <button
@@ -869,10 +957,10 @@ export const ReportsManager: React.FC<ReportsManagerProps> = ({
               {/* Group Filter Tabs inside Dropdown */}
               <div className="flex items-center gap-1.5 overflow-x-auto pb-1 scrollbar-thin">
                 {[
-                  { id: 'all', label: 'All Reports (10)' },
-                  { id: 'sales', label: 'Sales & Analytics (4)' },
-                  { id: 'inventory', label: 'Inventory & Devices (4)' },
-                  { id: 'operations', label: 'Operations & Cash (2)' },
+                  { id: 'all', label: `All Reports (${visibleReportOptions.length})` },
+                  { id: 'sales', label: `Sales & Analytics (${visibleReportOptions.filter(r => r.group === 'sales').length})` },
+                  { id: 'inventory', label: `Inventory & Devices (${visibleReportOptions.filter(r => r.group === 'inventory').length})` },
+                  { id: 'operations', label: `Operations & Cash (${visibleReportOptions.filter(r => r.group === 'operations').length})` },
                 ].map((grp) => (
                   <button
                     key={grp.id}
@@ -965,7 +1053,7 @@ export const ReportsManager: React.FC<ReportsManagerProps> = ({
 
             {/* Dropdown Footer info */}
             <div className="pt-3 mt-3 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-400 shrink-0">
-              <span>Showing {filteredReportOptions.length} of {REPORT_OPTIONS.length} report modules</span>
+              <span>Showing {filteredReportOptions.length} of {visibleReportOptions.length} report modules</span>
               <span className="font-semibold text-slate-500">Click to switch or press Esc to close</span>
             </div>
 

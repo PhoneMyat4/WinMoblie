@@ -41,6 +41,7 @@ interface SaleHistoryManagerProps {
   onProcessItemRefund?: (params: {
     saleId: string;
     itemsToRefund: {
+      lineIndex?: number;
       productId: string;
       name: string;
       quantity: number;
@@ -55,13 +56,14 @@ interface SaleHistoryManagerProps {
     refundMethod: string;
     digitalChannel?: string;
     restockItems: boolean;
+    quarantineDefectiveItems?: boolean;
     totalRefundAmount: number;
     staffName: string;
     notes?: string;
-  }) => void;
+  }) => Promise<{ success: boolean; error?: string } | void> | { success: boolean; error?: string } | void;
   onArchiveSalesComplete?: (deletedSaleIds: string[]) => void;
-  onDeleteSale?: (saleId: string, options?: { restockItems?: boolean }) => void;
-  onDeleteSales?: (saleIds: string[], options?: { restockItems?: boolean }) => void;
+  onDeleteSale?: (saleId: string, options?: { restockItems?: boolean }) => { success: boolean; deletedIds: string[]; blockedInvoices: string[]; error?: string } | void;
+  onDeleteSales?: (saleIds: string[], options?: { restockItems?: boolean }) => { success: boolean; deletedIds: string[]; blockedInvoices: string[]; error?: string } | void;
 }
 
 export const SaleHistoryManager: React.FC<SaleHistoryManagerProps> = ({
@@ -221,9 +223,10 @@ export const SaleHistoryManager: React.FC<SaleHistoryManagerProps> = ({
   // Refund Modal State
   const [refundModalSale, setRefundModalSale] = useState<Sale | null>(null);
 
-  const handleExecuteRefund = (params: {
+  const handleExecuteRefund = async (params: {
     saleId: string;
     itemsToRefund: {
+      lineIndex?: number;
       productId: string;
       name: string;
       quantity: number;
@@ -238,16 +241,27 @@ export const SaleHistoryManager: React.FC<SaleHistoryManagerProps> = ({
     refundMethod: string;
     digitalChannel?: string;
     restockItems: boolean;
+    quarantineDefectiveItems?: boolean;
     totalRefundAmount: number;
     staffName: string;
     notes?: string;
-  }) => {
+  }): Promise<{ success: boolean; error?: string }> => {
     if (onProcessItemRefund) {
-      onProcessItemRefund(params);
+      const res = await onProcessItemRefund(params);
+      if (res && res.success === false) {
+        return { success: false, error: res.error };
+      }
     } else {
       StorageService.processItemRefund(params);
     }
     setRefundModalSale(null);
+    showToast(
+      `Refund of ${formatCurrency(params.totalRefundAmount, settings.currencySymbol)} processed successfully${
+        params.quarantineDefectiveItems ? ' & defective item(s) routed to Damage Quarantine.' : '.'
+      }`,
+      'success'
+    );
+    return { success: true };
   };
 
   const handleToggleSelectSale = (saleId: string) => {
@@ -275,13 +289,16 @@ export const SaleHistoryManager: React.FC<SaleHistoryManagerProps> = ({
     setIsDeleting(true);
     try {
       const invoiceNum = saleToDelete.invoiceNumber;
-      if (onDeleteSale) {
-        onDeleteSale(saleToDelete.id, { restockItems: restockOnDelete });
-      } else {
-        StorageService.deleteSale(saleToDelete.id, {
-          restockItems: restockOnDelete,
-          staffName: currentUser?.name || 'Owner',
-        });
+      const result = onDeleteSale
+        ? onDeleteSale(saleToDelete.id, { restockItems: restockOnDelete })
+        : StorageService.deleteSale(saleToDelete.id, {
+            restockItems: restockOnDelete,
+            staffName: currentUser?.name || 'Owner',
+          });
+      if (result && !result.success) {
+        showToast(result.error || `Cannot delete active invoice #${invoiceNum}. Refund it first.`, 'error');
+        setSaleToDelete(null);
+        return;
       }
       setSelectedSaleIds(prev => {
         const next = new Set(prev);
@@ -303,15 +320,29 @@ export const SaleHistoryManager: React.FC<SaleHistoryManagerProps> = ({
     if (ids.length === 0) return;
     setIsDeleting(true);
     try {
-      if (onDeleteSales) {
-        onDeleteSales(ids, { restockItems: restockOnDelete });
+      const result = onDeleteSales
+        ? onDeleteSales(ids, { restockItems: restockOnDelete })
+        : StorageService.deleteSales(ids, {
+            restockItems: restockOnDelete,
+            staffName: currentUser?.name || 'Owner',
+          });
+      if (result && typeof result === 'object') {
+        if (!result.success) {
+          showToast(result.error || 'Active posted invoices cannot be deleted. Refund them first.', 'error');
+          setShowBulkDeleteModal(false);
+          return;
+        }
+        if (result.blockedInvoices && result.blockedInvoices.length > 0) {
+          showToast(
+            result.error || `Deleted ${result.deletedIds.length} log(s); skipped ${result.blockedInvoices.length} active invoice(s).`,
+            'error'
+          );
+        } else {
+          showToast(`Successfully deleted ${result.deletedIds?.length ?? ids.length} invoice log(s) from history.`);
+        }
       } else {
-        StorageService.deleteSales(ids, {
-          restockItems: restockOnDelete,
-          staffName: currentUser?.name || 'Owner',
-        });
+        showToast(`Successfully deleted ${ids.length} invoice log(s) from history.`);
       }
-      showToast(`Successfully deleted ${ids.length} invoice log(s) from history.`);
       setSelectedSaleIds(new Set());
       setShowBulkDeleteModal(false);
     } catch (err) {
@@ -363,13 +394,19 @@ export const SaleHistoryManager: React.FC<SaleHistoryManagerProps> = ({
     return matchesSearch && matchesPayment && matchesStatus && matchesDate && matchesFoc;
   });
 
-  const totalFilteredRevenue = filteredSales
-    .filter(s => s.status === 'completed')
-    .reduce((acc, s) => acc + s.grandTotal, 0);
+  const activeRevenueSales = filteredSales.filter(
+    s => s.status === 'completed' || s.status === 'partially_refunded'
+  );
 
-  const totalFilteredDiscounts = filteredSales
-    .filter(s => s.status === 'completed')
-    .reduce((acc, s) => acc + (s.discountTotal || 0), 0);
+  const totalFilteredRevenue = activeRevenueSales.reduce(
+    (acc, s) => acc + Math.max(0, (s.grandTotal || 0) - (s.totalRefundedAmount || 0)),
+    0
+  );
+
+  const totalFilteredDiscounts = activeRevenueSales.reduce(
+    (acc, s) => acc + (s.discountTotal || 0),
+    0
+  );
 
   const mockSales = useMemo(() => {
     const MOCK_IDS = new Set(['sale-1', 'sale-2', 'sale-3', 'sale-4', 'sale-5', 'sale-6']);
@@ -632,7 +669,7 @@ export const SaleHistoryManager: React.FC<SaleHistoryManagerProps> = ({
                 {formatCurrency(totalFilteredRevenue, settings.currencySymbol)}
               </p>
               <p className="text-[11px] text-slate-500 mt-1">
-                {filteredSales.filter(s => s.status === 'completed').length} completed invoices
+                {activeRevenueSales.length} active net invoice{activeRevenueSales.length !== 1 ? 's' : ''} (net of partial refunds)
               </p>
             </div>
 
@@ -703,7 +740,9 @@ export const SaleHistoryManager: React.FC<SaleHistoryManagerProps> = ({
               >
                 <option value="all">All Statuses</option>
                 <option value="completed">Completed</option>
+                <option value="partially_refunded">Partially Refunded</option>
                 <option value="refunded">Refunded</option>
+                <option value="voided">Voided</option>
               </select>
 
               <select
@@ -898,9 +937,14 @@ export const SaleHistoryManager: React.FC<SaleHistoryManagerProps> = ({
                 filteredSales.map((sale) => {
                   const payInfo = getPaymentMethodInfo(sale.paymentMethod);
                   const isRefunded = sale.status === 'refunded';
+                  const isPartiallyRefunded = sale.status === 'partially_refunded';
+                  const isVoided = sale.status === 'voided';
+                  const canDeleteSale = StorageService.isSaleDeletable(sale);
+                  const canRefundSale = !isRefunded && !isVoided && sale.syncState !== 'conflict';
+                  const netRemaining = Math.max(0, (sale.grandTotal || 0) - (sale.totalRefundedAmount || 0));
 
                   return (
-                    <tr key={sale.id} className={`hover:bg-slate-50/80 transition-colors ${isRefunded ? 'opacity-75 bg-rose-50/20' : ''} ${selectedSaleIds.has(sale.id) ? 'bg-indigo-50/40' : ''}`}>
+                    <tr key={sale.id} className={`hover:bg-slate-50/80 transition-colors ${isRefunded || isVoided ? 'opacity-75 bg-rose-50/20' : isPartiallyRefunded ? 'bg-amber-50/20' : ''} ${selectedSaleIds.has(sale.id) ? 'bg-indigo-50/40' : ''}`}>
                       <td className="py-3 px-3 text-center">
                         <input
                           type="checkbox"
@@ -984,26 +1028,30 @@ export const SaleHistoryManager: React.FC<SaleHistoryManagerProps> = ({
 
                       <td className="py-3 px-4 text-center">
                         <span className={`inline-block px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase ${
-                          isRefunded
+                          isRefunded || isVoided
                             ? 'bg-rose-100 text-rose-800'
-                            : sale.syncState === 'conflict'
-                              ? 'bg-rose-100 text-rose-800 border border-rose-300'
-                              : sale.syncState === 'pending'
-                                ? 'bg-amber-100 text-amber-800 border border-amber-300'
-                                : 'bg-emerald-100 text-emerald-800'
+                            : isPartiallyRefunded
+                              ? 'bg-amber-100 text-amber-800 border border-amber-300'
+                              : sale.syncState === 'conflict'
+                                ? 'bg-rose-100 text-rose-800 border border-rose-300'
+                                : sale.syncState === 'pending'
+                                  ? 'bg-amber-100 text-amber-800 border border-amber-300'
+                                  : 'bg-emerald-100 text-emerald-800'
                         }`}>
                           {sale.syncState === 'conflict'
                             ? 'sync conflict'
                             : sale.syncState === 'pending'
                               ? 'pending sync'
-                              : sale.status}
+                              : isPartiallyRefunded
+                                ? 'partial refund'
+                                : sale.status}
                         </span>
                         {sale.syncState === 'conflict' && sale.syncError && (
                           <span className="block text-[9px] text-rose-600 truncate max-w-[140px] mx-auto mt-0.5" title={sale.syncError}>
                             {sale.syncError}
                           </span>
                         )}
-                        {isRefunded && sale.refundReason && (
+                        {(isRefunded || isPartiallyRefunded) && sale.refundReason && (
                           <span className="block text-[9px] text-rose-600 truncate max-w-[120px] mx-auto mt-0.5">
                             {sale.refundReason}
                           </span>
@@ -1011,9 +1059,14 @@ export const SaleHistoryManager: React.FC<SaleHistoryManagerProps> = ({
                       </td>
 
                       <td className="py-3 px-4 text-right font-black font-mono text-slate-900">
-                        <span className={isRefunded ? 'line-through text-slate-400' : ''}>
-                          {formatCurrency(sale.grandTotal, settings.currencySymbol)}
+                        <span className={isRefunded || isVoided ? 'line-through text-slate-400' : ''}>
+                          {formatCurrency(isPartiallyRefunded ? netRemaining : sale.grandTotal, settings.currencySymbol)}
                         </span>
+                        {isPartiallyRefunded && (sale.totalRefundedAmount || 0) > 0 && (
+                          <span className="block text-[10px] font-semibold text-rose-600">
+                            -{formatCurrency(sale.totalRefundedAmount || 0, settings.currencySymbol)} refunded
+                          </span>
+                        )}
                       </td>
 
                       <td className="py-3 px-4 text-center">
@@ -1028,7 +1081,7 @@ export const SaleHistoryManager: React.FC<SaleHistoryManagerProps> = ({
                             <span>Print Preview</span>
                           </button>
 
-                          {!isRefunded && (
+                          {canRefundSale && (
                             <button
                               type="button"
                               onClick={() => setRefundModalSale(sale)}
@@ -1041,14 +1094,30 @@ export const SaleHistoryManager: React.FC<SaleHistoryManagerProps> = ({
 
                           <button
                             type="button"
+                            disabled={!canDeleteSale}
                             onClick={() => {
+                              if (!canDeleteSale) {
+                                showToast(
+                                  `Posted invoice #${sale.invoiceNumber} cannot be deleted directly. Process a Refund first.`,
+                                  'error'
+                                );
+                                return;
+                              }
                               setSaleToDelete(sale);
-                              setRestockOnDelete(sale.status !== 'refunded');
+                              setRestockOnDelete(false);
                             }}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 hover:text-rose-900 text-[11px] font-bold rounded-lg border border-rose-200 transition-all cursor-pointer shadow-2xs hover:shadow-xs"
-                            title="Delete this invoice record from history"
+                            className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-bold rounded-lg border transition-all shadow-2xs ${
+                              canDeleteSale
+                                ? 'bg-rose-50 hover:bg-rose-100 text-rose-700 hover:text-rose-900 border-rose-200 cursor-pointer hover:shadow-xs'
+                                : 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed opacity-60'
+                            }`}
+                            title={
+                              canDeleteSale
+                                ? 'Delete this refunded/voided/demo invoice log from history'
+                                : 'Active posted invoice protected (Odoo audit lock) — Process Refund first'
+                            }
                           >
-                            <Trash2 className="w-3.5 h-3.5 text-rose-600" />
+                            <Trash2 className={`w-3.5 h-3.5 ${canDeleteSale ? 'text-rose-600' : 'text-slate-400'}`} />
                             <span>Delete</span>
                           </button>
                         </div>
@@ -1223,22 +1292,16 @@ export const SaleHistoryManager: React.FC<SaleHistoryManagerProps> = ({
                   ))}
               </div>
 
-              {/* Restock items option */}
-              {sales.some(s => selectedSaleIds.has(s.id) && s.status !== 'refunded') && (
-                <label className="flex items-start gap-3 p-3 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-xl cursor-pointer transition-colors">
-                  <input
-                    type="checkbox"
-                    checked={restockOnDelete}
-                    onChange={(e) => setRestockOnDelete(e.target.checked)}
-                    className="mt-0.5 w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500"
-                  />
-                  <div className="text-xs">
-                    <span className="font-bold text-slate-900 block">Restock completed items back into inventory</span>
-                    <span className="text-slate-500 text-[11px]">
-                      Restores product stock quantities and serial IMEIs for any active completed sales being deleted.
-                    </span>
-                  </div>
-                </label>
+              {/* Protected active sales warning in Bulk Delete */}
+              {sales.some(s => selectedSaleIds.has(s.id) && !StorageService.isSaleDeletable(s)) && (
+                <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900 space-y-1">
+                  <p className="font-bold">
+                    Audit Protection Active ({sales.filter(s => selectedSaleIds.has(s.id) && !StorageService.isSaleDeletable(s)).length} active posted invoice(s) will be skipped)
+                  </p>
+                  <p className="text-[11px] text-amber-800">
+                    Active completed or partially refunded invoices cannot be hard-deleted. Only Refunded, Voided, or Demo logs will be removed.
+                  </p>
+                </div>
               )}
             </div>
 

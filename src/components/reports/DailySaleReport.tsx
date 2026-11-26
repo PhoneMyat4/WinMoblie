@@ -39,7 +39,13 @@ import { Sale, ShopSettings, PaymentMethod } from '../../types';
 import { formatCurrency, formatDateTime, getPaymentMethodInfo, getCategoryLabel } from '../../utils/formatters';
 import { canonicalCategory } from '../../data/categoryTaxonomy';
 import { exportReportToPdf } from '../../utils/pdfExportUtils';
-import { resolveSaleItemUnitCost } from '../../utils/reportUtils';
+import {
+  resolveSaleItemUnitCost,
+  isRevenueBearingSale,
+  getSaleNetRevenue,
+  getSaleItemActiveQuantity,
+  getSaleItemNetRevenue,
+} from '../../utils/reportUtils';
 import { SortableHeader, useTableSort } from '../common/SortableHeader';
 
 interface DailySaleReportProps {
@@ -160,12 +166,15 @@ export const DailySaleReport: React.FC<DailySaleReportProps> = ({
 
   // Key KPI metrics for the selected day
   const metrics = useMemo(() => {
-    const completedSales = dailySales.filter(s => s.status === 'completed');
+    const completedSales = dailySales.filter(isRevenueBearingSale);
     const refundedSales = dailySales.filter(s => s.status === 'refunded');
+    const partialRefundSales = dailySales.filter(s => s.status === 'partially_refunded');
 
-    const totalGrossRevenue = completedSales.reduce((acc, s) => acc + s.grandTotal, 0);
+    const totalGrossRevenue = completedSales.reduce((acc, s) => acc + getSaleNetRevenue(s), 0);
     const totalDiscounts = completedSales.reduce((acc, s) => acc + (s.discountTotal || 0), 0);
-    const totalRefundsAmount = refundedSales.reduce((acc, s) => acc + s.grandTotal, 0);
+    const totalRefundsAmount =
+      refundedSales.reduce((acc, s) => acc + s.grandTotal, 0) +
+      partialRefundSales.reduce((acc, s) => acc + (s.totalRefundedAmount || 0), 0);
 
     // Units sold and product cost
     let totalUnitsSold = 0;
@@ -181,20 +190,21 @@ export const DailySaleReport: React.FC<DailySaleReportProps> = ({
     }
 
     completedSales.forEach((sale) => {
+      const saleNet = getSaleNetRevenue(sale);
       // Payment method breakdown
-      paymentBreakdown[sale.paymentMethod] = (paymentBreakdown[sale.paymentMethod] || 0) + sale.grandTotal;
+      paymentBreakdown[sale.paymentMethod] = (paymentBreakdown[sale.paymentMethod] || 0) + saleNet;
 
       // Hourly breakdown
       try {
         const d = new Date(sale.date);
         const hr = d.getHours();
         if (hourlyDistribution[hr]) {
-          hourlyDistribution[hr].sales += sale.grandTotal;
+          hourlyDistribution[hr].sales += saleNet;
           hourlyDistribution[hr].count += 1;
         } else {
           hourlyDistribution[hr] = { 
             hour: `${hr > 12 ? hr - 12 : hr} ${hr >= 12 ? 'PM' : 'AM'}`, 
-            sales: sale.grandTotal, 
+            sales: saleNet, 
             count: 1 
           };
         }
@@ -202,8 +212,10 @@ export const DailySaleReport: React.FC<DailySaleReportProps> = ({
 
       // Items & category analysis
       sale.items.forEach((item) => {
-        totalUnitsSold += item.quantity;
-        const itemCost = resolveSaleItemUnitCost(item) * item.quantity;
+        const activeQty = getSaleItemActiveQuantity(item);
+        if (activeQty <= 0) return;
+        totalUnitsSold += activeQty;
+        const itemCost = resolveSaleItemUnitCost(item) * activeQty;
         totalCogs += itemCost;
 
         const catKey = canonicalCategory(item.category);
@@ -214,8 +226,8 @@ export const DailySaleReport: React.FC<DailySaleReportProps> = ({
             name: getCategoryLabel(catKey),
           };
         }
-        categoryBreakdown[catKey].revenue += (item.finalPrice || (item.unitPrice * item.quantity));
-        categoryBreakdown[catKey].units += item.quantity;
+        categoryBreakdown[catKey].revenue += getSaleItemNetRevenue(item);
+        categoryBreakdown[catKey].units += activeQty;
       });
     });
 
@@ -675,6 +687,7 @@ export const DailySaleReport: React.FC<DailySaleReportProps> = ({
             >
               <option value="all">All Statuses</option>
               <option value="completed">Completed</option>
+              <option value="partially_refunded">Partially Refunded</option>
               <option value="refunded">Refunded</option>
             </select>
 
@@ -825,15 +838,19 @@ export const DailySaleReport: React.FC<DailySaleReportProps> = ({
 
                       <td className="py-3 px-4 text-center">
                         <span className={`inline-block px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase ${
-                          isRefunded ? 'bg-rose-100 text-rose-800' : 'bg-emerald-100 text-emerald-800'
+                          isRefunded
+                            ? 'bg-rose-100 text-rose-800'
+                            : sale.status === 'partially_refunded'
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-emerald-100 text-emerald-800'
                         }`}>
-                          {sale.status}
+                          {sale.status === 'partially_refunded' ? 'partial return' : sale.status}
                         </span>
                       </td>
 
                       <td className="py-3 px-4 text-right font-black font-mono text-slate-900">
                         <span className={isRefunded ? 'line-through text-slate-400' : ''}>
-                          {formatCurrency(sale.grandTotal, settings.currencySymbol)}
+                          {formatCurrency(sale.status === 'partially_refunded' ? getSaleNetRevenue(sale) : sale.grandTotal, settings.currencySymbol)}
                         </span>
                       </td>
 

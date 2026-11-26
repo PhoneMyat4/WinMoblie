@@ -183,6 +183,8 @@ export default function App() {
   });
 
   const [selectedInvoiceToView, setSelectedInvoiceToView] = useState<Sale | null>(null);
+  const [selectedCrmCustomerId, setSelectedCrmCustomerId] = useState<string | undefined>(undefined);
+  const [cashDrawerError, setCashDrawerError] = useState<string | null>(null);
   const [historyModalProduct, setHistoryModalProduct] = useState<Product | null>(null);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState<boolean>(false);
@@ -280,6 +282,12 @@ export default function App() {
 
   const canGoBack = navIndex > 0;
   const canGoForward = navIndex < maxNavIndex;
+
+  useEffect(() => {
+    if (activeTab !== 'crm' && selectedCrmCustomerId !== undefined) {
+      setSelectedCrmCustomerId(undefined);
+    }
+  }, [activeTab, selectedCrmCustomerId]);
 
   // Security enforcement: purge any legacy client-stored AI API keys from localStorage
   useEffect(() => {
@@ -577,22 +585,39 @@ export default function App() {
 
   const handleSaveStockAudit = (audit: StockAuditSession) => {
     StorageService.saveStockAudit(audit);
+    setStockAudits(StorageService.getStockAudits());
     AuditLogger.logInventory('STOCK_ADJUSTED', `Saved stock audit session: ${audit.title || audit.id}`, currentActiveUser, { targetId: audit.id });
   };
 
-  const handleReconcileStockAudit = (auditId: string) => {
-    const res = StorageService.reconcileStockAudit(auditId);
-    AuditLogger.logInventory('STOCK_ADJUSTED', `Reconciled stock audit discrepancies for session ${auditId}`, currentActiveUser, { targetId: auditId });
+  const handleReconcileStockAudit = (auditId: string, staffName?: string, options?: { includeUncounted?: boolean }) => {
+    const actor = staffName || currentActiveUser?.name || settings.currentStaffName || 'Admin';
+    const res = StorageService.reconcileStockAudit(auditId, actor, options);
+    if (res.success) {
+      setProducts(StorageService.getProducts());
+      setStockAudits(StorageService.getStockAudits());
+      AuditLogger.logInventory(
+        'STOCK_ADJUSTED',
+        `Reconciled stock audit discrepancies for session ${auditId} (${res.adjustedCount || 0} item(s) adjusted by ${actor})`,
+        currentActiveUser,
+        { targetId: auditId }
+      );
+    }
     return res;
   };
 
   const handleDeleteStockAudit = (auditId: string) => {
-    StorageService.deleteStockAudit(auditId);
-    AuditLogger.logInventory('STOCK_ADJUSTED', `Deleted stock audit session ${auditId}`, currentActiveUser, { targetId: auditId });
+    const res = StorageService.deleteStockAudit(auditId);
+    if (res.success) {
+      setStockAudits(StorageService.getStockAudits());
+      AuditLogger.logInventory('STOCK_ADJUSTED', `Deleted stock audit session ${auditId}`, currentActiveUser, { targetId: auditId });
+    }
+    return res;
   };
 
   const handleSaveExpense = (exp: ExpenseRecord) => {
     StorageService.saveExpense(exp);
+    setExpenses(StorageService.getExpenses());
+    setCashDrawer(StorageService.getCashDrawer());
     AuditLogger.logExpense('EXPENSE_RECORDED', `Logged expense: ${exp.title} (${exp.category}) - ${exp.amount.toLocaleString()} Ks`, currentActiveUser, {
       targetId: exp.id,
       invoiceNumber: exp.voucherNumber,
@@ -601,8 +626,12 @@ export default function App() {
   };
 
   const handleDeleteExpense = (id: string) => {
-    StorageService.deleteExpense(id);
-    AuditLogger.logExpense('EXPENSE_DELETED', `Deleted expense voucher ID: ${id}`, currentActiveUser, { targetId: id });
+    const res = StorageService.deleteExpense(id);
+    if (res.success) {
+      setExpenses(StorageService.getExpenses());
+      setCashDrawer(StorageService.getCashDrawer());
+      AuditLogger.logExpense('EXPENSE_DELETED', `Deleted expense voucher ID: ${id}`, currentActiveUser, { targetId: id });
+    }
   };
 
   const handleSaveExpenseCategory = (cat: ExpenseCategoryItem) => {
@@ -670,8 +699,8 @@ export default function App() {
         staffName,
       });
       if (!res.success) {
-        alert(res.error || 'Refund failed due to a cloud validation conflict.');
-        return;
+        console.warn('[App] Refund failed:', res.error);
+        return { success: false, error: res.error || 'Refund failed due to a cloud validation conflict.' };
       }
     } else {
       StorageService.refundSale(saleId, reason, staffName);
@@ -685,6 +714,7 @@ export default function App() {
       true,
       reason
     );
+    return { success: true };
   };
 
   const handleProcessItemRefund = async (params: {
@@ -704,14 +734,14 @@ export default function App() {
     refundMethod: string;
     digitalChannel?: string;
     restockItems: boolean;
+    quarantineDefectiveItems?: boolean;
     totalRefundAmount: number;
     staffName: string;
     notes?: string;
-  }) => {
+  }): Promise<{ success: boolean; error?: string }> => {
     const res = await firestoreSync.executeAtomicRefundTransaction(params);
     if (!res.success) {
-      alert(res.error || 'Refund failed due to a cloud validation conflict.');
-      return;
+      return { success: false, error: res.error || 'Refund failed due to a cloud validation conflict.' };
     }
     // Refresh live cash drawer state so UI reacts immediately
     setCashDrawer(StorageService.getCashDrawer());
@@ -725,33 +755,79 @@ export default function App() {
       { id: params.saleId, totalAmount: params.totalRefundAmount },
       currentActiveUser,
       true,
-      `${params.reason} (Source: ${params.refundFundingSource === 'cash_drawer' ? 'Daily Cash Drawer' : 'Digital Cash Pool'}, Method: ${params.refundMethod}, Restock: ${params.restockItems ? 'Yes' : 'No'})`
+      `${params.reason} (Source: ${params.refundFundingSource === 'cash_drawer' ? 'Daily Cash Drawer' : 'Digital Cash Pool'}, Method: ${params.refundMethod}, Restock: ${params.restockItems ? 'Yes' : params.quarantineDefectiveItems ? 'Quarantined' : 'No'})`
     );
+    return { success: true };
   };
 
   const handleDeleteSale = (saleId: string, options?: { restockItems?: boolean }) => {
-    StorageService.deleteSale(saleId, {
+    const result = StorageService.deleteSale(saleId, {
       restockItems: options?.restockItems,
       staffName: currentActiveUser?.name || 'Owner',
     }, true);
-    setSales(prev => prev.filter(s => s.id !== saleId));
+    if (result.deletedIds.length > 0) {
+      const deletedSet = new Set(result.deletedIds);
+      setSales(prev => prev.filter(s => !deletedSet.has(s.id)));
+      setProducts(StorageService.getProducts());
+    }
+    return result;
   };
 
   const handleDeleteSales = (saleIds: string[], options?: { restockItems?: boolean }) => {
-    StorageService.deleteSales(saleIds, {
+    const result = StorageService.deleteSales(saleIds, {
       restockItems: options?.restockItems,
       staffName: currentActiveUser?.name || 'Owner',
     }, true);
-    const idSet = new Set(saleIds);
-    setSales(prev => prev.filter(s => !idSet.has(s.id)));
+    if (result.deletedIds.length > 0) {
+      const deletedSet = new Set(result.deletedIds);
+      setSales(prev => prev.filter(s => !deletedSet.has(s.id)));
+      setProducts(StorageService.getProducts());
+    }
+    return result;
   };
 
   const handleSaveCustomer = (cust: Customer) => {
     StorageService.saveCustomer(cust);
+    setCustomers(StorageService.getCustomers());
+  };
+
+  const handleDeleteCustomer = (id: string): { success: boolean; error?: string } => {
+    const existing = StorageService.getCustomers().find(c => c.id === id);
+    const res = StorageService.deleteCustomer(id);
+    if (res.success) {
+      setCustomers(StorageService.getCustomers());
+      AuditLogger.log({
+        actionType: 'CUSTOMER_DELETED',
+        category: 'sales',
+        severity: 'warning',
+        summary: `Deleted customer profile: ${existing?.name || id}`,
+        details: { targetId: id, targetName: existing?.name },
+        staffUser: currentActiveUser,
+      });
+    }
+    return res;
   };
 
   const handleSaveSupplier = (sup: Supplier) => {
     StorageService.saveSupplier(sup);
+    setSuppliers(StorageService.getSuppliers());
+  };
+
+  const handleDeleteSupplier = (id: string): { success: boolean; error?: string } => {
+    const existing = StorageService.getSuppliers().find(s => s.id === id);
+    const res = StorageService.deleteSupplier(id);
+    if (res.success) {
+      setSuppliers(StorageService.getSuppliers());
+      AuditLogger.log({
+        actionType: 'SUPPLIER_DELETED',
+        category: 'purchases',
+        severity: 'warning',
+        summary: `Deleted supplier record: ${existing?.name || id}`,
+        details: { targetId: id, targetName: existing?.name },
+        staffUser: currentActiveUser,
+      });
+    }
+    return res;
   };
 
   const handleSaveStaffUser = (user: StaffUser) => {
@@ -827,26 +903,66 @@ export default function App() {
   };
 
   const handleCashVoucherSubmit = (reason: string, amount: number) => {
-    if (cashInOutModalType) {
-      StorageService.recordCashTransaction(cashInOutModalType, amount, reason);
-      AuditLogger.logCashDrawer(
-        cashInOutModalType === 'in' ? 'CASH_DRAWER_IN' : 'CASH_DRAWER_OUT',
-        `Cash ${cashInOutModalType === 'in' ? 'In' : 'Out'} voucher: ${amount.toLocaleString()} Ks (${reason})`,
-        currentActiveUser,
-        { amount, reason }
-      );
+    if (!cashInOutModalType) return;
+    const latestDrawer = StorageService.getCashDrawer();
+    if (latestDrawer.status === 'closed') {
+      setCashDrawerError('Cannot record cash voucher: current shift is closed. Please open a new shift first.');
       setCashInOutModalType(null);
+      return;
     }
+    const availableCash = Math.max(0, latestDrawer.expectedInDrawer || 0);
+    if (cashInOutModalType === 'out' && amount > availableCash) {
+      setCashDrawerError(`Cash Out (${amount.toLocaleString()} Ks) exceeds expected drawer cash (${availableCash.toLocaleString()} Ks).`);
+      setCashInOutModalType(null);
+      return;
+    }
+
+    StorageService.recordCashTransaction(cashInOutModalType, amount, reason);
+    setCashDrawerError(null);
+    setCashDrawer(StorageService.getCashDrawer());
+    AuditLogger.logCashDrawer(
+      cashInOutModalType === 'in' ? 'CASH_DRAWER_IN' : 'CASH_DRAWER_OUT',
+      `Cash ${cashInOutModalType === 'in' ? 'In' : 'Out'} voucher: ${amount.toLocaleString()} Ks (${reason})`,
+      currentActiveUser,
+      { amount, reason }
+    );
+    setCashInOutModalType(null);
   };
 
-  const handleCloseShift = (actualCounted: number, notes: string) => {
-    StorageService.closeCashDrawerShift(actualCounted, notes);
+  const handleCloseShift = (actualCounted: number, notes: string): { success: boolean; error?: string } => {
+    const res = StorageService.closeCashDrawerShift(actualCounted, notes);
+    if (!res.success) {
+      setCashDrawerError(res.error || 'Failed to close cash drawer shift.');
+      return { success: false, error: res.error };
+    }
+    setCashDrawerError(null);
+    setCashDrawer(res.drawer || StorageService.getCashDrawer());
     AuditLogger.logCashDrawer(
       'CASH_SHIFT_CLOSED',
       `Cash drawer shift closed. Counted: ${actualCounted.toLocaleString()} Ks`,
       currentActiveUser,
-      { amount: actualCounted, notes }
+      { amount: actualCounted, variance: res.drawer?.variance ?? 0, notes }
     );
+    return { success: true };
+  };
+
+  const handleOpenNewShift = (openingFloat: number): { success: boolean; error?: string } => {
+    const res = StorageService.openNewCashDrawerShift(openingFloat, currentActiveUser.name);
+    if (!res.success) {
+      setCashDrawerError(res.error || 'Failed to open a new cash drawer shift.');
+      return { success: false, error: res.error };
+    }
+    setCashDrawerError(null);
+    setCashDrawer(res.drawer || StorageService.getCashDrawer());
+    AuditLogger.log({
+      actionType: 'CASH_SHIFT_OPENED',
+      category: 'cash_drawer',
+      severity: 'info',
+      summary: `Opened new cash drawer shift with float ${Math.round(openingFloat).toLocaleString()} Ks`,
+      details: { amount: Math.round(openingFloat), targetId: res.drawer?.id },
+      staffUser: currentActiveUser,
+    });
+    return { success: true };
   };
 
   const handleUpdateSettings = (newSettings: ShopSettings) => {
@@ -1183,6 +1299,10 @@ export default function App() {
               currentStaffUser={currentActiveUser}
               rolePermissions={rolePermissions}
               onNavigateTab={(tab) => setActiveTab(tab)}
+              onNavigateToCustomer={(customerId) => {
+                setSelectedCrmCustomerId(customerId);
+                setActiveTab('crm');
+              }}
               onViewInvoice={(sale) => setSelectedInvoiceToView(sale)}
             />
           )}
@@ -1192,6 +1312,8 @@ export default function App() {
               expenses={expenses}
               settings={settings}
               categories={expenseCategories}
+              currentStaffUser={currentActiveUser}
+              rolePermissions={rolePermissions}
               onSaveExpense={handleSaveExpense}
               onDeleteExpense={handleDeleteExpense}
               onSaveCategory={handleSaveExpenseCategory}
@@ -1226,6 +1348,8 @@ export default function App() {
                 customers={customers}
                 settings={settings}
                 staffUsers={staffUsers}
+                currentStaffUser={currentActiveUser}
+                rolePermissions={rolePermissions}
                 purchases={purchases}
                 cashDrawer={cashDrawer}
                 expenses={expenses}
@@ -1243,9 +1367,14 @@ export default function App() {
               sales={sales}
               preOrders={preOrders}
               settings={settings}
+              currentStaffUser={currentActiveUser}
+              rolePermissions={rolePermissions}
               onSaveCustomer={handleSaveCustomer}
               onSaveSupplier={handleSaveSupplier}
+              onDeleteCustomer={handleDeleteCustomer}
+              onDeleteSupplier={handleDeleteSupplier}
               onViewInvoice={(sale) => setSelectedInvoiceToView(sale)}
+              initialSelectedCustomerId={selectedCrmCustomerId}
             />
           )}
 
@@ -1297,8 +1426,12 @@ export default function App() {
             <CashDrawerManager
               cashDrawer={cashDrawer}
               settings={settings}
+              currentStaffUser={currentActiveUser}
+              rolePermissions={rolePermissions}
+              drawerError={cashDrawerError}
               onOpenCashInOut={(type) => setCashInOutModalType(type)}
               onCloseShift={handleCloseShift}
+              onOpenNewShift={handleOpenNewShift}
             />
           )}
 
@@ -1346,6 +1479,8 @@ export default function App() {
         <CashInOutModal
           type={cashInOutModalType}
           settings={settings}
+          expectedInDrawer={cashDrawer.expectedInDrawer}
+          drawerStatus={cashDrawer.status}
           onClose={() => setCashInOutModalType(null)}
           onSubmit={handleCashVoucherSubmit}
         />

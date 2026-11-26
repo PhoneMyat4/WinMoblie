@@ -289,11 +289,42 @@ export const BranchManager: React.FC<BranchManagerProps> = ({
     reloadData();
   };
 
+  // Odoo @api.ondelete equivalent: block deleting primary branch or locations with on-hand/reserved stock or active transfers
   const handleDeleteLocation = (loc: StoreLocation) => {
     if (locations.length <= 1) {
       setCannotDeleteWarning('You cannot delete the only remaining store location.');
       return;
     }
+    if (loc.isDefault) {
+      setCannotDeleteWarning(
+        `"${loc.name}" is currently the primary/default store location. Set another location as default before deleting it.`
+      );
+      return;
+    }
+
+    const latestBranchInv = StorageService.getBranchInventoryList().filter(b => b.locationId === loc.id);
+    const totalOnHand = latestBranchInv.reduce((sum, b) => sum + (Number(b.onHandStock) || 0), 0);
+    const totalReserved = latestBranchInv.reduce((sum, b) => sum + (Number(b.reservedStock) || 0), 0);
+    if (totalOnHand > 0 || totalReserved > 0) {
+      setCannotDeleteWarning(
+        `Cannot delete "${loc.name}": it still holds ${totalOnHand} on-hand unit(s) and ${totalReserved} reserved unit(s). Transfer or clear all stock out of this branch first.`
+      );
+      return;
+    }
+
+    const activeLocTransfers = StorageService.getStockTransfers().filter(
+      t =>
+        (t.status === 'requested' || t.status === 'approved' || t.status === 'dispatched') &&
+        (t.fromLocationId === loc.id || t.toLocationId === loc.id)
+    );
+    if (activeLocTransfers.length > 0) {
+      const refs = activeLocTransfers.map(t => t.transferNumber).slice(0, 3).join(', ');
+      setCannotDeleteWarning(
+        `Cannot delete "${loc.name}": it is involved in ${activeLocTransfers.length} active Stock Transfer(s) (${refs}). Complete or reject those transfers first.`
+      );
+      return;
+    }
+
     setLocationToDelete(loc);
   };
 
@@ -967,6 +998,10 @@ export const BranchManager: React.FC<BranchManagerProps> = ({
                         <div className="text-[9px] font-mono opacity-60">[{loc.code}]</div>
                       </th>
                     ))}
+                    <th className="p-3.5 text-center border-l border-slate-800 bg-amber-950/60 text-amber-300">
+                      <div>In-Transit</div>
+                      <div className="text-[9px] font-normal opacity-75">Dispatched</div>
+                    </th>
                     <th className="p-3.5 text-center border-l border-slate-800">Network Total</th>
                   </tr>
                 </thead>
@@ -977,6 +1012,18 @@ export const BranchManager: React.FC<BranchManagerProps> = ({
                     .map((p) => {
                       const crossStock = StorageService.getCrossBranchStock(p.id);
                       const totalAvail = crossStock.reduce((s, i) => s + i.available, 0);
+                      const totalOnHand = crossStock.reduce((s, i) => s + i.onHand, 0);
+                      const inTransitQty = transfers
+                        .filter(t => t.status === 'dispatched')
+                        .reduce(
+                          (sum, t) =>
+                            sum +
+                            t.items
+                              .filter(it => it.productId === p.id)
+                              .reduce((s2, it) => s2 + (Number(it.dispatchedQty) || 0), 0),
+                          0
+                        );
+                      const networkTotal = totalOnHand + inTransitQty;
 
                       return (
                         <tr key={p.id} className="hover:bg-slate-50">
@@ -1006,9 +1053,22 @@ export const BranchManager: React.FC<BranchManagerProps> = ({
                             );
                           })}
 
+                          <td className="p-3.5 text-center border-l border-slate-100 bg-amber-50/40">
+                            {inTransitQty > 0 ? (
+                              <span className="inline-flex items-center gap-1 font-black text-xs px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 border border-amber-200">
+                                <Truck className="w-3 h-3" />
+                                {inTransitQty}
+                              </span>
+                            ) : (
+                              <span className="text-xs font-semibold text-slate-300">0</span>
+                            )}
+                          </td>
+
                           <td className="p-3.5 text-center font-black text-slate-900 border-l border-slate-200 bg-slate-50/70">
-                            <span className="text-sm font-black text-indigo-700">{totalAvail}</span>
-                            <span className="text-[10px] text-slate-400 block">units</span>
+                            <span className="text-sm font-black text-indigo-700">{networkTotal}</span>
+                            <span className="text-[10px] text-slate-400 block">
+                              {inTransitQty > 0 ? `${totalAvail} avail • ${inTransitQty} transit` : `${totalAvail} avail`}
+                            </span>
                           </td>
                         </tr>
                       );
@@ -1829,7 +1889,41 @@ const DispatchTransferModal: React.FC<DispatchTransferModalProps> = ({
           <div className="space-y-3">
             {dispatchedItems.map((item) => {
               const prod = products.find(p => p.id === item.productId);
-              const availableImeis = prod?.imeiList || [];
+              const allLocs = StorageService.getLocations();
+              const primaryLocId = allLocs.find(l => l.isDefault)?.id || allLocs[0]?.id || 'loc_main_default';
+              const quarantinedSet = new Set((prod?.quarantinedImeis || []).map(im => String(im).trim()));
+              const activeInTransitImeis = new Set(
+                StorageService.getStockTransfers()
+                  .filter(t => t.status === 'dispatched' && t.id !== transfer.id)
+                  .flatMap(t => t.items.flatMap(it => it.imeiList || []))
+                  .map(im => String(im).trim())
+              );
+
+              // Filter IMEIs strictly to origin branch & available status (exclude In Transit, Quarantined, Sold, or other branches)
+              let availableImeis: string[] = [];
+              let excludedCount = 0;
+              if (prod?.imeiPairs && prod.imeiPairs.length > 0) {
+                const blockedStatuses = new Set(['In Transit', 'Quarantined', 'Pending RMA', 'Written-Off', 'Sold', 'RMA', 'Defective']);
+                const eligiblePairs = prod.imeiPairs.filter(pair => {
+                  const im1 = String(pair.imei1 || '').trim();
+                  if (!im1) return false;
+                  if (pair.status && blockedStatuses.has(pair.status)) return false;
+                  if (quarantinedSet.has(im1) || activeInTransitImeis.has(im1)) return false;
+                  // Multi-branch ownership check: unassigned legacy pairs default to primary branch
+                  if (pair.locationId) {
+                    return pair.locationId === transfer.fromLocationId;
+                  }
+                  return transfer.fromLocationId === primaryLocId || !transfer.fromLocationId;
+                });
+                availableImeis = eligiblePairs.map(p => p.imei1);
+                excludedCount = Math.max(0, prod.imeiPairs.length - availableImeis.length);
+              } else if (prod?.imeiList && prod.imeiList.length > 0) {
+                availableImeis = prod.imeiList.filter(im => {
+                  const clean = String(im || '').trim();
+                  return clean && !quarantinedSet.has(clean) && !activeInTransitImeis.has(clean);
+                });
+                excludedCount = Math.max(0, prod.imeiList.length - availableImeis.length);
+              }
 
               return (
                 <div key={item.productId} className="p-3.5 bg-slate-50 rounded-2xl border border-slate-200 space-y-2">
@@ -1859,31 +1953,44 @@ const DispatchTransferModal: React.FC<DispatchTransferModalProps> = ({
                     </div>
                   </div>
 
-                  {/* Serialized IMEI Picker (if device has registered IMEIs) */}
-                  {availableImeis.length > 0 && (
+                  {/* Serialized IMEI Picker (strictly scoped to origin branch & in-stock status) */}
+                  {(availableImeis.length > 0 || excludedCount > 0) && (
                     <div className="pt-2 border-t border-slate-200">
-                      <p className="text-[10px] font-bold uppercase text-slate-400 mb-1">
-                        Select Physical Serial Units (IMEIs — up to {item.requestedQty}):
-                      </p>
-                      <div className="flex flex-wrap gap-1.5 max-h-32 overflow-y-auto">
-                        {availableImeis.map((im) => {
-                          const isPicked = item.imeiList?.includes(im);
-                          return (
-                            <button
-                              key={im}
-                              type="button"
-                              onClick={() => handleToggleImei(item.productId, im)}
-                              className={`px-2 py-1 rounded text-[10px] font-mono font-bold transition-colors cursor-pointer ${
-                                isPicked
-                                  ? 'bg-blue-600 text-white'
-                                  : 'bg-white border border-slate-300 text-slate-700 hover:bg-slate-100'
-                              }`}
-                            >
-                              {im}
-                            </button>
-                          );
-                        })}
+                      <div className="flex items-center justify-between gap-2 mb-1">
+                        <p className="text-[10px] font-bold uppercase text-slate-400">
+                          Select Physical Serial Units at {transfer.fromLocationName} (up to {item.requestedQty}):
+                        </p>
+                        {excludedCount > 0 && (
+                          <span className="text-[9px] font-semibold text-amber-700 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded">
+                            {excludedCount} at other branch / in-transit
+                          </span>
+                        )}
                       </div>
+                      {availableImeis.length > 0 ? (
+                        <div className="flex flex-wrap gap-1.5 max-h-32 overflow-y-auto">
+                          {availableImeis.map((im) => {
+                            const isPicked = item.imeiList?.includes(im);
+                            return (
+                              <button
+                                key={im}
+                                type="button"
+                                onClick={() => handleToggleImei(item.productId, im)}
+                                className={`px-2 py-1 rounded text-[10px] font-mono font-bold transition-colors cursor-pointer ${
+                                  isPicked
+                                    ? 'bg-blue-600 text-white'
+                                    : 'bg-white border border-slate-300 text-slate-700 hover:bg-slate-100'
+                                }`}
+                              >
+                                {im}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <p className="text-[10px] text-rose-600 font-semibold">
+                          No available serial IMEIs are currently located at {transfer.fromLocationName}.
+                        </p>
+                      )}
                     </div>
                   )}
                 </div>

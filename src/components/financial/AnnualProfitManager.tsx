@@ -47,7 +47,13 @@ import {
 } from '../../types';
 import { formatCurrency as rawFormatCurrency, getCategoryLabel } from '../../utils/formatters';
 import { useFinancialPrivacy, PrivacyToggleButton } from '../../utils/useFinancialPrivacy';
-import { resolveSaleItemUnitCost } from '../../utils/reportUtils';
+import {
+  resolveSaleItemUnitCost,
+  isRevenueBearingSale,
+  getSaleNetRevenue,
+  getSaleItemActiveQuantity,
+  getSaleItemNetRevenue,
+} from '../../utils/reportUtils';
 import { 
   AnnualFinancialData, 
   MonthlyFinancialSummary, 
@@ -144,11 +150,13 @@ export const AnnualProfitManager: React.FC<AnnualProfitManagerProps> = ({
     let gross = 0;
     let cogs = 0;
     priorYearSales.forEach((s) => {
-      if (s.status === 'completed') {
-        gross += s.grandTotal || 0;
+      if (isRevenueBearingSale(s)) {
+        gross += getSaleNetRevenue(s);
         s.items?.forEach((it) => {
+          const activeQty = getSaleItemActiveQuantity(it);
+          if (activeQty <= 0) return;
           const unitCost = resolveSaleItemUnitCost(it, productCostMap.get(it.productId) || 0);
-          cogs += (it.quantity || 1) * unitCost;
+          cogs += activeQty * unitCost;
         });
       }
     });
@@ -162,7 +170,7 @@ export const AnnualProfitManager: React.FC<AnnualProfitManagerProps> = ({
     const yearSales = sales.filter((s) => s.date && s.date.startsWith(yearStr));
     const yearExpenses = expenses.filter((e) => e.date && e.date.startsWith(yearStr));
 
-    const completedSales = yearSales.filter((s) => s.status === 'completed');
+    const completedSales = yearSales.filter((s) => isRevenueBearingSale(s));
     const refundedSales = yearSales.filter((s) => s.status === 'refunded');
 
     let grossSalesRevenue = 0;
@@ -199,9 +207,10 @@ export const AnnualProfitManager: React.FC<AnnualProfitManagerProps> = ({
     // Products bucket
     const productMap = new Map<string, { name: string; category: string; units: number; revenue: number; cogs: number; profit: number }>();
 
-    // Process Completed Sales
+    // Process Completed & Partially Refunded Sales
     completedSales.forEach((sale) => {
-      grossSalesRevenue += sale.grandTotal || 0;
+      const saleNetRev = getSaleNetRevenue(sale);
+      grossSalesRevenue += saleNetRev;
       const saleDiscount = sale.discountTotal || 0;
       totalDiscountsGiven += saleDiscount;
 
@@ -212,20 +221,21 @@ export const AnnualProfitManager: React.FC<AnnualProfitManagerProps> = ({
       } catch {}
 
       monthlyStats[saleMonth].ordersCount += 1;
-      monthlyStats[saleMonth].grossRevenue += sale.grandTotal || 0;
+      monthlyStats[saleMonth].grossRevenue += saleNetRev;
       monthlyStats[saleMonth].discountsGiven += saleDiscount;
-      monthlyStats[saleMonth].netRevenue += sale.grandTotal || 0;
+      monthlyStats[saleMonth].netRevenue += saleNetRev;
 
       let saleCogs = 0;
 
       sale.items?.forEach((item) => {
-        const qty = item.quantity || 1;
+        const qty = getSaleItemActiveQuantity(item);
+        if (qty <= 0) return;
         totalUnitsSold += qty;
         monthlyStats[saleMonth].unitsSold += qty;
 
         const unitCost = resolveSaleItemUnitCost(item, productCostMap.get(item.productId) || 0);
         const itemCogs = qty * unitCost;
-        const itemRevenue = item.finalPrice !== undefined ? item.finalPrice : (item.unitPrice * qty);
+        const itemRevenue = getSaleItemNetRevenue(item);
         const itemProfit = itemRevenue - itemCogs;
 
         saleCogs += itemCogs;
@@ -266,16 +276,18 @@ export const AnnualProfitManager: React.FC<AnnualProfitManagerProps> = ({
       });
 
       monthlyStats[saleMonth].cogs += saleCogs;
-      monthlyStats[saleMonth].grossProfit += (sale.grandTotal - saleCogs);
+      monthlyStats[saleMonth].grossProfit += (saleNetRev - saleCogs);
     });
 
-    // Process Refunds
-    let totalRefundsAmount = 0;
+    // Process Refunds (informational total; completedSales already reflects net active revenue)
+    let totalRefundsAmount = completedSales
+      .filter((s) => s.status === 'partially_refunded')
+      .reduce((acc, s) => acc + Math.max(0, Number(s.totalRefundedAmount) || 0), 0);
     refundedSales.forEach((s) => {
       totalRefundsAmount += s.grandTotal || 0;
     });
 
-    const netSalesRevenue = grossSalesRevenue - totalRefundsAmount;
+    const netSalesRevenue = grossSalesRevenue;
     const grossProfit = netSalesRevenue - totalCogs;
     const grossMarginPercent = netSalesRevenue > 0 ? (grossProfit / netSalesRevenue) * 100 : 0;
 
@@ -1565,11 +1577,11 @@ export const AnnualProfitManager: React.FC<AnnualProfitManagerProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => window.print()}
+              onClick={handleExportStatement}
               className="px-4 py-2 bg-slate-900 text-white rounded-xl text-xs font-bold shadow-2xs hover:bg-slate-800 transition-all flex items-center gap-1.5 cursor-pointer"
             >
-              <Printer className="w-3.5 h-3.5" />
-              <span>Print Statement</span>
+              <FileText className="w-3.5 h-3.5" />
+              <span>Download Statement PDF</span>
             </button>
           </div>
         </div>

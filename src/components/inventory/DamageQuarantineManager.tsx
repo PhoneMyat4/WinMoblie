@@ -30,7 +30,8 @@ import {
   Layers,
   X,
   Check,
-  CheckCircle
+  CheckCircle,
+  Lock
 } from 'lucide-react';
 import { compressImageToBase64 } from '../../utils/imageCompression';
 import { 
@@ -40,6 +41,7 @@ import {
   DamageReason, 
   DamageDispositionAction, 
   ItemInventoryStatus,
+  RmaResolutionOutcome,
   Supplier,
   StaffUser,
   AppTab
@@ -48,7 +50,8 @@ import {
   assessDamageLog, 
   executeDispositionRma, 
   executeDispositionWriteOff, 
-  executeDispositionBStock 
+  executeDispositionBStock,
+  resolvePendingRma
 } from '../../utils/damageManager';
 import { StorageService } from '../../utils/storage';
 import { formatCurrency, formatImei } from '../../utils/formatters';
@@ -113,6 +116,13 @@ export const DamageQuarantineManager: React.FC<DamageQuarantineManagerProps> = (
   const [bStockCondition, setBStockCondition] = useState<string>('Open-Box/Refurbished');
   const [bStockNotes, setBStockNotes] = useState<string>('Inspected & certified fully functional with minor cosmetic blemishes. Packaged with standard store accessories.');
 
+  // Pending RMA Resolution State (Phase 3B)
+  const [rmaResolutionOutcome, setRmaResolutionOutcome] = useState<RmaResolutionOutcome>('vendor_replaced_repaired');
+  const [rmaReplacementImei, setRmaReplacementImei] = useState<string>('');
+  const [rmaReplacementImei2, setRmaReplacementImei2] = useState<string>('');
+  const [rmaCreditAmount, setRmaCreditAmount] = useState<string>('');
+  const [rmaResolutionNotes, setRmaResolutionNotes] = useState<string>('');
+
   // Notification Toast
   const [statusFeedback, setStatusFeedback] = useState<{
     type: 'success' | 'error';
@@ -172,10 +182,23 @@ export const DamageQuarantineManager: React.FC<DamageQuarantineManagerProps> = (
       }
 
       setBStockNotes(activeLog.bStockNotes || 'Inspected & certified fully functional with minor cosmetic blemishes. Packaged with standard store accessories.');
+      setRmaResolutionOutcome('vendor_replaced_repaired');
+      setRmaReplacementImei('');
+      setRmaReplacementImei2('');
+      setRmaCreditAmount(String(activeLog.costImpact || 0));
+      setRmaResolutionNotes('');
       setActiveDispositionMode(null);
       setStatusFeedback(null);
     }
   }, [activeLog, currentStaffUser]);
+
+  const isTerminalLog = Boolean(
+    activeLog && (
+      activeLog.status === 'Written-Off' ||
+      activeLog.status === 'Available' ||
+      activeLog.status === 'RMA Resolved'
+    )
+  );
 
   // Filtered Logs
   const filteredLogs = useMemo(() => {
@@ -389,9 +412,13 @@ export const DamageQuarantineManager: React.FC<DamageQuarantineManagerProps> = (
         return;
       }
 
+      const splitNote = result.updatedLog?.bStockProductId && result.updatedLog.bStockProductId !== activeLog.productId
+        ? ' Created a dedicated B-Stock SKU so remaining brand-new stock kept its original price.'
+        : '';
+
       setStatusFeedback({
         type: 'success',
-        message: `${activeLog.logNumber} reclassified as B-Stock and restored to POS inventory at ${formatCurrency(priceNum, settings.currencySymbol)}.`
+        message: `${activeLog.logNumber} reclassified as B-Stock and restored to POS inventory at ${formatCurrency(priceNum, settings.currencySymbol)}.${splitNote}`
       });
 
       const freshProducts = StorageService.getProducts();
@@ -400,6 +427,48 @@ export const DamageQuarantineManager: React.FC<DamageQuarantineManagerProps> = (
       setActiveDispositionMode(null);
     } catch (err: any) {
       setStatusFeedback({ type: 'error', message: err.message || 'Error reclassifying item.' });
+    }
+  };
+
+  // Phase 3B: Complete / Resolve Pending Vendor RMA
+  const handleResolvePendingRma = () => {
+    if (!activeLog) return;
+
+    const creditVal = rmaCreditAmount ? parseFloat(rmaCreditAmount) : undefined;
+    if (rmaResolutionOutcome === 'vendor_credit_refund' && (creditVal === undefined || isNaN(creditVal) || creditVal < 0)) {
+      setStatusFeedback({ type: 'error', message: 'Please enter a valid vendor credit/refund amount (0 or greater).' });
+      return;
+    }
+
+    try {
+      const result = resolvePendingRma({
+        logId: activeLog.id,
+        outcome: rmaResolutionOutcome,
+        replacementImei: rmaReplacementImei.trim() || undefined,
+        replacementImei2: rmaReplacementImei2.trim() || undefined,
+        creditAmount: rmaResolutionOutcome === 'vendor_credit_refund' ? creditVal : undefined,
+        resolutionNotes: rmaResolutionNotes.trim() || undefined,
+        resolvedBy: currentStaffUser?.name || settings.currentStaffName || 'Store Manager',
+      });
+
+      if (!result.success) {
+        setStatusFeedback({ type: 'error', message: result.error || 'Failed to resolve Pending RMA.' });
+        return;
+      }
+
+      const outcomeMsg =
+        rmaResolutionOutcome === 'vendor_replaced_repaired'
+          ? `RMA ${activeLog.logNumber} resolved: replacement/repaired unit restored to sellable branch stock.`
+          : rmaResolutionOutcome === 'vendor_credit_refund'
+          ? `RMA ${activeLog.logNumber} closed: vendor credit/refund of ${formatCurrency(creditVal || 0, settings.currencySymbol)} recorded.`
+          : `RMA ${activeLog.logNumber} returned to Quarantine (warranty rejected). You can now select Write-Off or B-Stock.`;
+
+      setStatusFeedback({ type: 'success', message: outcomeMsg });
+      const freshProducts = StorageService.getProducts();
+      onProductsUpdated?.(freshProducts);
+      refreshLogs();
+    } catch (err: any) {
+      setStatusFeedback({ type: 'error', message: err.message || 'Error resolving Pending RMA.' });
     }
   };
 
@@ -856,6 +925,8 @@ export const DamageQuarantineManager: React.FC<DamageQuarantineManagerProps> = (
                           ? 'bg-blue-100 text-blue-800 border-blue-200'
                           : log.status === 'Written-Off'
                           ? 'bg-rose-100 text-rose-800 border-rose-200'
+                          : log.status === 'RMA Resolved'
+                          ? 'bg-teal-100 text-teal-800 border-teal-200'
                           : 'bg-emerald-100 text-emerald-800 border-emerald-200'
                       }`}>
                         {log.status}
@@ -882,7 +953,7 @@ export const DamageQuarantineManager: React.FC<DamageQuarantineManagerProps> = (
                           IMEI: {formatImei(log.serialOrImei)}
                         </span>
                       ) : (
-                        <span className="text-slate-400">General Stock (Qty: 1)</span>
+                        <span className="text-slate-400">General Stock (Qty: {log.quarantinedQuantity || 1})</span>
                       )}
                       {log.brand && (
                         <span className="text-slate-400">• {log.brand}</span>
@@ -941,6 +1012,8 @@ export const DamageQuarantineManager: React.FC<DamageQuarantineManagerProps> = (
                           ? 'bg-blue-500/20 text-blue-300 border-blue-500/30'
                           : activeLog.status === 'Written-Off'
                           ? 'bg-rose-500/20 text-rose-300 border-rose-500/30'
+                          : activeLog.status === 'RMA Resolved'
+                          ? 'bg-teal-500/20 text-teal-300 border-teal-500/30'
                           : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30'
                       }`}>
                         {activeLog.status}
@@ -1100,8 +1173,9 @@ export const DamageQuarantineManager: React.FC<DamageQuarantineManagerProps> = (
                     </label>
                     <select
                       value={damageReason}
+                      disabled={isTerminalLog}
                       onChange={(e) => setDamageReason(e.target.value as DamageReason)}
-                      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium text-slate-800 focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 cursor-pointer"
+                      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium text-slate-800 focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                     >
                       <option value="Out-of-box failure">Out-of-box failure</option>
                       <option value="Screen cracked / Display defect">Screen cracked / Display defect</option>
@@ -1111,6 +1185,9 @@ export const DamageQuarantineManager: React.FC<DamageQuarantineManagerProps> = (
                       <option value="Cosmetic blemish / Scratches">Cosmetic blemish / Scratches</option>
                       <option value="Battery defect / Swelling">Battery defect / Swelling</option>
                       <option value="Motherboard / Power failure">Motherboard / Power failure</option>
+                      <option value="Dropped in store">Dropped in store</option>
+                      <option value="Water damage">Water damage</option>
+                      <option value="Customer return">Customer return</option>
                       <option value="Other">Other Uncategorized Defect</option>
                     </select>
                   </div>
@@ -1126,17 +1203,20 @@ export const DamageQuarantineManager: React.FC<DamageQuarantineManagerProps> = (
                         ref={fileInputRef}
                         type="file"
                         accept="image/*"
+                        disabled={isTerminalLog}
                         onChange={handlePhotoUpload}
                         className="hidden"
                       />
-                      <button
-                        type="button"
-                        onClick={() => fileInputRef.current?.click()}
-                        className="text-xs font-bold text-indigo-600 hover:text-indigo-800 flex items-center gap-1 cursor-pointer"
-                      >
-                        <Upload className="w-3.5 h-3.5" />
-                        <span>{photoProof ? 'Replace Photo' : 'Attach Photo Proof'}</span>
-                      </button>
+                      {!isTerminalLog && (
+                        <button
+                          type="button"
+                          onClick={() => fileInputRef.current?.click()}
+                          className="text-xs font-bold text-indigo-600 hover:text-indigo-800 flex items-center gap-1 cursor-pointer"
+                        >
+                          <Upload className="w-3.5 h-3.5" />
+                          <span>{photoProof ? 'Replace Photo' : 'Attach Photo Proof'}</span>
+                        </button>
+                      )}
                     </div>
 
                     {photoProof ? (
@@ -1156,24 +1236,30 @@ export const DamageQuarantineManager: React.FC<DamageQuarantineManagerProps> = (
                           >
                             <Eye className="w-3.5 h-3.5" />
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => setPhotoProof('')}
-                            className="p-1.5 rounded-lg bg-rose-600 text-white hover:bg-rose-700 transition-colors"
-                            title="Remove photo"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          {!isTerminalLog && (
+                            <button
+                              type="button"
+                              onClick={() => setPhotoProof('')}
+                              className="p-1.5 rounded-lg bg-rose-600 text-white hover:bg-rose-700 transition-colors"
+                              title="Remove photo"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </div>
                       </div>
                     ) : (
                       <div 
-                        onClick={() => fileInputRef.current?.click()}
-                        className="border-2 border-dashed border-slate-200 hover:border-indigo-300 rounded-xl p-4 text-center cursor-pointer transition-colors bg-slate-50 hover:bg-indigo-50/20"
+                        onClick={() => !isTerminalLog && fileInputRef.current?.click()}
+                        className={`border-2 border-dashed border-slate-200 rounded-xl p-4 text-center transition-colors bg-slate-50 ${
+                          isTerminalLog ? 'opacity-60 cursor-not-allowed' : 'hover:border-indigo-300 cursor-pointer hover:bg-indigo-50/20'
+                        }`}
                       >
                         <Camera className="w-6 h-6 text-slate-400 mx-auto mb-1" />
-                        <span className="text-xs text-slate-600 font-medium block">Upload or take photo proof of hardware defect</span>
-                        <span className="text-[10px] text-slate-400">Supports JPG, PNG up to 4MB</span>
+                        <span className="text-xs text-slate-600 font-medium block">
+                          {isTerminalLog ? 'No photo proof attached' : 'Upload or take photo proof of hardware defect'}
+                        </span>
+                        {!isTerminalLog && <span className="text-[10px] text-slate-400">Supports JPG, PNG up to 4MB</span>}
                       </div>
                     )}
                   </div>
@@ -1186,9 +1272,10 @@ export const DamageQuarantineManager: React.FC<DamageQuarantineManagerProps> = (
                     <textarea
                       rows={2}
                       value={assessmentNotes}
+                      disabled={isTerminalLog}
                       onChange={(e) => setAssessmentNotes(e.target.value)}
                       placeholder="Describe technician inspection findings, component status, and recommendation..."
-                      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-all"
+                      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-all disabled:opacity-60 disabled:cursor-not-allowed"
                     />
                   </div>
 
@@ -1196,14 +1283,21 @@ export const DamageQuarantineManager: React.FC<DamageQuarantineManagerProps> = (
                     <span className="text-[11px] text-slate-400">
                       Assessor: <strong className="text-slate-700">{assessedBy}</strong>
                     </span>
-                    <button
-                      type="button"
-                      onClick={handleSaveAssessment}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl shadow-xs transition-colors cursor-pointer"
-                    >
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      <span>Save Technical Assessment</span>
-                    </button>
+                    {isTerminalLog ? (
+                      <span className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 text-slate-500 font-bold text-xs rounded-xl border border-slate-200">
+                        <Lock className="w-3.5 h-3.5" />
+                        <span>Assessment Locked ({activeLog.status})</span>
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={handleSaveAssessment}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl shadow-xs transition-colors cursor-pointer"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        <span>Save Technical Assessment</span>
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -1215,50 +1309,252 @@ export const DamageQuarantineManager: React.FC<DamageQuarantineManagerProps> = (
                       Phase 3: Manager Final Disposition
                     </span>
                     {activeLog.dispositionAction && (
-                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                        Resolved: {(activeLog.dispositionAction || '').toUpperCase()}
+                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                        activeLog.status === 'Pending RMA'
+                          ? 'bg-blue-50 text-blue-700 border-blue-200'
+                          : activeLog.status === 'Written-Off'
+                          ? 'bg-rose-50 text-rose-700 border-rose-200'
+                          : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                      }`}>
+                        {activeLog.status === 'Pending RMA'
+                          ? 'Awaiting Vendor RMA Closure'
+                          : `Finalized: ${(activeLog.dispositionAction || '').toUpperCase()}`}
                       </span>
                     )}
                   </div>
 
-                  {activeLog.dispositionAction ? (
-                    <div className="p-4 rounded-xl bg-emerald-50/70 border border-emerald-200 text-xs space-y-2">
-                      <div className="flex items-center gap-2 font-bold text-emerald-900">
-                        <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                        <span>Resolution Executed on {activeLog.dispositionDate ? new Date(activeLog.dispositionDate).toLocaleDateString() : 'N/A'}</span>
-                      </div>
-                      <div className="text-slate-700 space-y-1 pt-1">
-                        {activeLog.dispositionAction === 'rma' && (
-                          <>
-                            <p><strong>Vendor / Supplier:</strong> {activeLog.rmaVendorName}</p>
-                            {activeLog.rmaTrackingNumber && <p><strong>RMA Tracking #:</strong> {activeLog.rmaTrackingNumber}</p>}
-                            {activeLog.rmaNotes && <p><strong>RMA Notes:</strong> {activeLog.rmaNotes}</p>}
-                          </>
+                  {activeLog.dispositionAction && activeLog.status !== 'Quarantined' ? (
+                    <div className="space-y-4">
+                      <div className={`p-4 rounded-xl border text-xs space-y-2 ${
+                        activeLog.status === 'Pending RMA'
+                          ? 'bg-blue-50/70 border-blue-200'
+                          : activeLog.status === 'Written-Off'
+                          ? 'bg-rose-50/70 border-rose-200'
+                          : 'bg-emerald-50/70 border-emerald-200'
+                      }`}>
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 font-bold text-slate-900">
+                            {isTerminalLog ? (
+                              <Lock className="w-4 h-4 text-emerald-700" />
+                            ) : (
+                              <Truck className="w-4 h-4 text-blue-600" />
+                            )}
+                            <span>
+                              {activeLog.status === 'Pending RMA'
+                                ? `Dispatched for Vendor RMA on ${activeLog.dispositionDate ? new Date(activeLog.dispositionDate).toLocaleDateString() : 'N/A'}`
+                                : `Resolution Finalized on ${activeLog.dispositionDate ? new Date(activeLog.dispositionDate).toLocaleDateString() : 'N/A'}`}
+                            </span>
+                          </div>
+                          {isTerminalLog && (
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white/80 text-slate-600 border border-slate-200">
+                              Audit Locked
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-slate-700 space-y-1 pt-1">
+                          {activeLog.dispositionAction === 'rma' && (
+                            <>
+                              <p><strong>Vendor / Supplier:</strong> {activeLog.rmaVendorName}</p>
+                              {activeLog.rmaTrackingNumber && <p><strong>RMA Tracking #:</strong> {activeLog.rmaTrackingNumber}</p>}
+                              {activeLog.rmaNotes && <p><strong>RMA Notes:</strong> {activeLog.rmaNotes}</p>}
+                              {activeLog.status === 'RMA Resolved' && (
+                                <div className="mt-2 pt-2 border-t border-emerald-200/80 space-y-1">
+                                  <p className="font-bold text-teal-900">
+                                    RMA Outcome:{' '}
+                                    {activeLog.rmaResolution === 'vendor_replaced_repaired'
+                                      ? 'Vendor Replaced / Repaired & Restored to Stock'
+                                      : activeLog.rmaResolution === 'vendor_credit_refund'
+                                      ? 'Vendor Credit Note / Cash Refund Received'
+                                      : 'Resolved'}
+                                  </p>
+                                  {activeLog.rmaReplacementImei && (
+                                    <p><strong>Replacement IMEI:</strong> <span className="font-mono">{formatImei(activeLog.rmaReplacementImei)}</span></p>
+                                  )}
+                                  {activeLog.rmaCreditAmount !== undefined && (
+                                    <p><strong>Vendor Credit / Refund:</strong> {formatCurrency(activeLog.rmaCreditAmount, settings.currencySymbol)}</p>
+                                  )}
+                                  {activeLog.rmaResolutionNotes && (
+                                    <p><strong>Closure Notes:</strong> {activeLog.rmaResolutionNotes}</p>
+                                  )}
+                                  {activeLog.rmaResolvedBy && (
+                                    <p className="text-[11px] text-slate-500">
+                                      Closed by {activeLog.rmaResolvedBy} on {activeLog.rmaResolvedAt ? new Date(activeLog.rmaResolvedAt).toLocaleString() : 'N/A'}
+                                    </p>
+                                  )}
+                                </div>
+                              )}
+                            </>
+                          )}
+                          {activeLog.dispositionAction === 'write_off' && (
+                            <>
+                              <p><strong>Scrap Reason:</strong> {activeLog.scrapReason || 'Hardware loss written off'}</p>
+                              <p><strong>Financial Loss Recognized:</strong> {formatCurrency(activeLog.lossRecordedAmount || activeLog.costImpact, settings.currencySymbol)}</p>
+                              {activeLog.expenseVoucherNumber && <p><strong>Expense Voucher:</strong> <span className="font-mono">{activeLog.expenseVoucherNumber}</span></p>}
+                            </>
+                          )}
+                          {activeLog.dispositionAction === 'b_stock' && (
+                            <>
+                              <p><strong>Discounted Resale Price:</strong> {formatCurrency(activeLog.bStockDiscountedPrice || 0, settings.currencySymbol)}</p>
+                              <p><strong>Condition Grade:</strong> {activeLog.bStockCondition || 'Open-Box'}</p>
+                              {activeLog.bStockProductId && activeLog.bStockProductId !== activeLog.productId && (
+                                <p className="text-emerald-800 font-semibold">
+                                  Split into dedicated B-Stock SKU so remaining brand-new stock kept original pricing.
+                                </p>
+                              )}
+                            </>
+                          )}
+                          <p className="text-[11px] text-slate-500">Authorized by: {activeLog.dispositionBy || 'Manager'}</p>
+                        </div>
+
+                        {isTerminalLog && (
+                          <div className="pt-2 border-t border-black/5 text-[11px] text-slate-500 flex items-center gap-1.5">
+                            <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                            <span>Disposition is permanently locked to prevent duplicate expenses or double stock restoration.</span>
+                          </div>
                         )}
-                        {activeLog.dispositionAction === 'write_off' && (
-                          <>
-                            <p><strong>Scrap Reason:</strong> {activeLog.scrapReason || 'Hardware loss written off'}</p>
-                            <p><strong>Financial Loss Recognized:</strong> {formatCurrency(activeLog.costImpact, settings.currencySymbol)}</p>
-                          </>
-                        )}
-                        {activeLog.dispositionAction === 'b_stock' && (
-                          <>
-                            <p><strong>Discounted Resale Price:</strong> {formatCurrency(activeLog.bStockDiscountedPrice || 0, settings.currencySymbol)}</p>
-                            <p><strong>Condition Grade:</strong> {activeLog.bStockCondition || 'Open-Box'}</p>
-                          </>
-                        )}
-                        <p className="text-[11px] text-slate-500">Authorized by: {activeLog.dispositionBy || 'Manager'}</p>
                       </div>
 
-                      <div className="pt-2">
-                        <button
-                          type="button"
-                          onClick={() => setActiveDispositionMode('rma')}
-                          className="text-xs font-bold text-indigo-600 hover:text-indigo-800 underline cursor-pointer"
-                        >
-                          Modify or Re-evaluate Disposition Paths
-                        </button>
-                      </div>
+                      {/* Phase 3B: Resolve Pending Vendor RMA Panel */}
+                      {activeLog.status === 'Pending RMA' && (
+                        <div className="p-4 rounded-xl bg-slate-50 border border-blue-200 space-y-3">
+                          <div className="flex items-center justify-between">
+                            <h4 className="text-xs font-black text-blue-950 flex items-center gap-1.5">
+                              <CheckCircle2 className="w-4 h-4 text-blue-600" />
+                              <span>Close / Resolve Pending Vendor RMA</span>
+                            </h4>
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-blue-100 text-blue-800">
+                              Supplier Return Closure
+                            </span>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setRmaResolutionOutcome('vendor_replaced_repaired')}
+                              className={`p-2.5 rounded-xl border text-left text-[11px] transition-all cursor-pointer ${
+                                rmaResolutionOutcome === 'vendor_replaced_repaired'
+                                  ? 'bg-emerald-50 border-emerald-400 ring-2 ring-emerald-400/20 text-emerald-950 font-bold'
+                                  : 'bg-white border-slate-200 text-slate-700 hover:border-emerald-300'
+                              }`}
+                            >
+                              <div className="font-bold">1. Replaced / Repaired</div>
+                              <div className="text-[10px] text-slate-500 mt-0.5">Return unit to sellable branch stock</div>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => setRmaResolutionOutcome('vendor_credit_refund')}
+                              className={`p-2.5 rounded-xl border text-left text-[11px] transition-all cursor-pointer ${
+                                rmaResolutionOutcome === 'vendor_credit_refund'
+                                  ? 'bg-teal-50 border-teal-400 ring-2 ring-teal-400/20 text-teal-950 font-bold'
+                                  : 'bg-white border-slate-200 text-slate-700 hover:border-teal-300'
+                              }`}
+                            >
+                              <div className="font-bold">2. Vendor Credit / Refund</div>
+                              <div className="text-[10px] text-slate-500 mt-0.5">Close RMA & clear quarantine stock</div>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => setRmaResolutionOutcome('warranty_rejected')}
+                              className={`p-2.5 rounded-xl border text-left text-[11px] transition-all cursor-pointer ${
+                                rmaResolutionOutcome === 'warranty_rejected'
+                                  ? 'bg-amber-50 border-amber-400 ring-2 ring-amber-400/20 text-amber-950 font-bold'
+                                  : 'bg-white border-slate-200 text-slate-700 hover:border-amber-300'
+                              }`}
+                            >
+                              <div className="font-bold">3. Warranty Rejected</div>
+                              <div className="text-[10px] text-slate-500 mt-0.5">Return to Quarantine for Scrap/B-Stock</div>
+                            </button>
+                          </div>
+
+                          {rmaResolutionOutcome === 'vendor_replaced_repaired' && activeLog.serialOrImei && (
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                              <div>
+                                <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                                  New Replacement IMEI 1 (Optional — leave blank if same device repaired)
+                                </label>
+                                <input
+                                  type="text"
+                                  value={rmaReplacementImei}
+                                  onChange={(e) => setRmaReplacementImei(e.target.value)}
+                                  placeholder={`Original: ${activeLog.serialOrImei}`}
+                                  className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-mono"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                                  New Replacement IMEI 2 (Optional)
+                                </label>
+                                <input
+                                  type="text"
+                                  value={rmaReplacementImei2}
+                                  onChange={(e) => setRmaReplacementImei2(e.target.value)}
+                                  placeholder="Optional dual-SIM IMEI 2"
+                                  className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-mono"
+                                />
+                              </div>
+                            </div>
+                          )}
+
+                          {rmaResolutionOutcome === 'vendor_credit_refund' && (
+                            <div>
+                              <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                                Vendor Credit Note / Refund Received ({settings.currencySymbol})
+                              </label>
+                              <input
+                                type="number"
+                                min="0"
+                                value={rmaCreditAmount}
+                                onChange={(e) => setRmaCreditAmount(e.target.value)}
+                                className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-bold text-teal-800"
+                              />
+                            </div>
+                          )}
+
+                          <div>
+                            <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                              Vendor RMA Resolution Notes
+                            </label>
+                            <input
+                              type="text"
+                              value={rmaResolutionNotes}
+                              onChange={(e) => setRmaResolutionNotes(e.target.value)}
+                              placeholder={
+                                rmaResolutionOutcome === 'vendor_replaced_repaired'
+                                  ? 'e.g. Supplier replaced motherboard / sent brand new replacement unit'
+                                  : rmaResolutionOutcome === 'vendor_credit_refund'
+                                  ? 'e.g. Credit Note #CN-4412 applied to supplier balance'
+                                  : 'e.g. Vendor rejected claim due to liquid indicator triggered'
+                              }
+                              className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs"
+                            />
+                          </div>
+
+                          <div className="flex justify-end pt-1">
+                            <button
+                              type="button"
+                              onClick={handleResolvePendingRma}
+                              className={`px-4 py-2 text-white font-bold text-xs rounded-xl shadow-xs cursor-pointer flex items-center gap-1.5 ${
+                                rmaResolutionOutcome === 'vendor_replaced_repaired'
+                                  ? 'bg-emerald-600 hover:bg-emerald-700'
+                                  : rmaResolutionOutcome === 'vendor_credit_refund'
+                                  ? 'bg-teal-600 hover:bg-teal-700'
+                                  : 'bg-amber-600 hover:bg-amber-700'
+                              }`}
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <span>
+                                {rmaResolutionOutcome === 'vendor_replaced_repaired'
+                                  ? 'Confirm Return & Restore to Stock'
+                                  : rmaResolutionOutcome === 'vendor_credit_refund'
+                                  ? 'Confirm Vendor Credit & Close RMA'
+                                  : 'Re-Open in Quarantine'}
+                              </span>
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   ) : (
                     <div className="space-y-4">

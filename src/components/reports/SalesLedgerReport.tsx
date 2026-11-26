@@ -29,7 +29,13 @@ import {
   Bar 
 } from 'recharts';
 import { Sale, ShopSettings } from '../../types';
-import { exportToCsv, resolveSaleItemUnitCost } from '../../utils/reportUtils';
+import {
+  exportToCsv,
+  resolveSaleItemUnitCost,
+  isRevenueBearingSale,
+  getSaleNetRevenue,
+  getSaleItemActiveQuantity,
+} from '../../utils/reportUtils';
 import { exportReportToPdf } from '../../utils/pdfExportUtils';
 import { formatCurrency, formatDateTime, getPaymentMethodInfo, formatSalePaymentBreakdown } from '../../utils/formatters';
 import { ColumnVisibilityFilter, ColumnDefinition } from '../common/ColumnVisibilityFilter';
@@ -159,15 +165,21 @@ export const SalesLedgerReport: React.FC<SalesLedgerReportProps> = ({
     let refundedCount = 0;
 
     sales.forEach((s) => {
-      if (s.status === 'completed') {
+      if (isRevenueBearingSale(s)) {
+        const saleNet = getSaleNetRevenue(s);
         completedCount++;
         grossSubtotal += s.subtotal;
         totalDiscount += s.discountTotal;
         totalTax += s.taxTotal;
-        grandTotalCompleted += s.grandTotal;
+        grandTotalCompleted += saleNet;
+        if (s.status === 'partially_refunded') {
+          totalRefundedAmount += s.totalRefundedAmount || 0;
+        }
         
         s.items.forEach(item => {
-          totalCostOfGoods += resolveSaleItemUnitCost(item) * item.quantity;
+          const activeQty = getSaleItemActiveQuantity(item);
+          if (activeQty <= 0) return;
+          totalCostOfGoods += resolveSaleItemUnitCost(item) * activeQty;
         });
       } else if (s.status === 'refunded') {
         refundedCount++;
@@ -203,16 +215,20 @@ export const SalesLedgerReport: React.FC<SalesLedgerReportProps> = ({
     const sorted = [...sales].sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
     
     sorted.forEach((sale) => {
-      if (sale.status === 'completed') {
+      if (isRevenueBearingSale(sale)) {
+        const saleNet = getSaleNetRevenue(sale);
         const d = new Date(sale.date);
         const dayKey = d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
         const existing = dateMap.get(dayKey) || { date: dayKey, revenue: 0, profit: 0, orders: 0 };
         
         let saleCost = 0;
-        sale.items.forEach(i => saleCost += resolveSaleItemUnitCost(i) * i.quantity);
+        sale.items.forEach(i => {
+          const activeQty = getSaleItemActiveQuantity(i);
+          if (activeQty > 0) saleCost += resolveSaleItemUnitCost(i) * activeQty;
+        });
 
-        existing.revenue += sale.grandTotal;
-        existing.profit += (sale.grandTotal - saleCost);
+        existing.revenue += saleNet;
+        existing.profit += (saleNet - saleCost);
         existing.orders += 1;
         dateMap.set(dayKey, existing);
       }
@@ -225,10 +241,10 @@ export const SalesLedgerReport: React.FC<SalesLedgerReportProps> = ({
   const paymentBreakdown = useMemo(() => {
     const map = new Map<string, { count: number; total: number }>();
     sales.forEach((s) => {
-      if (s.status === 'completed') {
+      if (isRevenueBearingSale(s)) {
         const existing = map.get(s.paymentMethod) || { count: 0, total: 0 };
         existing.count += 1;
-        existing.total += s.grandTotal;
+        existing.total += getSaleNetRevenue(s);
         map.set(s.paymentMethod, existing);
       }
     });

@@ -180,7 +180,7 @@ export const CategoryProfitabilityReport: React.FC<CategoryProfitabilityReportPr
   };
 
   const handlePrint = () => {
-    window.print();
+    handleExportPdf();
   };
 
   return (
@@ -230,7 +230,7 @@ export const CategoryProfitabilityReport: React.FC<CategoryProfitabilityReportPr
               className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl transition-colors cursor-pointer"
             >
               <Printer className="w-3.5 h-3.5" />
-              Print Report
+              Download PDF
             </button>
           </div>
         </div>

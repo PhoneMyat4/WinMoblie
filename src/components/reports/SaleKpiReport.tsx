@@ -60,7 +60,14 @@ import {
 import { Sale, Product, ShopSettings, PaymentMethod } from '../../types';
 import { formatCurrency, formatDateTime, formatDate, getCategoryLabel, getPaymentMethodInfo } from '../../utils/formatters';
 import { canonicalCategory } from '../../data/categoryTaxonomy';
-import { exportToCsv, resolveSaleItemUnitCost } from '../../utils/reportUtils';
+import {
+  exportToCsv,
+  resolveSaleItemUnitCost,
+  isRevenueBearingSale,
+  getSaleNetRevenue,
+  getSaleItemActiveQuantity,
+  getSaleItemNetRevenue,
+} from '../../utils/reportUtils';
 import { exportReportToPdf } from '../../utils/pdfExportUtils';
 import { SortableHeader, useTableSort } from '../common/SortableHeader';
 
@@ -138,7 +145,7 @@ export const SaleKpiReport: React.FC<SaleKpiReportProps> = ({
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [cashierFilter, setCashierFilter] = useState<string>('all');
   const [paymentFilter, setPaymentFilter] = useState<string>('all');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'completed' | 'refunded'>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'completed' | 'partially_refunded' | 'refunded'>('all');
   const [salesTarget, setSalesTarget] = useState<number>(() => {
     try {
       const saved = localStorage.getItem('monthly_sales_target_amount');
@@ -440,20 +447,28 @@ export const SaleKpiReport: React.FC<SaleKpiReportProps> = ({
     const productCostMap = new Map(catalogProducts.map(p => [p.id, p.costPrice || 0]));
 
     sales.forEach(sale => {
-      const isCompleted = sale.status === 'completed';
+      const isCompleted = isRevenueBearingSale(sale);
       const isRefunded = sale.status === 'refunded';
+      const isPartiallyRefunded = sale.status === 'partially_refunded';
 
       if (isCompleted) {
+        const saleNet = getSaleNetRevenue(sale);
         completedInvoices++;
-        grossSales += sale.grandTotal;
+        grossSales += saleNet;
         totalDiscounts += sale.discountTotal || 0;
         totalBalanceDue += sale.balanceDue || 0;
         totalTax += sale.taxTotal || 0;
+        if (isPartiallyRefunded) {
+          refundedSales += sale.totalRefundedAmount || 0;
+        }
 
         // COGS & Units
         let saleCogs = 0;
+        let saleUnits = 0;
         sale.items.forEach(item => {
-          const qty = item.quantity || 1;
+          const qty = getSaleItemActiveQuantity(item);
+          if (qty <= 0) return;
+          saleUnits += qty;
           totalUnitsSold += qty;
           const unitCost = resolveSaleItemUnitCost(item, productCostMap.get(item.productId) ?? 0);
           const lineCost = unitCost * qty;
@@ -464,13 +479,13 @@ export const SaleKpiReport: React.FC<SaleKpiReportProps> = ({
           if (!categoryMap[cat]) {
             categoryMap[cat] = { category: cat, revenue: 0, units: 0, cogs: 0 };
           }
-          categoryMap[cat].revenue += item.finalPrice || (item.unitPrice * qty);
+          categoryMap[cat].revenue += getSaleItemNetRevenue(item);
           categoryMap[cat].units += qty;
           categoryMap[cat].cogs += lineCost;
         });
 
         totalCostOfGoods += saleCogs;
-        const saleProfit = sale.grandTotal - saleCogs;
+        const saleProfit = saleNet - saleCogs;
 
         // Staff stats
         const staff = sale.soldBy || 'Admin';
@@ -485,9 +500,9 @@ export const SaleKpiReport: React.FC<SaleKpiReportProps> = ({
             discounts: 0,
           };
         }
-        staffMap[staff].revenue += sale.grandTotal;
+        staffMap[staff].revenue += saleNet;
         staffMap[staff].invoices += 1;
-        staffMap[staff].units += sale.items.reduce((s, i) => s + i.quantity, 0);
+        staffMap[staff].units += saleUnits;
         staffMap[staff].cogs += saleCogs;
         staffMap[staff].profit += saleProfit;
         staffMap[staff].discounts += sale.discountTotal || 0;
@@ -498,7 +513,7 @@ export const SaleKpiReport: React.FC<SaleKpiReportProps> = ({
           paymentMap[payMethod] = { method: payMethod, count: 0, total: 0 };
         }
         paymentMap[payMethod].count += 1;
-        paymentMap[payMethod].total += sale.grandTotal;
+        paymentMap[payMethod].total += saleNet;
 
         // Date breakdown
         const dateKey = sale.date.slice(0, 10);
@@ -513,43 +528,43 @@ export const SaleKpiReport: React.FC<SaleKpiReportProps> = ({
             units: 0,
           };
         }
-        dailyMap[dateKey].revenue += sale.grandTotal;
+        dailyMap[dateKey].revenue += saleNet;
         dailyMap[dateKey].profit += saleProfit;
         dailyMap[dateKey].cogs += saleCogs;
         dailyMap[dateKey].invoices += 1;
-        dailyMap[dateKey].units += sale.items.reduce((s, i) => s + i.quantity, 0);
+        dailyMap[dateKey].units += saleUnits;
 
         // Hourly heat
         const saleDateObj = new Date(sale.date);
         const saleHour = saleDateObj.getHours();
         if (hourlyMap[saleHour]) {
-          hourlyMap[saleHour].revenue += sale.grandTotal;
+          hourlyMap[saleHour].revenue += saleNet;
           hourlyMap[saleHour].count += 1;
         }
 
         // Day of week
         const dow = saleDateObj.getDay();
         if (dowMap[dow]) {
-          dowMap[dow].revenue += sale.grandTotal;
+          dowMap[dow].revenue += saleNet;
           dowMap[dow].invoices += 1;
         }
 
         // Ticket bracket
-        if (sale.grandTotal < 50000) {
+        if (saleNet < 50000) {
           ticketBrackets.under50k.count++;
-          ticketBrackets.under50k.revenue += sale.grandTotal;
-        } else if (sale.grandTotal < 200000) {
+          ticketBrackets.under50k.revenue += saleNet;
+        } else if (saleNet < 200000) {
           ticketBrackets.under200k.count++;
-          ticketBrackets.under200k.revenue += sale.grandTotal;
-        } else if (sale.grandTotal < 500000) {
+          ticketBrackets.under200k.revenue += saleNet;
+        } else if (saleNet < 500000) {
           ticketBrackets.under500k.count++;
-          ticketBrackets.under500k.revenue += sale.grandTotal;
-        } else if (sale.grandTotal < 1000000) {
+          ticketBrackets.under500k.revenue += saleNet;
+        } else if (saleNet < 1000000) {
           ticketBrackets.under1m.count++;
-          ticketBrackets.under1m.revenue += sale.grandTotal;
+          ticketBrackets.under1m.revenue += saleNet;
         } else {
           ticketBrackets.over1m.count++;
-          ticketBrackets.over1m.revenue += sale.grandTotal;
+          ticketBrackets.over1m.revenue += saleNet;
         }
 
       } else if (isRefunded) {
@@ -2666,6 +2681,7 @@ export const SaleKpiReport: React.FC<SaleKpiReportProps> = ({
             >
               <option value="all">All Status</option>
               <option value="completed">Completed Only</option>
+              <option value="partially_refunded">Partially Refunded</option>
               <option value="refunded">Refunded Only</option>
             </select>
           </div>
