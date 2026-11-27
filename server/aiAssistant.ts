@@ -1025,12 +1025,41 @@ export function executeAddInventoryItem(args: any, context: PosDataContext): { s
     condition = 'brand_new',
     supplier_name = 'Official Distributor',
     warranty_months = 12,
+    sku: requestedSku,
+    barcode: requestedBarcode,
   } = args;
 
   if (!brand || !model || !color || cost_price === undefined || selling_price === undefined) {
     return {
       success: false,
       message: 'Missing mandatory fields: brand, model, color, cost_price, selling_price, quantity, or imei_list.',
+    };
+  }
+
+  // Enforce global SKU & Barcode uniqueness across store inventory
+  const existingProductsList = context.products || [];
+  const existingSkus = new Set(
+    existingProductsList.map(p => String(p.sku || '').trim().toLowerCase()).filter(Boolean)
+  );
+  const existingBarcodes = new Set(
+    existingProductsList.map(p => String(p.barcode || '').trim().toLowerCase()).filter(Boolean)
+  );
+
+  const cleanRequestedSku = String(requestedSku || '').trim();
+  if (cleanRequestedSku && existingSkus.has(cleanRequestedSku.toLowerCase())) {
+    const owner = existingProductsList.find(p => String(p.sku || '').trim().toLowerCase() === cleanRequestedSku.toLowerCase());
+    return {
+      success: false,
+      message: `SKU conflict: SKU "${cleanRequestedSku}" is already assigned to "${owner?.name || 'another item'}". Duplicate SKUs are not allowed.`,
+    };
+  }
+
+  const cleanRequestedBarcode = String(requestedBarcode || '').trim();
+  if (cleanRequestedBarcode && existingBarcodes.has(cleanRequestedBarcode.toLowerCase())) {
+    const owner = existingProductsList.find(p => String(p.barcode || '').trim().toLowerCase() === cleanRequestedBarcode.toLowerCase());
+    return {
+      success: false,
+      message: `Barcode conflict: Barcode "${cleanRequestedBarcode}" is already assigned to "${owner?.name || 'another item'}". Duplicate Barcodes are not allowed.`,
     };
   }
 
@@ -1081,13 +1110,35 @@ export function executeAddInventoryItem(args: any, context: PosDataContext): { s
   const cleanModel = String(model).trim();
   const cleanColor = String(color).trim();
 
-  // Generate unique SKU & Barcode
+  // Generate collision-free SKU & Barcode
   const brandCode = cleanBrand.slice(0, 3).toUpperCase();
   const modelCode = cleanModel.replace(/[^a-zA-Z0-9]/g, '').slice(0, 4).toUpperCase();
   const colorCode = cleanColor.slice(0, 3).toUpperCase();
-  const randomSuffix = Math.floor(100 + Math.random() * 900);
-  const sku = `${brandCode}-${modelCode}-${colorCode}-${randomSuffix}`;
-  const barcode = `893${Math.floor(1000000000 + Math.random() * 9000000000)}`;
+
+  let sku = cleanRequestedSku;
+  if (!sku) {
+    for (let attempt = 0; attempt < 30; attempt++) {
+      const randomSuffix = Math.floor(100 + Math.random() * 900);
+      const candidate = `${brandCode}-${modelCode}-${colorCode}-${randomSuffix}`;
+      if (!existingSkus.has(candidate.toLowerCase())) {
+        sku = candidate;
+        break;
+      }
+    }
+    if (!sku) sku = `${brandCode}-${modelCode}-${timestamp.toString().slice(-5)}`;
+  }
+
+  let barcode = cleanRequestedBarcode;
+  if (!barcode) {
+    for (let attempt = 0; attempt < 30; attempt++) {
+      const candidate = `893${Math.floor(1000000000 + Math.random() * 9000000000)}`;
+      if (!existingBarcodes.has(candidate.toLowerCase())) {
+        barcode = candidate;
+        break;
+      }
+    }
+    if (!barcode) barcode = `893${timestamp.toString().slice(-10)}`;
+  }
 
   const specLabel = ram && ram !== '-' ? `${ram}/${rom}` : (rom ? `${rom}` : '');
   const productName = `${cleanBrand} ${cleanModel} ${specLabel ? `(${specLabel})` : ''} - ${cleanColor}`.replace(/\s+/g, ' ').trim();

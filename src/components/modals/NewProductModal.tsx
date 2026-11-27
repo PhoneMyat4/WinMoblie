@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
-import { Package, X, Plus, Trash2, Check, Barcode, Smartphone, Layers, Sparkles, RefreshCw, Camera, ChevronRight, Calculator, TrendingUp, Globe, ExternalLink, AlertTriangle, Gift, Calendar, Store, Zap, Facebook } from 'lucide-react';
+import { Package, X, Plus, Trash2, Check, Barcode, Smartphone, Layers, Sparkles, RefreshCw, Camera, ChevronRight, Calculator, TrendingUp, Globe, ExternalLink, AlertTriangle, Gift, Calendar, Store, Zap, Facebook, Copy, CheckCircle2, ClipboardList } from 'lucide-react';
 import { Product, ProductCategory, DeviceCondition, ShopSettings, ImeiPair } from '../../types';
 import { formatImei } from '../../utils/formatters';
 import { 
@@ -37,8 +37,22 @@ interface NewProductModalProps {
   zIndexClass?: string;
   modalTitle?: string;
   modalSubtitle?: string;
+  keepOpenOnAdd?: boolean;
   onClose: () => void;
   onSave: (product: Product) => void;
+}
+
+interface SessionAddedEntry {
+  id: string;
+  name: string;
+  specs: string;
+  sku: string;
+  barcode: string;
+  stockAdded: number;
+  costPrice: number;
+  sellingPrice: number;
+  action: 'new' | 'restocked';
+  addedAt: string;
 }
 
 const RAM_PRESETS = ['-', '4GB', '6GB', '8GB', '12GB', '14GB', '16GB', '18GB', '24GB'];
@@ -63,6 +77,7 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
   zIndexClass = 'z-50',
   modalTitle,
   modalSubtitle,
+  keepOpenOnAdd = false,
   onClose,
   onSave,
 }) => {
@@ -76,8 +91,12 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
   );
   const [subCategory, setSubCategory] = useState<string>(editingProduct?.subCategory || '');
   const [condition, setCondition] = useState<DeviceCondition>(editingProduct?.condition || 'brand_new');
-  const [sku, setSku] = useState<string>(editingProduct?.sku || `SKU-${Date.now().toString().slice(-6)}`);
-  const [barcode, setBarcode] = useState<string>(editingProduct?.barcode || `${Math.floor(100000000000 + Math.random() * 900000000000)}`);
+  const [sku, setSku] = useState<string>(
+    () => editingProduct?.sku || StorageService.generateUniqueSku(undefined, products.length > 0 ? products : undefined)
+  );
+  const [barcode, setBarcode] = useState<string>(
+    () => editingProduct?.barcode || StorageService.generateUniqueBarcode(products.length > 0 ? products : undefined)
+  );
   const [ram, setRam] = useState<string>(editingProduct?.ram || '-');
   const [rom, setRom] = useState<string>(editingProduct?.rom || editingProduct?.storage?.split('/')?.pop()?.trim() || '128GB');
   const [color, setColor] = useState<string>(editingProduct?.color || 'Black');
@@ -126,6 +145,12 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
   const [newImei1Input, setNewImei1Input] = useState<string>('');
   const [newImei2Input, setNewImei2Input] = useState<string>('');
   const [imeiError, setImeiError] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [sessionAddedItems, setSessionAddedItems] = useState<SessionAddedEntry[]>([]);
+  const [lastAddedNotice, setLastAddedNotice] = useState<string | null>(null);
+  const [copiedAddedLog, setCopiedAddedLog] = useState<boolean>(false);
+  const formScrollRef = useRef<HTMLFormElement>(null);
+  const loadedFromExistingRef = useRef<string | null>(null);
   const [isBoxScannerOpen, setIsBoxScannerOpen] = useState<boolean>(false);
   const [isFormulaCalculatorOpen, setIsFormulaCalculatorOpen] = useState<boolean>(false);
   const [autoCalcNotice, setAutoCalcNotice] = useState<string | null>(null);
@@ -602,6 +627,157 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
     return findExactVariantMatch(products, currentFormSpecs);
   }, [products, currentFormSpecs, editingProduct]);
 
+  // Live Duplicate SKU & Barcode Detection (excludes current editing item or exact restock variant)
+  const catalogProductPool = useMemo(
+    () => (products.length > 0 ? products : StorageService.getProducts()),
+    [products]
+  );
+
+  const excludeCodeOwnerId = editingProduct?.id || matchedExactVariant?.id;
+
+  const duplicateSkuProduct = useMemo(() => {
+    const dup = StorageService.findDuplicateSkuOrBarcode(sku, undefined, excludeCodeOwnerId, catalogProductPool);
+    return dup?.field === 'sku' ? dup.product : null;
+  }, [sku, excludeCodeOwnerId, catalogProductPool]);
+
+  const duplicateBarcodeProduct = useMemo(() => {
+    const dup = StorageService.findDuplicateSkuOrBarcode(undefined, barcode, excludeCodeOwnerId, catalogProductPool);
+    return dup?.field === 'barcode' ? dup.product : null;
+  }, [barcode, excludeCodeOwnerId, catalogProductPool]);
+
+  // If user clicked an existing sister variant to clone it and then modified a spec (e.g. Color/RAM/ROM)
+  // so it is now a NEW distinct variant, automatically replace the copied SKU/Barcode with fresh unique codes
+  useEffect(() => {
+    if (editingProduct || matchedExactVariant || !loadedFromExistingRef.current) return;
+    const sourceProd = catalogProductPool.find(p => p.id === loadedFromExistingRef.current);
+    if (!sourceProd) return;
+    const sameSkuAsSource = sku.trim() && sourceProd.sku && sku.trim().toLowerCase() === sourceProd.sku.trim().toLowerCase();
+    const sameBarcodeAsSource = barcode.trim() && sourceProd.barcode && barcode.trim().toLowerCase() === sourceProd.barcode.trim().toLowerCase();
+    if (sameSkuAsSource) {
+      setSku(
+        StorageService.generateUniqueSku(
+          generateVariantSku(brand, name, ram, rom, color),
+          catalogProductPool
+        )
+      );
+    }
+    if (sameBarcodeAsSource) {
+      setBarcode(StorageService.generateUniqueBarcode(catalogProductPool));
+    }
+    if (sameSkuAsSource || sameBarcodeAsSource) {
+      loadedFromExistingRef.current = null;
+    }
+  }, [editingProduct, matchedExactVariant, catalogProductPool, sku, barcode, brand, name, ram, rom, color]);
+
+  const showSessionLogPanel = Boolean(keepOpenOnAdd && !editingProduct);
+
+  const sessionTotalUnits = useMemo(
+    () => sessionAddedItems.reduce((sum, item) => sum + (item.stockAdded || 0), 0),
+    [sessionAddedItems]
+  );
+
+  const addedItemsTextBoxValue = useMemo(() => {
+    if (sessionAddedItems.length === 0) return '';
+    const currency = settings.currencySymbol || 'Ks';
+    return sessionAddedItems
+      .map((item, index) => {
+        const tag = item.action === 'restocked' ? ' [RESTOCKED]' : '';
+        const specLine = item.specs ? ` (${item.specs})` : '';
+        return [
+          `${index + 1}. ${item.name}${specLine}${tag}`,
+          `   Qty: +${item.stockAdded} | Cost: ${item.costPrice.toLocaleString()} ${currency} | Sell: ${item.sellingPrice.toLocaleString()} ${currency}`,
+          `   SKU: ${item.sku || '-'} | Barcode: ${item.barcode || '-'}`,
+        ].join('\n');
+      })
+      .join('\n------------------------------------\n');
+  }, [sessionAddedItems, settings.currencySymbol]);
+
+  const handleCopyAddedItemsLog = () => {
+    if (!addedItemsTextBoxValue) return;
+    navigator.clipboard?.writeText(addedItemsTextBoxValue).catch(() => {});
+    setCopiedAddedLog(true);
+    setTimeout(() => setCopiedAddedLog(false), 2000);
+  };
+
+  const prepareFormForNextItem = (savedProduct: Product, stockAdded: number, action: 'new' | 'restocked') => {
+    const specsParts: string[] = [];
+    if (savedProduct.ram && savedProduct.ram !== '-') specsParts.push(savedProduct.ram);
+    if (savedProduct.rom) specsParts.push(savedProduct.rom);
+    if (savedProduct.color) specsParts.push(savedProduct.color);
+    if (savedProduct.childCategory || savedProduct.variant) {
+      specsParts.push(savedProduct.childCategory || savedProduct.variant || '');
+    }
+
+    const entry: SessionAddedEntry = {
+      id: `${savedProduct.id}-${Date.now()}`,
+      name: savedProduct.name,
+      specs: specsParts.filter(Boolean).join(' • '),
+      sku: savedProduct.sku || '',
+      barcode: savedProduct.barcode || '',
+      stockAdded,
+      costPrice: Number(savedProduct.costPrice) || 0,
+      sellingPrice: Number(savedProduct.sellingPrice) || 0,
+      action,
+      addedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+    };
+
+    setSessionAddedItems(prev => [...prev, entry]);
+    setLastAddedNotice(
+      `Saved "${savedProduct.name}" (+${stockAdded} unit${stockAdded === 1 ? '' : 's'}) — ready for next item.`
+    );
+
+    const nextPool = [...catalogProductPool, savedProduct];
+    loadedFromExistingRef.current = null;
+    setName('');
+    setModel('');
+    setChildCategory('');
+    setCostPrice(0);
+    setSellingPrice(0);
+    setStock(1);
+    setImeiPairs([]);
+    setNewImei1Input('');
+    setNewImei2Input('');
+    setDescription('');
+    setImageUrl(undefined);
+    setIsGiftItem(false);
+    setFocType('supplier_bonus');
+    setBatteryHealth(100);
+    setFormError(null);
+    setImeiError(null);
+    setSku(StorageService.generateUniqueSku(undefined, nextPool));
+    setBarcode(StorageService.generateUniqueBarcode(nextPool));
+
+    requestAnimationFrame(() => {
+      formScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+    });
+  };
+
+  // Reset all item-specific fields (pricing, stock, SKU, barcode, specs, IMEIs, photo, description)
+  const resetItemDetails = (pool: Product[] = catalogProductPool) => {
+    loadedFromExistingRef.current = null;
+    setCostPrice(0);
+    setSellingPrice(0);
+    setStock(1);
+    setMinStockAlert(0);
+    setWarrantyMonths(12);
+    setDescription('');
+    setImageUrl(undefined);
+    setIsGiftItem(false);
+    setFocType('supplier_bonus');
+    setImeiPairs([]);
+    setNewImei1Input('');
+    setNewImei2Input('');
+    setBatteryHealth(100);
+    setRam('-');
+    setRom('128GB');
+    setColor('Black');
+    setCondition('brand_new');
+    setFormError(null);
+    setImeiError(null);
+    setSku(StorageService.generateUniqueSku(undefined, pool));
+    setBarcode(StorageService.generateUniqueBarcode(pool));
+  };
+
   // Other Sister Variants sharing the same model title/brand
   const sisterVariants = useMemo(() => {
     const cleanModel = extractCleanModelName(model || name, brand);
@@ -623,6 +799,9 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
     setModel('');
     setName('');
     setColor('');
+    if (!editingProduct) {
+      resetItemDetails();
+    }
   };
 
   // Subcategory Change Handler (create-able and search-able text box)
@@ -634,6 +813,9 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
       setBrand('');
       setModel('');
       setName('');
+      if (!editingProduct && (!newSub.trim() || loadedFromExistingRef.current || matchedExactVariant)) {
+        resetItemDetails();
+      }
     }
   };
 
@@ -645,6 +827,9 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
       setBrand('');
       setModel('');
       setName('');
+      if (!editingProduct && (!newChild.trim() || loadedFromExistingRef.current || matchedExactVariant)) {
+        resetItemDetails();
+      }
     }
   };
 
@@ -655,6 +840,9 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
     if (newBrand !== prevBrand || !newBrand.trim()) {
       setModel('');
       setName('');
+      if (!editingProduct && (!newBrand.trim() || loadedFromExistingRef.current || matchedExactVariant)) {
+        resetItemDetails();
+      }
     } else {
       if (newBrand.trim() && name.trim()) {
         const cleaned = extractCleanModelName(name, newBrand);
@@ -697,6 +885,7 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
     if (editingProduct) return;
 
     if (!trimmed) {
+      resetItemDetails();
       return;
     }
 
@@ -738,6 +927,7 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
 
   // Populate form with an existing registered variant (for restocking or cloning)
   const handleSelectSisterVariant = (v: Product) => {
+    loadedFromExistingRef.current = v.id;
     const targetBrand = v.brand || '';
     const cleanModel = extractCleanModelName(v.model || v.name, targetBrand) || v.name;
     setName(cleanModel);
@@ -745,7 +935,7 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
     setBrand(targetBrand);
     setCategory(v.category);
     setSubCategory(v.subCategory || '');
-    if (v.childCategory || v.variant) setChildCategory(v.childCategory || v.variant || '');
+    setChildCategory(v.childCategory || v.variant || '');
     setCondition(v.condition || 'brand_new');
     if (v.ram) setRam(v.ram);
     if (v.rom) setRom(v.rom);
@@ -756,9 +946,14 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
     setWarrantyMonths(v.warrantyMonths !== undefined ? v.warrantyMonths : 12);
     setMinStockAlert(v.minStockAlert !== undefined ? v.minStockAlert : 0);
     setDescription(v.description || '');
+    setImageUrl(v.imageUrl);
+    setIsGiftItem(Boolean(v.isGiftItem));
+    setFocType(v.focType || 'supplier_bonus');
     setSku(v.sku);
     setBarcode(v.barcode);
     setStock(v.stock);
+    setFormError(null);
+    setImeiError(null);
     if (v.imeiPairs && v.imeiPairs.length > 0) {
       setImeiPairs(v.imeiPairs);
     } else {
@@ -772,22 +967,17 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
     setBrand('');
     setSubCategory('');
     setChildCategory('');
-    setCostPrice(0);
-    setSellingPrice(0);
-    setStock(1);
-    setImeiPairs([]);
-    setNewImei1Input('');
-    setNewImei2Input('');
-    setDescription('');
-    setBatteryHealth(100);
-    setSku(`SKU-${Date.now().toString().slice(-6)}`);
-    setBarcode(`${Math.floor(100000000000 + Math.random() * 900000000000)}`);
+    resetItemDetails();
   };
 
   const handleGenerateFreshVariantSku = () => {
-    const fresh = generateVariantSku(brand, name, ram, rom, color);
+    const fresh = StorageService.generateUniqueSku(
+      generateVariantSku(brand, name, ram, rom, color),
+      catalogProductPool
+    );
     setSku(fresh);
-    setBarcode(`${Math.floor(100000000000 + Math.random() * 900000000000)}`);
+    setBarcode(StorageService.generateUniqueBarcode(catalogProductPool));
+    setFormError(null);
   };
 
   const handleAddImeiPair = () => {
@@ -875,8 +1065,27 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    setFormError(null);
+
     if (!name || !name.trim()) {
-      alert('Please provide a valid product name.');
+      setFormError('Please provide a valid product name.');
+      return;
+    }
+
+    const trimmedSku = sku.trim();
+    const trimmedBarcode = barcode.trim();
+
+    if (duplicateBarcodeProduct) {
+      setFormError(
+        `Blocked: Barcode "${trimmedBarcode}" is already used by "${duplicateBarcodeProduct.name}"${duplicateBarcodeProduct.sku ? ` (SKU: ${duplicateBarcodeProduct.sku})` : ''}.`
+      );
+      return;
+    }
+
+    if (duplicateSkuProduct) {
+      setFormError(
+        `Blocked: SKU "${trimmedSku}" is already used by "${duplicateSkuProduct.name}"${duplicateSkuProduct.barcode ? ` (Barcode: ${duplicateSkuProduct.barcode})` : ''}.`
+      );
       return;
     }
 
@@ -925,8 +1134,8 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
         childCategory: !isPhone && childCategory.trim() ? childCategory.trim() : undefined,
         variant: !isPhone && childCategory.trim() ? childCategory.trim() : undefined,
         condition: isPhone ? condition : 'brand_new',
-        sku,
-        barcode,
+        sku: trimmedSku,
+        barcode: trimmedBarcode,
         costPrice,
         sellingPrice,
         stock: editingProduct.stock,
@@ -977,10 +1186,15 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
         lastRestockedAt: new Date().toISOString(),
       };
       onSave(updatedVariant);
+      if (showSessionLogPanel) {
+        const addedQty = isPhone && imeiPairs.length > 0 ? imeiPairs.length : stock;
+        prepareFormForNextItem(updatedVariant, addedQty, 'restocked');
+      }
       return;
     }
 
     // 3. Otherwise, create a DISTINCT new product variant record
+    const addedStockCount = isPhone && imeiPairs.length > 0 ? imeiPairs.length : stock;
     const newVariant: Product = {
       id: `prod-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
       name: fullProductName,
@@ -991,11 +1205,16 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
       childCategory: !isPhone && childCategory.trim() ? childCategory.trim() : undefined,
       variant: !isPhone && childCategory.trim() ? childCategory.trim() : undefined,
       condition: isPhone ? condition : 'brand_new',
-      sku: sku || generateVariantSku(trimmedBrand, fullProductName, ram, rom, color),
-      barcode: barcode || `${Math.floor(100000000000 + Math.random() * 900000000000)}`,
+      sku:
+        trimmedSku ||
+        StorageService.generateUniqueSku(
+          generateVariantSku(trimmedBrand, fullProductName, ram, rom, color),
+          catalogProductPool
+        ),
+      barcode: trimmedBarcode || StorageService.generateUniqueBarcode(catalogProductPool),
       costPrice,
       sellingPrice,
-      stock: isPhone && imeiPairs.length > 0 ? imeiPairs.length : stock,
+      stock: addedStockCount,
       minStockAlert: finalMinStockAlert,
       ram: isPhone ? ram : undefined,
       rom: isPhone ? rom : undefined,
@@ -1014,46 +1233,60 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
     };
 
     onSave(newVariant);
+    if (showSessionLogPanel) {
+      prepareFormForNextItem(newVariant, addedStockCount, 'new');
+    }
   };
 
   return (
     <div id="new-product-modal-overlay" className={`fixed inset-0 ${zIndexClass} flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 overflow-y-auto animate-modal-backdrop`}>
-      <div className="bg-white rounded-2xl shadow-2xl max-w-3xl w-full max-h-[92vh] flex flex-col overflow-hidden border border-slate-200 animate-modal-content">
+      <div className={`bg-white rounded-2xl shadow-2xl ${showSessionLogPanel ? 'max-w-5xl' : 'max-w-3xl'} w-full max-h-[92vh] flex flex-col overflow-hidden border border-slate-200 animate-modal-content`}>
         
         {/* Header */}
-        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 bg-slate-50">
+        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 bg-slate-50 shrink-0">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-xl bg-indigo-100 text-indigo-700 flex items-center justify-center">
               <Package className="w-6 h-6" />
             </div>
             <div>
-              <h2 className="text-lg font-bold text-slate-900">
-                {modalTitle || (editingProduct ? 'Edit Inventory Item' : 'Add New Inventory Item / Variant')}
-              </h2>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="text-lg font-bold text-slate-900">
+                  {modalTitle || (editingProduct ? 'Edit Inventory Item' : 'Add New Inventory Item / Variant')}
+                </h2>
+                {showSessionLogPanel && sessionAddedItems.length > 0 && (
+                  <span className="px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800 border border-emerald-200 text-[11px] font-bold">
+                    {sessionAddedItems.length} Added ({sessionTotalUnits} units)
+                  </span>
+                )}
+              </div>
               <p className="text-xs text-slate-500">
-                {modalSubtitle || 'Track distinct RAM/ROM variants, IMEI serials, and margins'}
+                {modalSubtitle || (showSessionLogPanel
+                  ? 'Window stays open after saving so you can add multiple items continuously'
+                  : 'Track distinct RAM/ROM variants, IMEI serials, and margins')}
               </p>
             </div>
           </div>
           <button
+            type="button"
             onClick={onClose}
-            className="p-2 text-slate-400 hover:text-slate-600 rounded-lg hover:bg-slate-200/60"
+            className="p-2 text-slate-400 hover:text-slate-600 rounded-lg hover:bg-slate-200/60 cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        {/* Body Form */}
-        <form onSubmit={handleSubmit} autoComplete="off" className="flex-1 overflow-y-auto p-6 space-y-5">
+        {/* Body Content (Form + Optional Live Added Items Text Box Panel) */}
+        <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
+        <form ref={formScrollRef} onSubmit={handleSubmit} autoComplete="off" className="flex-1 overflow-y-auto p-6 space-y-5">
           
           {/* AI Box & IMEI Scanner Action Banner */}
-          <div className="p-3.5 bg-gradient-to-r from-indigo-50 via-blue-50 to-slate-50 border border-indigo-200/80 rounded-2xl flex items-center justify-between gap-3 shadow-2xs">
-            <div className="flex items-center gap-3">
+          <div className="p-3.5 bg-gradient-to-r from-indigo-50 via-blue-50 to-slate-50 border border-indigo-200/80 rounded-2xl flex flex-wrap items-center justify-between gap-3 shadow-2xs">
+            <div className="flex items-center gap-3 min-w-0 flex-1">
               <div className="p-2.5 bg-indigo-600 text-white rounded-xl shadow-xs shrink-0">
                 <Camera className="w-5 h-5" />
               </div>
-              <div>
-                <div className="flex items-center gap-2">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
                   <h4 className="text-xs font-bold text-slate-900">AI Phone Box & IMEI Scanner</h4>
                   <span className="px-1.5 py-0.5 bg-indigo-100 text-indigo-700 text-[10px] font-bold rounded">
                     Gemini Vision
@@ -1077,45 +1310,47 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
 
           {/* GOOGLE SEARCH GROUNDED SPECS & LIVE MARKET PRICE (gemini-3.5-flash) */}
           <div className="p-4 bg-gradient-to-r from-sky-50/90 via-blue-50/60 to-indigo-50/40 border border-sky-200/90 rounded-2xl shadow-2xs space-y-3">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="flex items-center gap-3">
+            <div className="flex flex-col gap-3">
+              {/* Top: Title & Description */}
+              <div className="flex items-start gap-3">
                 <div className="p-2.5 bg-blue-600 text-white rounded-xl shadow-xs shrink-0">
                   <Globe className="w-5 h-5" />
                 </div>
-                <div>
+                <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2 flex-wrap">
                     <h4 className="text-xs font-bold text-slate-900">Google Search Grounded Specs & Live Market Price</h4>
-                    <span className="px-2 py-0.5 bg-blue-100 text-blue-700 text-[10px] font-bold rounded-full flex items-center gap-1">
-                      <Sparkles className="w-3 h-3" />
+                    <span className="px-2 py-0.5 bg-blue-100 text-blue-700 text-[10px] font-bold rounded-full inline-flex items-center gap-1">
+                      <Sparkles className="w-3 h-3 shrink-0" />
                       gemini-3.8-flash • googleSearch
                     </span>
                   </div>
-                  <p className="text-[11px] text-slate-600 mt-0.5">
+                  <p className="text-[11px] text-slate-600 mt-0.5 leading-relaxed">
                     Look up verified technical specifications, factory colors, RAM/ROM configs, and live Myanmar street prices directly from Google.
                   </p>
                 </div>
               </div>
 
-              <div className="flex items-center gap-2 flex-wrap shrink-0">
+              {/* Bottom: Source Toggle & Search Button */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-sky-200/70">
                 {/* Source Focus Toggle: Facebook Only vs All Web */}
                 <div className="inline-flex items-center p-0.5 bg-white border border-blue-200 rounded-xl text-[11px] font-bold shadow-2xs">
                   <button
                     type="button"
                     onClick={() => setSearchSourceFocus('facebook_only')}
-                    className={`px-2.5 py-1.5 rounded-lg transition-all cursor-pointer flex items-center gap-1.5 ${
+                    className={`px-2.5 py-1.5 rounded-lg transition-all cursor-pointer flex items-center gap-1.5 whitespace-nowrap ${
                       searchSourceFocus === 'facebook_only'
                         ? 'bg-blue-600 text-white shadow-2xs'
                         : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
                     }`}
                     title="Narrow down Google search strictly to official Facebook page posts of Myanmar mobile retailers (Anycall Mobile, Linn IT, INNWA IT, etc.)"
                   >
-                    <Facebook className="w-3.5 h-3.5 text-blue-100" />
+                    <Facebook className={`w-3.5 h-3.5 ${searchSourceFocus === 'facebook_only' ? 'text-blue-100' : 'text-blue-600'}`} />
                     <span>Facebook Posts Only</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => setSearchSourceFocus('all')}
-                    className={`px-2.5 py-1.5 rounded-lg transition-all cursor-pointer flex items-center gap-1.5 ${
+                    className={`px-2.5 py-1.5 rounded-lg transition-all cursor-pointer flex items-center gap-1.5 whitespace-nowrap ${
                       searchSourceFocus === 'all'
                         ? 'bg-blue-600 text-white shadow-2xs'
                         : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
@@ -1131,7 +1366,7 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
                   type="button"
                   onClick={() => handleSearchGoogleSpecs()}
                   disabled={isSearchingGroundedSpecs}
-                  className="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:bg-blue-400 text-white text-xs font-bold rounded-xl shadow-xs hover:shadow-md flex items-center gap-1.5 transition-all cursor-pointer shrink-0"
+                  className="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:bg-blue-400 text-white text-xs font-bold rounded-xl shadow-xs hover:shadow-md flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap"
                 >
                   {isSearchingGroundedSpecs ? (
                     <>
@@ -2439,25 +2674,94 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
           {/* Barcode & Warranty */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Barcode / UPC</label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-xs font-semibold text-slate-700">Barcode / UPC</label>
+                {duplicateBarcodeProduct && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBarcode(StorageService.generateUniqueBarcode(catalogProductPool));
+                      setFormError(null);
+                    }}
+                    className="inline-flex items-center gap-1 text-[10px] font-bold text-indigo-600 hover:text-indigo-800 cursor-pointer"
+                    title="Generate a unique barcode"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    New Code
+                  </button>
+                )}
+              </div>
               <div className="relative">
                 <input
                   type="text"
                   value={barcode}
-                  onChange={(e) => setBarcode(e.target.value)}
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-mono text-slate-900"
+                  onChange={(e) => {
+                    setBarcode(e.target.value);
+                    if (formError) setFormError(null);
+                  }}
+                  className={`w-full px-3 py-2 border rounded-lg text-xs font-mono text-slate-900 focus:outline-hidden focus:ring-2 ${
+                    duplicateBarcodeProduct
+                      ? 'border-rose-500 bg-rose-50/60 focus:ring-rose-500'
+                      : 'border-slate-300 focus:ring-indigo-500'
+                  }`}
                 />
               </div>
+              {duplicateBarcodeProduct && (
+                <p className="mt-1 text-[11px] font-semibold text-rose-600 flex items-start gap-1 leading-snug">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  <span>
+                    Duplicate Barcode: already used by <strong>{duplicateBarcodeProduct.name}</strong>
+                    {duplicateBarcodeProduct.sku ? ` (${duplicateBarcodeProduct.sku})` : ''}.
+                  </span>
+                </p>
+              )}
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">SKU / Item Code</label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-xs font-semibold text-slate-700">SKU / Item Code</label>
+                {duplicateSkuProduct && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSku(
+                        StorageService.generateUniqueSku(
+                          generateVariantSku(brand, name, ram, rom, color),
+                          catalogProductPool
+                        )
+                      );
+                      setFormError(null);
+                    }}
+                    className="inline-flex items-center gap-1 text-[10px] font-bold text-indigo-600 hover:text-indigo-800 cursor-pointer"
+                    title="Generate a unique SKU"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    New SKU
+                  </button>
+                )}
+              </div>
               <input
                 type="text"
                 value={sku}
-                onChange={(e) => setSku(e.target.value)}
-                className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-mono text-slate-900"
+                onChange={(e) => {
+                  setSku(e.target.value);
+                  if (formError) setFormError(null);
+                }}
+                className={`w-full px-3 py-2 border rounded-lg text-xs font-mono text-slate-900 focus:outline-hidden focus:ring-2 ${
+                  duplicateSkuProduct
+                    ? 'border-rose-500 bg-rose-50/60 focus:ring-rose-500'
+                    : 'border-slate-300 focus:ring-indigo-500'
+                }`}
               />
+              {duplicateSkuProduct && (
+                <p className="mt-1 text-[11px] font-semibold text-rose-600 flex items-start gap-1 leading-snug">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  <span>
+                    Duplicate SKU: already used by <strong>{duplicateSkuProduct.name}</strong>
+                    {duplicateSkuProduct.barcode ? ` (Barcode: ${duplicateSkuProduct.barcode})` : ''}.
+                  </span>
+                </p>
+              )}
             </div>
 
             <div>
@@ -2486,26 +2790,117 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
             />
           </div>
 
+          {/* Form Error / Duplicate Block Notice */}
+          {(formError || duplicateSkuProduct || duplicateBarcodeProduct) && (
+            <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
+              <span>
+                {formError ||
+                  (duplicateBarcodeProduct
+                    ? `Cannot save: Barcode "${barcode.trim()}" is already assigned to "${duplicateBarcodeProduct.name}". Please enter a unique barcode or click "New Code".`
+                    : `Cannot save: SKU "${sku.trim()}" is already assigned to "${duplicateSkuProduct?.name}". Please enter a unique SKU or click "New SKU".`)}
+              </span>
+            </div>
+          )}
+
           {/* Footer */}
-          <div className="pt-4 border-t border-slate-200 flex items-center justify-between">
+          <div className="pt-4 border-t border-slate-200 flex items-center justify-between gap-3">
             <button
               type="button"
               onClick={onClose}
-              className="px-4 py-2 text-xs font-medium text-slate-600 hover:text-slate-900 rounded-xl"
+              className={`px-4 py-2 text-xs font-bold rounded-xl transition-all cursor-pointer ${
+                showSessionLogPanel && sessionAddedItems.length > 0
+                  ? 'bg-slate-800 hover:bg-slate-900 text-white shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+              }`}
             >
-              Cancel
+              {showSessionLogPanel && sessionAddedItems.length > 0
+                ? `Done & Close (${sessionAddedItems.length} added)`
+                : 'Cancel'}
             </button>
 
             <button
               type="submit"
-              className="inline-flex items-center gap-2 px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl shadow-md hover:shadow-lg transition-all cursor-pointer"
+              disabled={Boolean(duplicateSkuProduct || duplicateBarcodeProduct)}
+              className={`inline-flex items-center gap-2 px-6 py-2.5 font-bold text-xs rounded-xl transition-all ${
+                duplicateSkuProduct || duplicateBarcodeProduct
+                  ? 'bg-slate-300 text-slate-500 cursor-not-allowed'
+                  : 'bg-indigo-600 hover:bg-indigo-700 text-white shadow-md hover:shadow-lg cursor-pointer'
+              }`}
             >
               <Check className="w-4 h-4" />
-              {editingProduct ? 'Save Changes' : matchedExactVariant ? 'Update / Restock Variant' : 'Save as New Variant'}
+              {editingProduct
+                ? 'Save Changes'
+                : showSessionLogPanel
+                ? (matchedExactVariant ? 'Restock & Add Next' : 'Save & Add Next')
+                : (matchedExactVariant ? 'Update / Restock Variant' : 'Save as New Variant')}
             </button>
           </div>
 
         </form>
+
+        {/* Live Session Added Items Text Box Panel */}
+        {showSessionLogPanel && (
+          <aside className="w-full lg:w-80 xl:w-96 shrink-0 border-t lg:border-t-0 lg:border-l border-slate-200 bg-slate-50/90 p-4 flex flex-col gap-2.5 max-h-60 lg:max-h-none">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <ClipboardList className="w-4 h-4 text-indigo-600" />
+                <h3 className="text-xs font-bold text-slate-900">
+                  Added Items ({sessionAddedItems.length})
+                </h3>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleCopyAddedItemsLog}
+                  disabled={sessionAddedItems.length === 0}
+                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-bold border transition-all ${
+                    sessionAddedItems.length === 0
+                      ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed'
+                      : 'bg-white hover:bg-indigo-50 text-slate-700 border-slate-300 cursor-pointer'
+                  }`}
+                  title="Copy added items list"
+                >
+                  {copiedAddedLog ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                  {copiedAddedLog ? 'Copied' : 'Copy'}
+                </button>
+                {sessionAddedItems.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSessionAddedItems([]);
+                      setLastAddedNotice(null);
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-bold border border-slate-300 bg-white hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 text-slate-600 transition-all cursor-pointer"
+                    title="Clear display list (saved items stay in inventory)"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {lastAddedNotice && (
+              <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-semibold flex items-start gap-1.5">
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5 text-emerald-600" />
+                <span>{lastAddedNotice}</span>
+              </div>
+            )}
+
+            <textarea
+              readOnly
+              value={addedItemsTextBoxValue}
+              placeholder="Items you add will appear in this box without closing the window..."
+              className="flex-1 w-full min-h-[120px] resize-none rounded-xl border border-slate-300 bg-white p-3 text-[11px] font-mono leading-relaxed text-slate-800 placeholder:text-slate-400 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
+            />
+
+            <div className="flex items-center justify-between text-[11px] text-slate-500 pt-0.5">
+              <span>Total items: <strong className="text-slate-800">{sessionAddedItems.length}</strong></span>
+              <span>Total units: <strong className="text-emerald-700">+{sessionTotalUnits}</strong></span>
+            </div>
+          </aside>
+        )}
+        </div>
 
         {/* AI Box Scanner Modal */}
         <BoxScannerModal

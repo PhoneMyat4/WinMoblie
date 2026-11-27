@@ -213,8 +213,9 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
   const [itemRom, setItemRom] = useState<string>('128GB');
   const [itemColor, setItemColor] = useState<string>('Black');
   const [itemBatteryHealth, setItemBatteryHealth] = useState<number>(100);
-  const [itemBarcode, setItemBarcode] = useState<string>(`${Math.floor(100000000000 + Math.random() * 900000000000)}`);
-  const [itemSku, setItemSku] = useState<string>(`SKU-${Date.now().toString().slice(-6)}`);
+  const [itemBarcode, setItemBarcode] = useState<string>(() => StorageService.generateUniqueBarcode(products));
+  const [itemSku, setItemSku] = useState<string>(() => StorageService.generateUniqueSku(undefined, products));
+  const [itemFormError, setItemFormError] = useState<string | null>(null);
   const [itemWarrantyMonths, setItemWarrantyMonths] = useState<number>(12);
   const [itemMinStockAlert, setItemMinStockAlert] = useState<number>(0);
   const [itemDescription, setItemDescription] = useState<string>('');
@@ -538,6 +539,63 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
     return findExactVariantMatch(products, currentFormSpecs);
   }, [selectedExistingProdId, products, currentFormSpecs]);
 
+  const resolvedExistingPurchaseMatch = useMemo(() => {
+    if (selectedExistingProdId) {
+      return products.find(p => p.id === selectedExistingProdId) || null;
+    }
+    if (matchedExactVariant) return matchedExactVariant;
+    if (!itemName.trim()) return null;
+    return (
+      products.find(
+        p =>
+          canonicalCategory(p.category) === canonicalCategory(itemCategory) &&
+          (p.brand.toLowerCase() === itemBrand.trim().toLowerCase() || !itemBrand.trim()) &&
+          (p.name.toLowerCase() === itemName.trim().toLowerCase() ||
+            (p.model && p.model.toLowerCase() === itemName.trim().toLowerCase()))
+      ) || null
+    );
+  }, [selectedExistingProdId, matchedExactVariant, products, itemCategory, itemBrand, itemName]);
+
+  const duplicatePurchaseBarcode = useMemo(() => {
+    const clean = itemBarcode.trim();
+    if (!clean || clean === '-') return null;
+    const norm = clean.toLowerCase();
+    const excludeId = resolvedExistingPurchaseMatch?.id;
+    const catalogDup = StorageService.findDuplicateSkuOrBarcode(undefined, clean, excludeId, products);
+    if (catalogDup?.field === 'barcode') {
+      return { source: 'catalog' as const, name: catalogDup.product.name, code: clean };
+    }
+    const draftDup = purchaseItems.find(
+      line =>
+        (!excludeId || line.productId !== excludeId) &&
+        String(line.barcode || '').trim().toLowerCase() === norm
+    );
+    if (draftDup) {
+      return { source: 'draft' as const, name: draftDup.name, code: clean };
+    }
+    return null;
+  }, [itemBarcode, resolvedExistingPurchaseMatch, products, purchaseItems]);
+
+  const duplicatePurchaseSku = useMemo(() => {
+    const clean = itemSku.trim();
+    if (!clean || clean === '-') return null;
+    const norm = clean.toLowerCase();
+    const excludeId = resolvedExistingPurchaseMatch?.id;
+    const catalogDup = StorageService.findDuplicateSkuOrBarcode(clean, undefined, excludeId, products);
+    if (catalogDup?.field === 'sku') {
+      return { source: 'catalog' as const, name: catalogDup.product.name, code: clean };
+    }
+    const draftDup = purchaseItems.find(
+      line =>
+        (!excludeId || line.productId !== excludeId) &&
+        String(line.sku || '').trim().toLowerCase() === norm
+    );
+    if (draftDup) {
+      return { source: 'draft' as const, name: draftDup.name, code: clean };
+    }
+    return null;
+  }, [itemSku, resolvedExistingPurchaseMatch, products, purchaseItems]);
+
   const sisterVariants = useMemo(() => {
     if (!itemName.trim()) return [];
     return findSisterVariants(products, itemName, itemBrand);
@@ -827,26 +885,40 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
     setItemImeiPairs([]);
     setNewImei1Input('');
     setNewImei2Input('');
-    setItemBarcode(`${Math.floor(100000000000 + Math.random() * 900000000000)}`);
-    setItemSku(`SKU-${Date.now().toString().slice(-6)}`);
+    setItemBarcode(StorageService.generateUniqueBarcode(products));
+    setItemSku(StorageService.generateUniqueSku(undefined, products));
+    setItemFormError(null);
     setActiveImportedPreOrder(null);
   };
 
   const handleAddItemToPurchase = () => {
+    setItemFormError(null);
+
     if (!itemName.trim()) {
-      alert('Please enter or select a product item name.');
+      setItemFormError('Please enter or select a product item name.');
+      return;
+    }
+
+    if (duplicatePurchaseBarcode) {
+      setItemFormError(
+        `Blocked: Barcode "${duplicatePurchaseBarcode.code}" is already used by "${duplicatePurchaseBarcode.name}" (${
+          duplicatePurchaseBarcode.source === 'catalog' ? 'Catalog' : 'Draft PO'
+        }).`
+      );
+      return;
+    }
+
+    if (duplicatePurchaseSku) {
+      setItemFormError(
+        `Blocked: SKU "${duplicatePurchaseSku.code}" is already used by "${duplicatePurchaseSku.name}" (${
+          duplicatePurchaseSku.source === 'catalog' ? 'Catalog' : 'Draft PO'
+        }).`
+      );
       return;
     }
 
     // Check if matching existing product in catalog exists by id, sister variant, or name/brand/cat
-    const existingMatch = selectedExistingProdId
-      ? products.find(p => p.id === selectedExistingProdId)
-      : (matchedExactVariant || products.find(p => 
-          canonicalCategory(p.category) === canonicalCategory(itemCategory) &&
-          (p.brand.toLowerCase() === itemBrand.trim().toLowerCase() || !itemBrand.trim()) &&
-          (p.name.toLowerCase() === itemName.trim().toLowerCase() || 
-           (p.model && p.model.toLowerCase() === itemName.trim().toLowerCase()))
-        ));
+    const existingMatch = resolvedExistingPurchaseMatch;
 
     const finalProductId = existingMatch
       ? existingMatch.id
@@ -876,8 +948,8 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
       storage: isPhone ? itemRom : (existingMatch?.storage || existingMatch?.rom || undefined),
       color: isPhone ? itemColor : (existingMatch?.color || undefined),
       batteryHealth: isPhone ? itemBatteryHealth : (existingMatch?.batteryHealth || undefined),
-      barcode: itemBarcode || existingMatch?.barcode,
-      sku: itemSku || existingMatch?.sku,
+      barcode: itemBarcode.trim() || existingMatch?.barcode,
+      sku: itemSku.trim() || existingMatch?.sku,
       warrantyMonths: itemWarrantyMonths !== undefined ? itemWarrantyMonths : existingMatch?.warrantyMonths,
       minStockAlert: itemMinStockAlert !== undefined ? itemMinStockAlert : existingMatch?.minStockAlert,
       description: itemDescription || existingMatch?.description,
@@ -2680,22 +2752,76 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
                 {/* SKU, Barcode, Warranty & Min Stock */}
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 bg-white p-3.5 rounded-xl border border-slate-200">
                   <div>
-                    <label className="block text-[11px] font-bold text-slate-700 mb-1">Barcode</label>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="block text-[11px] font-bold text-slate-700">Barcode</label>
+                      {duplicatePurchaseBarcode && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setItemBarcode(StorageService.generateUniqueBarcode(products));
+                            setItemFormError(null);
+                          }}
+                          className="inline-flex items-center gap-0.5 text-[10px] font-bold text-indigo-600 hover:text-indigo-800 cursor-pointer"
+                        >
+                          <RefreshCw className="w-2.5 h-2.5" />
+                          New
+                        </button>
+                      )}
+                    </div>
                     <input
                       type="text"
                       value={itemBarcode}
-                      onChange={(e) => setItemBarcode(e.target.value)}
-                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs font-mono"
+                      onChange={(e) => {
+                        setItemBarcode(e.target.value);
+                        if (itemFormError) setItemFormError(null);
+                      }}
+                      className={`w-full px-2.5 py-1.5 border rounded-lg text-xs font-mono focus:outline-hidden focus:ring-2 ${
+                        duplicatePurchaseBarcode
+                          ? 'border-rose-500 bg-rose-50/60 focus:ring-rose-500'
+                          : 'border-slate-300 focus:ring-indigo-500'
+                      }`}
                     />
+                    {duplicatePurchaseBarcode && (
+                      <p className="mt-1 text-[10px] font-semibold text-rose-600 leading-tight">
+                        Used by {duplicatePurchaseBarcode.name} ({duplicatePurchaseBarcode.source === 'catalog' ? 'Catalog' : 'Draft PO'})
+                      </p>
+                    )}
                   </div>
                   <div>
-                    <label className="block text-[11px] font-bold text-slate-700 mb-1">SKU Code</label>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="block text-[11px] font-bold text-slate-700">SKU Code</label>
+                      {duplicatePurchaseSku && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setItemSku(StorageService.generateUniqueSku(undefined, products));
+                            setItemFormError(null);
+                          }}
+                          className="inline-flex items-center gap-0.5 text-[10px] font-bold text-indigo-600 hover:text-indigo-800 cursor-pointer"
+                        >
+                          <RefreshCw className="w-2.5 h-2.5" />
+                          New
+                        </button>
+                      )}
+                    </div>
                     <input
                       type="text"
                       value={itemSku}
-                      onChange={(e) => setItemSku(e.target.value)}
-                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs font-mono"
+                      onChange={(e) => {
+                        setItemSku(e.target.value);
+                        if (itemFormError) setItemFormError(null);
+                      }}
+                      className={`w-full px-2.5 py-1.5 border rounded-lg text-xs font-mono focus:outline-hidden focus:ring-2 ${
+                        duplicatePurchaseSku
+                          ? 'border-rose-500 bg-rose-50/60 focus:ring-rose-500'
+                          : 'border-slate-300 focus:ring-indigo-500'
+                      }`}
                     />
+                    {duplicatePurchaseSku && (
+                      <p className="mt-1 text-[10px] font-semibold text-rose-600 leading-tight">
+                        Used by {duplicatePurchaseSku.name} ({duplicatePurchaseSku.source === 'catalog' ? 'Catalog' : 'Draft PO'})
+                      </p>
+                    )}
                   </div>
                   <div>
                     <label className="block text-[11px] font-bold text-slate-700 mb-1">Warranty (Months)</label>
@@ -2947,6 +3073,18 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
                     </div>
                   )}
 
+                  {(itemFormError || duplicatePurchaseBarcode || duplicatePurchaseSku) && (
+                    <div className="p-2.5 rounded-lg bg-rose-500/15 border border-rose-400/40 text-rose-200 text-[11px] font-semibold flex items-start gap-2">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-rose-300" />
+                      <span>
+                        {itemFormError ||
+                          (duplicatePurchaseBarcode
+                            ? `Duplicate Barcode "${duplicatePurchaseBarcode.code}" is already used by "${duplicatePurchaseBarcode.name}".`
+                            : `Duplicate SKU "${duplicatePurchaseSku?.code}" is already used by "${duplicatePurchaseSku?.name}".`)}
+                      </span>
+                    </div>
+                  )}
+
                   {/* Stage 1 Helper & Actions */}
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                     <div className="text-[11px] space-y-0.5">
@@ -2966,7 +3104,12 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
                     <button
                       type="button"
                       onClick={handleAddItemToPurchase}
-                      className="px-4 py-2 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black rounded-lg text-xs flex items-center space-x-1.5 shadow-sm transition-all cursor-pointer"
+                      disabled={Boolean(duplicatePurchaseBarcode || duplicatePurchaseSku)}
+                      className={`px-4 py-2 font-black rounded-lg text-xs flex items-center space-x-1.5 shadow-sm transition-all ${
+                        duplicatePurchaseBarcode || duplicatePurchaseSku
+                          ? 'bg-slate-600 text-slate-300 cursor-not-allowed'
+                          : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950 cursor-pointer'
+                      }`}
                     >
                       <Plus className="w-4 h-4" />
                       <span>+ Add Item to PO Invoice</span>

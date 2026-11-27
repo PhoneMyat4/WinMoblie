@@ -740,6 +740,18 @@ export function parseBulkCsvProducts(
   let totalValuationCost = 0;
   let totalValuationSelling = 0;
 
+  // Track SKU and Barcode uniqueness across the imported batch & existing catalog
+  const seenBatchSkus = new Map<string, number>();
+  const seenBatchBarcodes = new Map<string, number>();
+  const existingSkuMap = new Map<string, Product>();
+  const existingBarcodeMap = new Map<string, Product>();
+  existingProducts.forEach(p => {
+    const normSku = String(p?.sku || '').trim().toLowerCase();
+    if (normSku && normSku !== '-') existingSkuMap.set(normSku, p);
+    const normBarcode = String(p?.barcode || '').trim().toLowerCase();
+    if (normBarcode && normBarcode !== '-') existingBarcodeMap.set(normBarcode, p);
+  });
+
   dataLines.forEach((line, lineIndex) => {
     const rowNumber = hasHeaderRow ? lineIndex + 2 : lineIndex + 1;
     const tokens = tokenizeCsvLine(line, delimiter);
@@ -878,17 +890,70 @@ export function parseBulkCsvProducts(
     const warrantyMonths = parseCleanNumber(getVal('warranty'), isPhone ? (category === 'new_phones' || category === 'brand_new_phones' ? 12 : 1) : 6);
     const description = getVal('description') || undefined;
 
-    // SKU & Barcode preservation / fallback
-    let sku = getVal('sku');
+    // Check if variant matches an existing catalog product first (needed to allow same-variant restock with its own SKU/barcode)
+    const matchedExistingProduct = existingProducts.find(p =>
+      p.name.toLowerCase() === rawName.toLowerCase() &&
+      (!brand || (p.brand || '').toLowerCase() === brand.toLowerCase()) &&
+      (!ram || (p.ram || '').toLowerCase() === ram.toLowerCase()) &&
+      (!rom || (p.rom || '').toLowerCase() === rom.toLowerCase()) &&
+      (!color || (p.color || '').toLowerCase() === color.toLowerCase()) &&
+      (!childCategory || (p.childCategory || p.variant || '').toLowerCase() === childCategory.toLowerCase())
+    );
+    const isExistingMatch = Boolean(matchedExistingProduct);
+
+    // SKU & Barcode preservation / collision-safe fallback
+    const explicitSku = getVal('sku');
+    let sku = explicitSku;
     if (!sku || sku === '-') {
-      sku = generateVariantSku(brand || 'ITEM', rawName, ram, rom, color);
+      if (matchedExistingProduct?.sku) {
+        sku = matchedExistingProduct.sku;
+      } else {
+        let candidate = generateVariantSku(brand || 'ITEM', rawName, ram, rom, color);
+        let suffixCounter = 1;
+        while (existingSkuMap.has(candidate.toLowerCase()) || seenBatchSkus.has(candidate.toLowerCase())) {
+          candidate = `${generateVariantSku(brand || 'ITEM', rawName, ram, rom, color)}-${suffixCounter++}`;
+        }
+        sku = candidate;
+      }
+    } else {
+      const normSku = sku.toLowerCase();
+      const catalogSkuOwner = existingSkuMap.get(normSku);
+      if (catalogSkuOwner && catalogSkuOwner.id !== matchedExistingProduct?.id) {
+        errors.push(`Duplicate SKU "${sku}" is already used by "${catalogSkuOwner.name}"`);
+      } else if (seenBatchSkus.has(normSku)) {
+        errors.push(`Duplicate SKU "${sku}" also appears in Row #${seenBatchSkus.get(normSku)}`);
+      }
     }
 
-    let barcode = getVal('barcode');
+    const explicitBarcode = getVal('barcode');
+    let barcode = explicitBarcode;
     if (!barcode || barcode === '-') {
-      barcode = `${Math.floor(100000000000 + Math.random() * 900000000000)}`;
+      if (matchedExistingProduct?.barcode) {
+        barcode = matchedExistingProduct.barcode;
+      } else {
+        let candidate = `${Math.floor(100000000000 + Math.random() * 900000000000)}`;
+        while (existingBarcodeMap.has(candidate.toLowerCase()) || seenBatchBarcodes.has(candidate.toLowerCase())) {
+          candidate = `${Math.floor(100000000000 + Math.random() * 900000000000)}`;
+        }
+        barcode = candidate;
+      }
     } else {
-      barcode = expandScientificNotation(barcode);
+      barcode = expandScientificNotation(barcode).trim();
+      const normBarcode = barcode.toLowerCase();
+      const catalogBarcodeOwner = existingBarcodeMap.get(normBarcode);
+      if (catalogBarcodeOwner && catalogBarcodeOwner.id !== matchedExistingProduct?.id) {
+        errors.push(`Duplicate Barcode "${barcode}" is already used by "${catalogBarcodeOwner.name}"`);
+      } else if (seenBatchBarcodes.has(normBarcode)) {
+        errors.push(`Duplicate Barcode "${barcode}" also appears in Row #${seenBatchBarcodes.get(normBarcode)}`);
+      }
+    }
+
+    // Register non-conflicting SKU/Barcode in batch tracker so subsequent rows cannot reuse them
+    if (sku && sku !== '-' && !seenBatchSkus.has(sku.toLowerCase())) {
+      seenBatchSkus.set(sku.toLowerCase(), rowNumber);
+    }
+    if (barcode && barcode !== '-' && !seenBatchBarcodes.has(barcode.toLowerCase())) {
+      seenBatchBarcodes.set(barcode.toLowerCase(), rowNumber);
     }
 
     const storageStr = isPhone
@@ -928,16 +993,6 @@ export function parseBulkCsvProducts(
       focType,
       lastRestockedAt: new Date().toISOString(),
     };
-
-    // Check if variant matches an existing catalog product
-    const isExistingMatch = existingProducts.some(p => 
-      p.name.toLowerCase() === rawName.toLowerCase() &&
-      (!brand || (p.brand || '').toLowerCase() === brand.toLowerCase()) &&
-      (!ram || (p.ram || '').toLowerCase() === ram.toLowerCase()) &&
-      (!rom || (p.rom || '').toLowerCase() === rom.toLowerCase()) &&
-      (!color || (p.color || '').toLowerCase() === color.toLowerCase()) &&
-      (!childCategory || (p.childCategory || p.variant || '').toLowerCase() === childCategory.toLowerCase())
-    );
 
     const isValid = errors.length === 0;
     if (isValid) {

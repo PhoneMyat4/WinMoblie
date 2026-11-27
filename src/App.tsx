@@ -508,7 +508,10 @@ export default function App() {
   };
 
   const handleSaveProduct = (prod: Product) => {
-    StorageService.saveProduct(prod);
+    const result = StorageService.saveProduct(prod);
+    if (result && !result.success) {
+      return;
+    }
     setProducts(StorageService.getProducts());
     AuditLogger.logInventory('PRODUCT_UPDATED', `Saved product: ${prod.name}`, currentActiveUser, {
       targetId: prod.id,
@@ -1213,6 +1216,7 @@ export default function App() {
               staffUsers={staffUsers}
               onSaveProduct={handleSaveProduct}
               onBulkSaveProducts={handleBulkSaveProducts}
+              onProductsUpdated={(updated) => setProducts(updated)}
               onDeleteProduct={handleDeleteProduct}
               onClearAllProducts={handleClearAllProducts}
               onOpenProductHistory={(product) => setHistoryModalProduct(product)}

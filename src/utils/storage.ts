@@ -880,7 +880,240 @@ export const StorageService = {
       activeStorageSyncHandler.onProductsBatch(filtered);
     }
   },
-  saveProduct: (product: Product, changedByStaff?: string, triggerSync = true) => {
+  findDuplicateSkuOrBarcode: (
+    sku?: string,
+    barcode?: string,
+    excludeProductId?: string,
+    productPool?: Product[]
+  ): { field: 'sku' | 'barcode'; value: string; product: Product } | null => {
+    const cleanSku = String(sku || '').trim();
+    const normSku = cleanSku && cleanSku !== '-' ? cleanSku.toLowerCase() : '';
+    const cleanBarcode = String(barcode || '').trim();
+    const normBarcode = cleanBarcode && cleanBarcode !== '-' ? cleanBarcode.toLowerCase() : '';
+
+    if (!normSku && !normBarcode) return null;
+
+    const pool = productPool ?? StorageService.getProducts();
+    for (const p of pool) {
+      if (!p || (excludeProductId && p.id === excludeProductId)) continue;
+      if (normSku) {
+        const pSku = String(p.sku || '').trim().toLowerCase();
+        if (pSku && pSku === normSku) {
+          return { field: 'sku', value: cleanSku, product: p };
+        }
+      }
+      if (normBarcode) {
+        const pBarcode = String(p.barcode || '').trim().toLowerCase();
+        if (pBarcode && pBarcode === normBarcode) {
+          return { field: 'barcode', value: cleanBarcode, product: p };
+        }
+      }
+    }
+    return null;
+  },
+  generateUniqueBarcode: (productPool?: Product[]): string => {
+    const pool = productPool ?? StorageService.getProducts();
+    const existingBarcodes = new Set(
+      pool.map(p => String(p?.barcode || '').trim().toLowerCase()).filter(Boolean)
+    );
+    for (let attempt = 0; attempt < 40; attempt++) {
+      const candidate = `${Math.floor(100000000000 + Math.random() * 900000000000)}`;
+      if (!existingBarcodes.has(candidate.toLowerCase())) {
+        return candidate;
+      }
+    }
+    return `${Date.now()}${Math.floor(10 + Math.random() * 90)}`.slice(-12);
+  },
+  generateUniqueSku: (baseSku?: string, productPool?: Product[]): string => {
+    const pool = productPool ?? StorageService.getProducts();
+    const existingSkus = new Set(
+      pool.map(p => String(p?.sku || '').trim().toLowerCase()).filter(Boolean)
+    );
+    const trimmedBase = String(baseSku || '').trim();
+    if (trimmedBase && trimmedBase !== '-' && !existingSkus.has(trimmedBase.toLowerCase())) {
+      return trimmedBase;
+    }
+    const prefix = trimmedBase && trimmedBase !== '-' ? trimmedBase.replace(/-\d{2,6}$/, '') : 'SKU';
+    for (let attempt = 0; attempt < 40; attempt++) {
+      const suffix = `${Date.now().toString().slice(-4)}${Math.floor(10 + Math.random() * 90)}`;
+      const candidate = `${prefix}-${suffix}`;
+      if (!existingSkus.has(candidate.toLowerCase())) {
+        return candidate;
+      }
+    }
+    return `SKU-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
+  },
+  scanDuplicateProductCodes: (
+    productPool?: Product[]
+  ): {
+    skuGroups: Array<{ code: string; products: Product[] }>;
+    barcodeGroups: Array<{ code: string; products: Product[] }>;
+    affectedProductIds: string[];
+    totalDuplicateProducts: number;
+  } => {
+    const pool = (productPool ?? StorageService.getProducts()).filter(p => p && p.id && !(p as any).archived);
+    const skuMap = new Map<string, { displayCode: string; items: Product[] }>();
+    const barcodeMap = new Map<string, { displayCode: string; items: Product[] }>();
+
+    for (const p of pool) {
+      const cleanSku = String(p.sku || '').trim();
+      if (cleanSku && cleanSku !== '-') {
+        const key = cleanSku.toLowerCase();
+        const existing = skuMap.get(key);
+        if (existing) {
+          existing.items.push(p);
+        } else {
+          skuMap.set(key, { displayCode: cleanSku, items: [p] });
+        }
+      }
+      const cleanBarcode = String(p.barcode || '').trim();
+      if (cleanBarcode && cleanBarcode !== '-') {
+        const key = cleanBarcode.toLowerCase();
+        const existing = barcodeMap.get(key);
+        if (existing) {
+          existing.items.push(p);
+        } else {
+          barcodeMap.set(key, { displayCode: cleanBarcode, items: [p] });
+        }
+      }
+    }
+
+    // Put the item most likely to be the original/primary item first (highest stock, then earliest created)
+    const sortKeepFirst = (items: Product[]) =>
+      [...items].sort((a, b) => {
+        const stockDiff = (Number(b.stock) || 0) - (Number(a.stock) || 0);
+        if (stockDiff !== 0) return stockDiff;
+        const aTime = a.lastRestockedAt ? Date.parse(a.lastRestockedAt) : 0;
+        const bTime = b.lastRestockedAt ? Date.parse(b.lastRestockedAt) : 0;
+        if (aTime !== bTime) return aTime - bTime;
+        return String(a.id).localeCompare(String(b.id));
+      });
+
+    const skuGroups: Array<{ code: string; products: Product[] }> = [];
+    const barcodeGroups: Array<{ code: string; products: Product[] }> = [];
+    const affectedSet = new Set<string>();
+
+    skuMap.forEach(({ displayCode, items }) => {
+      if (items.length > 1) {
+        const sorted = sortKeepFirst(items);
+        skuGroups.push({ code: displayCode, products: sorted });
+        sorted.forEach(item => affectedSet.add(item.id));
+      }
+    });
+
+    barcodeMap.forEach(({ displayCode, items }) => {
+      if (items.length > 1) {
+        const sorted = sortKeepFirst(items);
+        barcodeGroups.push({ code: displayCode, products: sorted });
+        sorted.forEach(item => affectedSet.add(item.id));
+      }
+    });
+
+    skuGroups.sort((a, b) => b.products.length - a.products.length || a.code.localeCompare(b.code));
+    barcodeGroups.sort((a, b) => b.products.length - a.products.length || a.code.localeCompare(b.code));
+
+    return {
+      skuGroups,
+      barcodeGroups,
+      affectedProductIds: Array.from(affectedSet),
+      totalDuplicateProducts: affectedSet.size,
+    };
+  },
+  applyProductCodeFixes: (
+    fixes: Array<{ productId: string; sku: string; barcode: string }>,
+    triggerSync = true
+  ): { success: boolean; error?: string; updatedProducts: Product[]; changedCount: number } => {
+    const currentProducts = StorageService.getProducts();
+    const fixMap = new Map<string, { sku: string; barcode: string }>();
+    fixes.forEach(f => {
+      if (f && f.productId) {
+        fixMap.set(f.productId, {
+          sku: String(f.sku || '').trim(),
+          barcode: String(f.barcode || '').trim(),
+        });
+      }
+    });
+
+    if (fixMap.size === 0) {
+      return { success: true, updatedProducts: currentProducts, changedCount: 0 };
+    }
+
+    const nowIso = new Date().toISOString();
+    const changedProducts: Product[] = [];
+    const nextProducts = currentProducts.map(p => {
+      const fix = fixMap.get(p.id);
+      if (!fix) return p;
+      const nextSku = fix.sku || p.sku;
+      const nextBarcode = fix.barcode || p.barcode;
+      if (nextSku === p.sku && nextBarcode === p.barcode) {
+        return p;
+      }
+      const updated: Product = {
+        ...p,
+        sku: nextSku,
+        barcode: nextBarcode,
+        updatedAt: nowIso,
+      };
+      changedProducts.push(updated);
+      return updated;
+    });
+
+    // Verify none of the changed items collide with any other product in nextProducts
+    for (const updated of changedProducts) {
+      const dup = StorageService.findDuplicateSkuOrBarcode(
+        updated.sku,
+        updated.barcode,
+        updated.id,
+        nextProducts
+      );
+      if (dup) {
+        const label = dup.field === 'sku' ? 'SKU' : 'Barcode';
+        return {
+          success: false,
+          error: `Cannot apply: ${label} "${dup.value}" on "${updated.name}" still conflicts with "${dup.product.name}".`,
+          updatedProducts: currentProducts,
+          changedCount: 0,
+        };
+      }
+    }
+
+    StorageService.saveProducts(nextProducts, false);
+
+    // Sync each changed product via R5-safe catalog upsert so cloud stock & IMEIs are never overwritten
+    if (triggerSync && activeStorageSyncHandler?.onProductUpsert) {
+      changedProducts.forEach(prod => {
+        activeStorageSyncHandler?.onProductUpsert?.(prod);
+      });
+    }
+
+    return {
+      success: true,
+      updatedProducts: nextProducts,
+      changedCount: changedProducts.length,
+    };
+  },
+  saveProduct: (
+    product: Product,
+    changedByStaff?: string,
+    triggerSync = true
+  ): { success: boolean; error?: string; conflict?: { field: 'sku' | 'barcode'; value: string; product: Product } } => {
+    const products = StorageService.getProducts();
+    const trimmedSku = String(product.sku || '').trim();
+    const trimmedBarcode = String(product.barcode || '').trim();
+
+    const duplicate = StorageService.findDuplicateSkuOrBarcode(
+      trimmedSku,
+      trimmedBarcode,
+      product.id,
+      products
+    );
+    if (duplicate) {
+      const label = duplicate.field === 'sku' ? 'SKU' : 'Barcode';
+      const errorMsg = `Duplicate ${label} "${duplicate.value}" is already used by "${duplicate.product.name}".`;
+      console.warn(`[StorageService.saveProduct] Blocked duplicate ${duplicate.field}:`, errorMsg);
+      return { success: false, error: errorMsg, conflict: duplicate };
+    }
+
     StorageService.unrecordDeletedProductId(product.id);
     const activeLocId = StorageService.getActiveLocationId();
     const activeLocName = StorageService.getLocations().find(l => l.id === activeLocId)?.name || 'Main Store';
@@ -897,6 +1130,8 @@ export const StorageService = {
 
     const stampedProduct: Product = {
       ...product,
+      sku: trimmedSku,
+      barcode: trimmedBarcode,
       costPrice: Math.round(Number(product.costPrice) || 0),
       sellingPrice: Math.round(Number(product.sellingPrice) || 0),
       rom: product.rom || product.storage || '',
@@ -906,7 +1141,6 @@ export const StorageService = {
       ...(stampedPairs !== undefined ? { imeiPairs: stampedPairs } : {}),
       updatedAt: nowIso,
     };
-    const products = StorageService.getProducts();
     const index = products.findIndex(p => p.id === stampedProduct.id);
     let pendingBranchEntry: BranchInventory | null = null;
 
@@ -1007,6 +1241,7 @@ export const StorageService = {
     if (triggerSync && activeStorageSyncHandler?.onProductUpsert) {
       activeStorageSyncHandler.onProductUpsert(stampedProduct);
     }
+    return { success: true };
   },
   bulkSaveProducts: (newProducts: Product[], mergeDuplicates: boolean = true, triggerSync: boolean = true) => {
     if (!newProducts || !Array.isArray(newProducts) || newProducts.length === 0) return;
@@ -1030,13 +1265,15 @@ export const StorageService = {
         : rawProd.imeiPairs;
       const newProd: Product = {
         ...rawProd,
+        sku: String(rawProd.sku || '').trim(),
+        barcode: String(rawProd.barcode || '').trim(),
         ...(stampedNewPairs !== undefined ? { imeiPairs: stampedNewPairs } : {}),
       };
 
       if (mergeDuplicates) {
-        // Match exact variant
+        // Match exact variant only (or same product by SKU/barcode when it's the same variant)
         const exactMatchIndex = currentList.findIndex(p =>
-          p && (isSameProductVariant(p, newProd) || (p.sku && newProd.sku && p.sku === newProd.sku))
+          p && isSameProductVariant(p, newProd)
         );
 
         if (exactMatchIndex >= 0) {
@@ -1086,6 +1323,20 @@ export const StorageService = {
           });
           return;
         }
+      }
+
+      // Block duplicate SKU or Barcode belonging to a different catalog item
+      const duplicateCode = StorageService.findDuplicateSkuOrBarcode(
+        newProd.sku,
+        newProd.barcode,
+        newProd.id,
+        currentList
+      );
+      if (duplicateCode) {
+        console.warn(
+          `[StorageService.bulkSaveProducts] Skipped "${newProd.name}": duplicate ${duplicateCode.field} "${duplicateCode.value}" already used by "${duplicateCode.product.name}".`
+        );
+        return;
       }
 
       // Check if product with identical ID exists
@@ -3058,6 +3309,16 @@ export const StorageService = {
           affectedProducts.push(targetProduct);
         } else {
           // Create new distinct variant in inventory with exact supplier unit cost and selling price
+          // Guarantee unique SKU and Barcode against current catalog
+          const desiredSku = String(item.sku || '').trim();
+          const desiredBarcode = String(item.barcode || '').trim();
+          const safeSku = desiredSku && !StorageService.findDuplicateSkuOrBarcode(desiredSku, undefined, undefined, products)
+            ? desiredSku
+            : StorageService.generateUniqueSku(desiredSku || undefined, products);
+          const safeBarcode = desiredBarcode && !StorageService.findDuplicateSkuOrBarcode(undefined, desiredBarcode, undefined, products)
+            ? desiredBarcode
+            : StorageService.generateUniqueBarcode(products);
+
           const newProduct: Product = {
             id: item.productId && !products.some(p => p.id === item.productId)
               ? item.productId
@@ -3070,8 +3331,8 @@ export const StorageService = {
             childCategory: item.childCategory || item.variant,
             variant: item.variant || item.childCategory,
             condition: item.condition || 'brand_new',
-            sku: item.sku || `SKU-${Date.now().toString().slice(-6)}`,
-            barcode: item.barcode || `${Math.floor(100000000000 + Math.random() * 900000000000)}`,
+            sku: safeSku,
+            barcode: safeBarcode,
             costPrice: item.unitCost,
             sellingPrice: item.sellingPrice,
             stock: item.quantity,

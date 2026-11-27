@@ -57,6 +57,7 @@ import { NewProductModal } from '../modals/NewProductModal';
 import { ProductDetailModal } from '../modals/ProductDetailModal';
 import { BarcodeLabelModal } from '../modals/BarcodeLabelModal';
 import { BulkProductImportModal } from '../modals/BulkProductImportModal';
+import { DuplicateCodeFixerModal } from '../modals/DuplicateCodeFixerModal';
 import { QuarantineReportModal } from './QuarantineReportModal';
 import { QuarantineManagerModal } from './QuarantineManagerModal';
 import { WholeInventoryLogModal } from './WholeInventoryLogModal';
@@ -92,6 +93,7 @@ interface InventoryManagerProps {
   onOpenStockCheck?: () => void;
   onOpenQuarantineRma?: () => void;
   onBulkSaveProducts?: (products: Product[], mergeWithExisting: boolean) => void;
+  onProductsUpdated?: (products: Product[]) => void;
   onClearAllProducts?: () => void;
 }
 
@@ -111,6 +113,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({
   onOpenStockCheck,
   onOpenQuarantineRma,
   onBulkSaveProducts,
+  onProductsUpdated,
   onClearAllProducts,
 }) => {
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
@@ -128,6 +131,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({
   const [barcodeModalTarget, setBarcodeModalTarget] = useState<{ product: Product; imei?: string } | null>(null);
   const [isModalOpen, setIsModalOpen] = useState<boolean>(false);
   const [isBulkImportOpen, setIsBulkImportOpen] = useState<boolean>(false);
+  const [isDuplicateFixerOpen, setIsDuplicateFixerOpen] = useState<boolean>(false);
   const [isWholeLogModalOpen, setIsWholeLogModalOpen] = useState<boolean>(false);
   const [stockAdjustModalProduct, setStockAdjustModalProduct] = useState<Product | null>(null);
   const [deleteBlockInfo, setDeleteBlockInfo] = useState<{ productName: string; reasons: string[] } | null>(null);
@@ -165,6 +169,12 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({
   // Count of items currently in Quarantined status awaiting manager action
   const damageLogs = useMemo(() => StorageService.getDamageLogs(), [products]);
   const quarantinedCount = useMemo(() => damageLogs.filter(l => l.status === 'Quarantined').length, [damageLogs]);
+
+  // Live scan for pre-existing duplicate SKUs or Barcodes across inventory
+  const duplicateCodeReport = useMemo(
+    () => StorageService.scanDuplicateProductCodes(products),
+    [products]
+  );
   
   // Column Visibility Filter State
   const [visibleColumns, setVisibleColumns] = useState<Record<string, boolean>>(() => {
@@ -1347,6 +1357,26 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({
             <span>Whole Inventory Log</span>
           </button>
 
+          <button
+            id="open-duplicate-code-fixer-btn"
+            type="button"
+            onClick={() => setIsDuplicateFixerOpen(true)}
+            className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 font-bold text-xs rounded-xl border shadow-sm hover:shadow-md hover:-translate-y-0.5 transition-all cursor-pointer ${
+              duplicateCodeReport.totalDuplicateProducts > 0
+                ? 'bg-rose-600 hover:bg-rose-700 text-white border-rose-700 shadow-rose-300/60'
+                : 'bg-white hover:bg-slate-50 text-slate-700 border-slate-300'
+            }`}
+            title="Scan and auto-fix duplicate SKUs and Barcodes across your inventory"
+          >
+            <Barcode className={`w-4 h-4 shrink-0 ${duplicateCodeReport.totalDuplicateProducts > 0 ? 'text-white' : 'text-indigo-600'}`} />
+            <span>{duplicateCodeReport.totalDuplicateProducts > 0 ? 'Fix Duplicate Codes' : 'Check SKU/Barcode'}</span>
+            {duplicateCodeReport.totalDuplicateProducts > 0 && (
+              <span className="px-1.5 py-0.2 bg-white text-rose-700 font-mono text-[10px] font-black rounded-full">
+                {duplicateCodeReport.totalDuplicateProducts}
+              </span>
+            )}
+          </button>
+
           {onClearAllProducts && safeProducts.length > 0 && (
             <button
               id="clear-all-products-btn"
@@ -1385,6 +1415,33 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Live Alert Banner when Duplicate SKUs or Barcodes exist in Catalog */}
+      {duplicateCodeReport.totalDuplicateProducts > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 bg-rose-50 border border-rose-300 rounded-2xl text-xs shadow-2xs">
+          <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+            <div className="w-8 h-8 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+              <AlertTriangle className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <p className="font-bold text-rose-950">
+                Duplicate SKU / Barcode Detected on {duplicateCodeReport.totalDuplicateProducts} Inventory Items
+              </p>
+              <p className="text-[11px] text-rose-800">
+                Found <strong>{duplicateCodeReport.skuGroups.length}</strong> duplicate SKU group{duplicateCodeReport.skuGroups.length === 1 ? '' : 's'} and{' '}
+                <strong>{duplicateCodeReport.barcodeGroups.length}</strong> duplicate Barcode group{duplicateCodeReport.barcodeGroups.length === 1 ? '' : 's'}. Review and auto-fix them in 1 click while keeping original labels intact.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setIsDuplicateFixerOpen(true)}
+            className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs rounded-xl shadow-xs transition-all cursor-pointer whitespace-nowrap shrink-0"
+          >
+            Inspect &amp; Fix Duplicates
+          </button>
+        </div>
+      )}
 
       {/* Real-Time Scan Feedback Banner */}
       {scannedFeedback && (
@@ -3085,10 +3142,13 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({
           settings={settings}
           products={products}
           editingProduct={editingProduct}
+          keepOpenOnAdd={!editingProduct}
           onClose={() => setIsModalOpen(false)}
           onSave={(prod) => {
             onSaveProduct(prod);
-            setIsModalOpen(false);
+            if (editingProduct) {
+              setIsModalOpen(false);
+            }
           }}
         />
       )}
@@ -3104,6 +3164,26 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({
               onBulkSaveProducts(importedProducts, mergeWithExisting);
             } else {
               StorageService.bulkSaveProducts(importedProducts, mergeWithExisting);
+            }
+          }}
+        />
+      )}
+
+      {/* Duplicate SKU & Barcode Scanner / Fixer Modal */}
+      {isDuplicateFixerOpen && (
+        <DuplicateCodeFixerModal
+          products={products}
+          settings={settings}
+          onClose={() => setIsDuplicateFixerOpen(false)}
+          onFixed={(updatedProducts) => {
+            if (onProductsUpdated) {
+              onProductsUpdated(updatedProducts);
+            } else {
+              // Fallback: notify parent via save if onProductsUpdated wasn't passed
+              const refreshed = StorageService.getProducts();
+              if (refreshed.length > 0 && onBulkSaveProducts) {
+                onBulkSaveProducts([], true);
+              }
             }
           }}
         />
