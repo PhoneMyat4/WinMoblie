@@ -2752,10 +2752,10 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
           </div>
 
           {/* Barcode & Warranty */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-start">
             <div>
-              <div className="flex items-center justify-between mb-1">
-                <label className="block text-xs font-semibold text-slate-700">Barcode / UPC</label>
+              <div className="h-5 mb-1 flex items-center justify-between gap-1.5">
+                <label className="block text-xs font-semibold text-slate-700 truncate whitespace-nowrap">Barcode / UPC</label>
                 {duplicateBarcodeProduct && (
                   <button
                     type="button"
@@ -2763,11 +2763,11 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
                       setBarcode(StorageService.generateUniqueBarcode(catalogProductPool));
                       setFormError(null);
                     }}
-                    className="inline-flex items-center gap-1 text-[10px] font-bold text-indigo-600 hover:text-indigo-800 cursor-pointer"
+                    className="inline-flex items-center gap-1 text-[10px] font-bold text-indigo-600 hover:text-indigo-800 cursor-pointer shrink-0 whitespace-nowrap"
                     title="Generate a unique barcode"
                   >
                     <RefreshCw className="w-3 h-3" />
-                    New Code
+                    New
                   </button>
                 )}
               </div>
@@ -2779,7 +2779,7 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
                     setBarcode(e.target.value);
                     if (formError) setFormError(null);
                   }}
-                  className={`w-full px-3 py-2 border rounded-lg text-xs font-mono text-slate-900 focus:outline-hidden focus:ring-2 ${
+                  className={`h-9 w-full px-3 py-2 border rounded-lg text-xs font-mono text-slate-900 focus:outline-hidden focus:ring-2 ${
                     duplicateBarcodeProduct
                       ? 'border-rose-500 bg-rose-50/60 focus:ring-rose-500'
                       : 'border-slate-300 focus:ring-indigo-500'
@@ -2798,15 +2798,8 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
             </div>
 
             <div>
-              <div className="flex items-center justify-between mb-1">
-                <div className="flex items-center gap-1.5">
-                  <label className="block text-xs font-semibold text-slate-700">SKU / Item Code</label>
-                  {isSkuAutoSync && !editingProduct && !matchedExactVariant && (
-                    <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.2 rounded">
-                      Auto
-                    </span>
-                  )}
-                </div>
+              <div className="h-5 mb-1 flex items-center justify-between gap-1.5">
+                <label className="block text-xs font-semibold text-slate-700 truncate whitespace-nowrap">SKU / Item Code</label>
                 {!matchedExactVariant && (
                   <button
                     type="button"
@@ -2821,15 +2814,17 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
                       );
                       setFormError(null);
                     }}
-                    className={`inline-flex items-center gap-1 text-[10px] font-bold cursor-pointer ${
+                    className={`inline-flex items-center gap-1 text-[10px] font-bold cursor-pointer shrink-0 whitespace-nowrap px-1.5 py-0.5 rounded border ${
                       duplicateSkuProduct
-                        ? 'text-rose-600 hover:text-rose-800'
-                        : 'text-indigo-600 hover:text-indigo-800'
+                        ? 'text-rose-600 bg-rose-50 border-rose-200 hover:text-rose-800'
+                        : isSkuAutoSync && !editingProduct
+                          ? 'text-emerald-700 bg-emerald-50 border-emerald-200 hover:bg-emerald-100'
+                          : 'text-indigo-600 bg-indigo-50 border-indigo-200 hover:bg-indigo-100'
                     }`}
                     title="Auto-generate structured SKU from Subcategory, Brand, Model, and Child Category / Color"
                   >
-                    <RefreshCw className="w-3 h-3" />
-                    {duplicateSkuProduct ? 'New SKU' : 'Auto SKU'}
+                    <RefreshCw className="w-2.5 h-2.5" />
+                    {duplicateSkuProduct ? 'New' : 'Auto'}
                   </button>
                 )}
               </div>
@@ -2842,7 +2837,7 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
                   setSku(e.target.value);
                   if (formError) setFormError(null);
                 }}
-                className={`w-full px-3 py-2 border rounded-lg text-xs font-mono text-slate-900 focus:outline-hidden focus:ring-2 ${
+                className={`h-9 w-full px-3 py-2 border rounded-lg text-xs font-mono text-slate-900 focus:outline-hidden focus:ring-2 ${
                   duplicateSkuProduct
                     ? 'border-rose-500 bg-rose-50/60 focus:ring-rose-500'
                     : 'border-slate-300 focus:ring-indigo-500'
@@ -2860,7 +2855,9 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Warranty Period (Months)</label>
+              <div className="h-5 mb-1 flex items-center justify-between gap-1.5">
+                <label className="block text-xs font-semibold text-slate-700 truncate whitespace-nowrap">Warranty Period (Months)</label>
+              </div>
               <input
                 type="number"
                 placeholder="0"
@@ -2868,7 +2865,7 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
                 onFocus={(e) => e.target.select()}
                 onClick={(e) => e.currentTarget.select()}
                 onChange={(e) => setWarrantyMonths(e.target.value === '' ? 0 : parseInt(e.target.value) || 0)}
-                className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs text-slate-900"
+                className="h-9 w-full px-3 py-2 border border-slate-300 rounded-lg text-xs text-slate-900"
               />
             </div>
           </div>

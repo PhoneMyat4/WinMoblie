@@ -2928,18 +2928,18 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
                 )}
 
                 {/* SKU, Barcode, Warranty & Min Stock */}
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 bg-white p-3.5 rounded-xl border border-slate-200">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 items-start bg-white p-3.5 rounded-xl border border-slate-200">
                   <div>
-                    <div className="flex items-center justify-between mb-1">
-                      <label className="block text-[11px] font-bold text-slate-700">Barcode</label>
+                    <div className="h-5 mb-1 flex items-center justify-between gap-1">
+                      <label className="block text-[11px] font-bold text-slate-700 truncate whitespace-nowrap">Barcode</label>
                       {duplicatePurchaseBarcode && (
                         <button
                           type="button"
                           onClick={() => {
-                            setItemBarcode(StorageService.generateUniqueBarcode(products));
+                            setItemBarcode(StorageService.generateUniqueBarcode(purchaseCodePool));
                             setItemFormError(null);
                           }}
-                          className="inline-flex items-center gap-0.5 text-[10px] font-bold text-indigo-600 hover:text-indigo-800 cursor-pointer"
+                          className="inline-flex items-center gap-0.5 text-[10px] font-bold text-indigo-600 hover:text-indigo-800 cursor-pointer shrink-0 whitespace-nowrap"
                         >
                           <RefreshCw className="w-2.5 h-2.5" />
                           New
@@ -2953,7 +2953,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
                         setItemBarcode(e.target.value);
                         if (itemFormError) setItemFormError(null);
                       }}
-                      className={`w-full px-2.5 py-1.5 border rounded-lg text-xs font-mono focus:outline-hidden focus:ring-2 ${
+                      className={`h-8 w-full px-2.5 py-1.5 border rounded-lg text-xs font-mono focus:outline-hidden focus:ring-2 ${
                         duplicatePurchaseBarcode
                           ? 'border-rose-500 bg-rose-50/60 focus:ring-rose-500'
                           : 'border-slate-300 focus:ring-indigo-500'
@@ -2966,15 +2966,8 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
                     )}
                   </div>
                   <div>
-                    <div className="flex items-center justify-between mb-1">
-                      <div className="flex items-center gap-1">
-                        <label className="block text-[11px] font-bold text-slate-700">SKU Code</label>
-                        {isItemSkuAutoSync && !resolvedExistingPurchaseMatch && (
-                          <span className="text-[9px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1 rounded">
-                            Auto
-                          </span>
-                        )}
-                      </div>
+                    <div className="h-5 mb-1 flex items-center justify-between gap-1">
+                      <label className="block text-[11px] font-bold text-slate-700 truncate whitespace-nowrap">SKU Code</label>
                       {!resolvedExistingPurchaseMatch && (
                         <button
                           type="button"
@@ -2985,10 +2978,12 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
                             );
                             setItemFormError(null);
                           }}
-                          className={`inline-flex items-center gap-0.5 text-[10px] font-bold cursor-pointer ${
+                          className={`inline-flex items-center gap-0.5 text-[10px] font-bold cursor-pointer shrink-0 whitespace-nowrap px-1.5 py-0.5 rounded border ${
                             duplicatePurchaseSku
-                              ? 'text-rose-600 hover:text-rose-800'
-                              : 'text-indigo-600 hover:text-indigo-800'
+                              ? 'text-rose-600 bg-rose-50 border-rose-200 hover:text-rose-800'
+                              : isItemSkuAutoSync
+                                ? 'text-emerald-700 bg-emerald-50 border-emerald-200 hover:bg-emerald-100'
+                                : 'text-indigo-600 bg-indigo-50 border-indigo-200 hover:bg-indigo-100'
                           }`}
                           title="Auto-generate structured SKU from Subcategory, Brand, Model, and Child Category / Color"
                         >
@@ -3006,7 +3001,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
                         setItemSku(e.target.value);
                         if (itemFormError) setItemFormError(null);
                       }}
-                      className={`w-full px-2.5 py-1.5 border rounded-lg text-xs font-mono focus:outline-hidden focus:ring-2 ${
+                      className={`h-8 w-full px-2.5 py-1.5 border rounded-lg text-xs font-mono focus:outline-hidden focus:ring-2 ${
                         duplicatePurchaseSku
                           ? 'border-rose-500 bg-rose-50/60 focus:ring-rose-500'
                           : 'border-slate-300 focus:ring-indigo-500'
@@ -3019,7 +3014,9 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
                     )}
                   </div>
                   <div>
-                    <label className="block text-[11px] font-bold text-slate-700 mb-1">Warranty (Months)</label>
+                    <div className="h-5 mb-1 flex items-center justify-between gap-1">
+                      <label className="block text-[11px] font-bold text-slate-700 truncate whitespace-nowrap">Warranty (Months)</label>
+                    </div>
                     <input
                       type="number"
                       min="0"
@@ -3031,11 +3028,13 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
                         const val = e.target.value;
                         setItemWarrantyMonths(val === '' ? 0 : Math.max(0, parseInt(val) || 0));
                       }}
-                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs font-mono focus:ring-2 focus:ring-indigo-500 outline-hidden"
+                      className="h-8 w-full px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs font-mono focus:ring-2 focus:ring-indigo-500 outline-hidden"
                     />
                   </div>
                   <div>
-                    <label className="block text-[11px] font-bold text-slate-700 mb-1">Min Stock Alert</label>
+                    <div className="h-5 mb-1 flex items-center justify-between gap-1">
+                      <label className="block text-[11px] font-bold text-slate-700 truncate whitespace-nowrap">Min Stock Alert</label>
+                    </div>
                     <input
                       type="number"
                       min="0"
@@ -3047,7 +3046,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
                         const val = e.target.value;
                         setItemMinStockAlert(val === '' ? 0 : Math.max(0, parseInt(val, 10) || 0));
                       }}
-                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs font-mono focus:ring-2 focus:ring-indigo-500 outline-hidden"
+                      className="h-8 w-full px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs font-mono focus:ring-2 focus:ring-indigo-500 outline-hidden"
                     />
                   </div>
                 </div>
