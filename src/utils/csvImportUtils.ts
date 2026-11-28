@@ -908,10 +908,21 @@ export function parseBulkCsvProducts(
       if (matchedExistingProduct?.sku) {
         sku = matchedExistingProduct.sku;
       } else {
-        let candidate = generateVariantSku(brand || 'ITEM', rawName, ram, rom, color);
-        let suffixCounter = 1;
+        const baseCandidate = generateVariantSku({
+          category,
+          subCategory,
+          brand,
+          model: rawName,
+          name: rawName,
+          childCategory,
+          color,
+          ram,
+          rom,
+        });
+        let candidate = baseCandidate;
+        let suffixCounter = 2;
         while (existingSkuMap.has(candidate.toLowerCase()) || seenBatchSkus.has(candidate.toLowerCase())) {
-          candidate = `${generateVariantSku(brand || 'ITEM', rawName, ram, rom, color)}-${suffixCounter++}`;
+          candidate = `${baseCandidate}-${suffixCounter++}`;
         }
         sku = candidate;
       }

@@ -84,7 +84,8 @@ import {
   formatVariantSpecsSummary,
   extractNormalizedRam,
   extractNormalizedRom,
-  normalizeVariantText
+  normalizeVariantText,
+  StructuredSkuSpecs
 } from '../../utils/variantUtils';
 import { BoxScannerModal } from '../modals/BoxScannerModal';
 import { PreOrderPickerModal } from '../modals/PreOrderPickerModal';
@@ -214,7 +215,8 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
   const [itemColor, setItemColor] = useState<string>('Black');
   const [itemBatteryHealth, setItemBatteryHealth] = useState<number>(100);
   const [itemBarcode, setItemBarcode] = useState<string>(() => StorageService.generateUniqueBarcode(products));
-  const [itemSku, setItemSku] = useState<string>(() => StorageService.generateUniqueSku(undefined, products));
+  const [itemSku, setItemSku] = useState<string>('');
+  const [isItemSkuAutoSync, setIsItemSkuAutoSync] = useState<boolean>(true);
   const [itemFormError, setItemFormError] = useState<string | null>(null);
   const [itemWarrantyMonths, setItemWarrantyMonths] = useState<number>(12);
   const [itemMinStockAlert, setItemMinStockAlert] = useState<number>(0);
@@ -238,6 +240,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
   const [isItemModelDropdownOpen, setIsItemModelDropdownOpen] = useState<boolean>(false);
   const itemModelInputRef = useRef<HTMLInputElement>(null);
   const itemModelDropdownRef = useRef<HTMLDivElement>(null);
+  const loadedFromExistingPurchaseRef = useRef<string | null>(null);
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -444,6 +447,52 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
     return Array.from(nameSet).sort((a, b) => a.localeCompare(b));
   }, [availableModels, products, itemCategory, itemBrand]);
 
+  // Combined pool of catalog products + current draft PO items for collision-free code generation
+  const purchaseCodePool = useMemo<Product[]>(
+    () => [
+      ...products,
+      ...purchaseItems.map((line, idx) => ({
+        id: line.productId || `draft-line-${idx}`,
+        name: line.name,
+        brand: line.brand,
+        category: line.category,
+        sku: line.sku || '',
+        barcode: line.barcode || '',
+        costPrice: line.unitCost,
+        sellingPrice: line.sellingPrice,
+        stock: line.quantity,
+      } as Product)),
+    ],
+    [products, purchaseItems]
+  );
+
+  // Reset all item-specific fields (cost, sell price, qty, barcode, SKU, specs, IMEIs, warranty, description)
+  const resetPurchaseItemDetails = (pool: Product[] = purchaseCodePool) => {
+    loadedFromExistingPurchaseRef.current = null;
+    setSelectedExistingProdId('');
+    setItemCondition('brand_new');
+    setItemRam('-');
+    setItemRom('128GB');
+    setItemColor('Black');
+    setItemBatteryHealth(100);
+    setItemUnitCost(0);
+    setItemSellingPrice(0);
+    setItemQty(1);
+    setItemWarrantyMonths(12);
+    setItemMinStockAlert(0);
+    setItemDescription('');
+    setItemIsFoc(false);
+    setItemFocType('supplier_bonus');
+    setItemImeiPairs([]);
+    setNewImei1Input('');
+    setNewImei2Input('');
+    setItemBarcode(StorageService.generateUniqueBarcode(pool));
+    setIsItemSkuAutoSync(true);
+    setItemSku('');
+    setItemFormError(null);
+    setActiveImportedPreOrder(null);
+  };
+
   // Category Change Handler: resets fields when switching to another category
   const handleCategoryChange = (newCat: ProductCategory) => {
     setItemCategory(newCat);
@@ -452,15 +501,22 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
     setItemBrand('');
     setItemModel('');
     setItemName('');
-    setItemColor('');
-    setSelectedExistingProdId('');
+    resetPurchaseItemDetails();
   };
 
   // Subcategory Change Handler (create-able and search-able text box)
   const handleSubCategoryChange = (newSub: string) => {
     setItemSubCategory(newSub);
+    if (!newSub.trim()) {
+      setItemChildCategory('');
+      setItemBrand('');
+      setItemModel('');
+      setItemName('');
+      resetPurchaseItemDetails();
+      return;
+    }
     // If brand is set, check if brand is valid under new subcategory
-    if (itemBrand && newSub && newSub.trim()) {
+    if (itemBrand && newSub.trim()) {
       const validBrandsForSub = getBrandsForCategory(itemCategory, newSub);
       const hasCatalogProduct = products.some(
         p => canonicalCategory(p.category) === canonicalCategory(itemCategory) &&
@@ -468,10 +524,24 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
              (!p.subCategory || p.subCategory.trim().toLowerCase() === newSub.trim().toLowerCase())
       );
       if (validBrandsForSub.length > 0 && !validBrandsForSub.some(b => b.toLowerCase() === itemBrand.trim().toLowerCase()) && !hasCatalogProduct) {
+        setItemChildCategory('');
         setItemBrand('');
         setItemModel('');
         setItemName('');
-        setSelectedExistingProdId('');
+        resetPurchaseItemDetails();
+      }
+    }
+  };
+
+  // Child Category Change Handler
+  const handleChildCategoryChange = (newChild: string) => {
+    setItemChildCategory(newChild);
+    if (!newChild.trim() || loadedFromExistingPurchaseRef.current || selectedExistingProdId) {
+      if (!newChild.trim()) {
+        setItemBrand('');
+        setItemModel('');
+        setItemName('');
+        resetPurchaseItemDetails();
       }
     }
   };
@@ -479,10 +549,19 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
   // Brand Change Handler (create-able and search-able text box)
   const handleBrandChange = (newBrand: string) => {
     setItemBrand(newBrand);
-    if (selectedExistingProdId) {
-      const existing = products.find(p => p.id === selectedExistingProdId);
+    if (!newBrand.trim()) {
+      setItemModel('');
+      setItemName('');
+      resetPurchaseItemDetails();
+      return;
+    }
+    if (selectedExistingProdId || loadedFromExistingPurchaseRef.current) {
+      const targetId = selectedExistingProdId || loadedFromExistingPurchaseRef.current;
+      const existing = products.find(p => p.id === targetId);
       if (existing && existing.brand.toLowerCase() !== newBrand.trim().toLowerCase()) {
-        setSelectedExistingProdId('');
+        setItemModel('');
+        setItemName('');
+        resetPurchaseItemDetails();
       }
     }
   };
@@ -596,6 +675,80 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
     return null;
   }, [itemSku, resolvedExistingPurchaseMatch, products, purchaseItems]);
 
+  const buildPurchaseSkuSpecs = (overrides?: Partial<StructuredSkuSpecs>): StructuredSkuSpecs => ({
+    category: itemCategory,
+    subCategory: itemSubCategory,
+    brand: itemBrand,
+    model: itemModel || itemName,
+    name: itemName,
+    childCategory: itemChildCategory,
+    color: itemColor,
+    ram: itemRam,
+    rom: itemRom,
+    ...overrides,
+  });
+
+  // Live Auto-SKU Generation for Purchase Order item form:
+  // Generates "{SHORT_SUBCAT}-{BRAND}-{MODEL}-{CHILDCAT or COLOR}" when complete item details are entered.
+  useEffect(() => {
+    if (resolvedExistingPurchaseMatch || !isItemSkuAutoSync) return;
+    const hasBrand = Boolean(itemBrand.trim());
+    const hasModel = Boolean((itemModel || itemName).trim());
+
+    if (!hasBrand || !hasModel) {
+      if (itemSku) setItemSku('');
+      return;
+    }
+
+    const generated = StorageService.generateUniqueSku(
+      buildPurchaseSkuSpecs(),
+      purchaseCodePool
+    );
+    if (generated && generated !== itemSku) {
+      setItemSku(generated);
+    }
+  }, [
+    resolvedExistingPurchaseMatch,
+    isItemSkuAutoSync,
+    itemCategory,
+    itemSubCategory,
+    itemBrand,
+    itemModel,
+    itemName,
+    itemChildCategory,
+    itemColor,
+    itemRam,
+    itemRom,
+    purchaseCodePool,
+    itemSku,
+  ]);
+
+  // If user selected an existing product/variant in PO form and changed specs so it is now a NEW variant,
+  // automatically replace the copied SKU/Barcode with fresh unique codes
+  useEffect(() => {
+    if (matchedExactVariant || !loadedFromExistingPurchaseRef.current) return;
+    const sourceProd = products.find(p => p.id === loadedFromExistingPurchaseRef.current);
+    if (!sourceProd) return;
+    const sameSku = itemSku.trim() && sourceProd.sku && itemSku.trim().toLowerCase() === sourceProd.sku.trim().toLowerCase();
+    const sameBarcode = itemBarcode.trim() && sourceProd.barcode && itemBarcode.trim().toLowerCase() === sourceProd.barcode.trim().toLowerCase();
+    if (sameSku) {
+      setIsItemSkuAutoSync(true);
+      setItemSku(
+        StorageService.generateUniqueSku(
+          buildPurchaseSkuSpecs(),
+          purchaseCodePool
+        )
+      );
+    }
+    if (sameBarcode) {
+      setItemBarcode(StorageService.generateUniqueBarcode(purchaseCodePool));
+    }
+    if (sameSku || sameBarcode) {
+      loadedFromExistingPurchaseRef.current = null;
+      setSelectedExistingProdId('');
+    }
+  }, [matchedExactVariant, products, purchaseCodePool, itemSku, itemBarcode, itemCategory, itemSubCategory, itemBrand, itemModel, itemName, itemChildCategory, itemRam, itemRom, itemColor]);
+
   const sisterVariants = useMemo(() => {
     if (!itemName.trim()) return [];
     return findSisterVariants(products, itemName, itemBrand);
@@ -639,13 +792,18 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
       });
     }
 
-    const freshSku = generateVariantSku(
-      specs.brand || itemBrand,
-      specs.model || itemName,
-      specs.ram && specs.ram !== '-' ? specs.ram : undefined,
-      specs.rom || itemRom,
-      specs.color || itemColor
+    const freshSku = StorageService.generateUniqueSku(
+      buildPurchaseSkuSpecs({
+        brand: specs.brand || itemBrand,
+        model: specs.model || itemName,
+        name: specs.model || itemName,
+        ram: specs.ram && specs.ram !== '-' ? specs.ram : undefined,
+        rom: specs.rom || itemRom,
+        color: specs.color || itemColor,
+      }),
+      purchaseCodePool
     );
+    setIsItemSkuAutoSync(true);
     setItemSku(freshSku);
   };
 
@@ -694,13 +852,19 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
       setItemBarcode(order.allocatedBarcode);
     }
 
-    const freshSku = generateVariantSku(
-      order.brand || itemBrand,
-      order.phoneModel,
-      order.ram && order.ram !== '-' ? order.ram : undefined,
-      order.rom,
-      order.color
+    const freshSku = StorageService.generateUniqueSku(
+      buildPurchaseSkuSpecs({
+        category: 'brand_new_phones',
+        brand: order.brand || itemBrand,
+        model: order.phoneModel,
+        name: order.phoneModel,
+        ram: order.ram && order.ram !== '-' ? order.ram : undefined,
+        rom: order.rom,
+        color: order.color,
+      }),
+      purchaseCodePool
     );
+    setIsItemSkuAutoSync(true);
     setItemSku(freshSku);
 
     setActiveImportedPreOrder(order);
@@ -720,7 +884,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
     setItemModel(val);
     const trimmed = val.trim();
     if (!trimmed) {
-      setSelectedExistingProdId('');
+      resetPurchaseItemDetails();
       return;
     }
 
@@ -753,6 +917,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
     });
 
     if (exactMatch) {
+      loadedFromExistingPurchaseRef.current = exactMatch.id;
       setSelectedExistingProdId(exactMatch.id);
       if (!itemBrand && exactMatch.brand) setItemBrand(exactMatch.brand);
       setItemCategory(canonicalCategory(exactMatch.category));
@@ -763,7 +928,10 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
       if (exactMatch.rom || exactMatch.storage) setItemRom(exactMatch.rom || exactMatch.storage || '128GB');
       if (exactMatch.color) setItemColor(exactMatch.color);
       if (exactMatch.barcode) setItemBarcode(exactMatch.barcode);
-      if (exactMatch.sku) setItemSku(exactMatch.sku);
+      if (exactMatch.sku) {
+        setIsItemSkuAutoSync(false);
+        setItemSku(exactMatch.sku);
+      }
       if (exactMatch.costPrice) setItemUnitCost(exactMatch.costPrice);
       if (exactMatch.sellingPrice) setItemSellingPrice(exactMatch.sellingPrice);
       if (exactMatch.warrantyMonths !== undefined) setItemWarrantyMonths(exactMatch.warrantyMonths);
@@ -774,6 +942,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
   };
 
   const handleSelectSisterVariant = (v: Product) => {
+    loadedFromExistingPurchaseRef.current = v.id;
     setSelectedExistingProdId(v.id);
     setItemName(v.name);
     setItemModel(v.model || v.name);
@@ -786,20 +955,28 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
     if (v.rom || v.storage) setItemRom(v.rom || v.storage || '128GB');
     if (v.color) setItemColor(v.color);
     if (v.barcode) setItemBarcode(v.barcode);
-    if (v.sku) setItemSku(v.sku);
+    if (v.sku) {
+      setIsItemSkuAutoSync(false);
+      setItemSku(v.sku);
+    }
     if (v.costPrice) setItemUnitCost(v.costPrice);
     if (v.sellingPrice) setItemSellingPrice(v.sellingPrice);
     if (v.warrantyMonths !== undefined) setItemWarrantyMonths(v.warrantyMonths);
     if (v.minStockAlert !== undefined) setItemMinStockAlert(v.minStockAlert);
     if (v.dualImei !== undefined) setItemDualImei(v.dualImei);
+    setItemFormError(null);
   };
 
   const handleSelectExistingProduct = (prodId: string) => {
     setSelectedExistingProdId(prodId);
-    if (!prodId) return;
+    if (!prodId) {
+      resetPurchaseItemDetails();
+      return;
+    }
 
     const prod = products.find(p => p.id === prodId);
     if (prod) {
+      loadedFromExistingPurchaseRef.current = prod.id;
       setItemName(prod.name);
       setItemModel(prod.model || prod.name);
       setItemBrand(prod.brand);
@@ -812,6 +989,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
       setItemColor(prod.color || 'Black');
       setItemBatteryHealth(prod.batteryHealth || 100);
       setItemBarcode(prod.barcode);
+      setIsItemSkuAutoSync(false);
       setItemSku(prod.sku);
       setItemWarrantyMonths(prod.warrantyMonths !== undefined ? prod.warrantyMonths : 12);
       setItemMinStockAlert(prod.minStockAlert !== undefined ? prod.minStockAlert : 0);
@@ -820,6 +998,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
       setItemSellingPrice(prod.sellingPrice);
       setItemDualImei(prod.dualImei ?? true);
       setItemImeiPairs([]);
+      setItemFormError(null);
     }
   };
 
@@ -864,31 +1043,14 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
     setItemQty(updated.length);
   };
 
-  const handleResetItemForm = () => {
-    setSelectedExistingProdId('');
+  const handleResetItemForm = (extraPool?: Product[]) => {
     setItemName('');
     setItemBrand('');
     setItemModel('');
     setItemCategory('brand_new_phones');
     setItemSubCategory('');
     setItemChildCategory('');
-    setItemCondition('brand_new');
-    setItemRam('-');
-    setItemRom('128GB');
-    setItemColor('Black');
-    setItemBatteryHealth(100);
-    setItemUnitCost(0);
-    setItemSellingPrice(0);
-    setItemQty(1);
-    setItemIsFoc(false);
-    setItemFocType('supplier_bonus');
-    setItemImeiPairs([]);
-    setNewImei1Input('');
-    setNewImei2Input('');
-    setItemBarcode(StorageService.generateUniqueBarcode(products));
-    setItemSku(StorageService.generateUniqueSku(undefined, products));
-    setItemFormError(null);
-    setActiveImportedPreOrder(null);
+    resetPurchaseItemDetails(extraPool ?? purchaseCodePool);
   };
 
   const handleAddItemToPurchase = () => {
@@ -948,8 +1110,11 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
       storage: isPhone ? itemRom : (existingMatch?.storage || existingMatch?.rom || undefined),
       color: isPhone ? itemColor : (existingMatch?.color || undefined),
       batteryHealth: isPhone ? itemBatteryHealth : (existingMatch?.batteryHealth || undefined),
-      barcode: itemBarcode.trim() || existingMatch?.barcode,
-      sku: itemSku.trim() || existingMatch?.sku,
+      barcode: itemBarcode.trim() || existingMatch?.barcode || StorageService.generateUniqueBarcode(purchaseCodePool),
+      sku:
+        itemSku.trim() ||
+        existingMatch?.sku ||
+        StorageService.generateUniqueSku(buildPurchaseSkuSpecs(), purchaseCodePool),
       warrantyMonths: itemWarrantyMonths !== undefined ? itemWarrantyMonths : existingMatch?.warrantyMonths,
       minStockAlert: itemMinStockAlert !== undefined ? itemMinStockAlert : existingMatch?.minStockAlert,
       description: itemDescription || existingMatch?.description,
@@ -968,7 +1133,20 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
     };
 
     setPurchaseItems(prev => [...prev, newItem]);
-    handleResetItemForm();
+    handleResetItemForm([
+      ...purchaseCodePool,
+      {
+        id: newItem.productId,
+        name: newItem.name,
+        brand: newItem.brand,
+        category: newItem.category,
+        sku: newItem.sku || '',
+        barcode: newItem.barcode || '',
+        costPrice: newItem.unitCost,
+        sellingPrice: newItem.sellingPrice,
+        stock: newItem.quantity,
+      } as Product,
+    ]);
   };
 
   const handleRemovePurchaseItem = (index: number) => {
@@ -2229,7 +2407,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
 
                     <button
                       type="button"
-                      onClick={handleResetItemForm}
+                      onClick={() => handleResetItemForm()}
                       className="text-xs text-slate-500 hover:text-slate-800 font-semibold px-2 py-1"
                     >
                       Reset Form
@@ -2326,13 +2504,13 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
                           list="po-childcategory-list"
                           placeholder={itemSubCategory ? `Type ${itemSubCategory} child category...` : 'Type child category / variant...'}
                           value={itemChildCategory}
-                          onChange={(e) => setItemChildCategory(e.target.value)}
+                          onChange={(e) => handleChildCategoryChange(e.target.value)}
                           className="h-9 w-full pl-3 pr-8 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-semibold text-slate-900 focus:ring-2 focus:ring-indigo-500"
                         />
                         {itemChildCategory && (
                           <button
                             type="button"
-                            onClick={() => setItemChildCategory('')}
+                            onClick={() => handleChildCategoryChange('')}
                             title="Clear Variant"
                             className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-full transition-colors cursor-pointer"
                           >
@@ -2789,25 +2967,42 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
                   </div>
                   <div>
                     <div className="flex items-center justify-between mb-1">
-                      <label className="block text-[11px] font-bold text-slate-700">SKU Code</label>
-                      {duplicatePurchaseSku && (
+                      <div className="flex items-center gap-1">
+                        <label className="block text-[11px] font-bold text-slate-700">SKU Code</label>
+                        {isItemSkuAutoSync && !resolvedExistingPurchaseMatch && (
+                          <span className="text-[9px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1 rounded">
+                            Auto
+                          </span>
+                        )}
+                      </div>
+                      {!resolvedExistingPurchaseMatch && (
                         <button
                           type="button"
                           onClick={() => {
-                            setItemSku(StorageService.generateUniqueSku(undefined, products));
+                            setIsItemSkuAutoSync(true);
+                            setItemSku(
+                              StorageService.generateUniqueSku(buildPurchaseSkuSpecs(), purchaseCodePool)
+                            );
                             setItemFormError(null);
                           }}
-                          className="inline-flex items-center gap-0.5 text-[10px] font-bold text-indigo-600 hover:text-indigo-800 cursor-pointer"
+                          className={`inline-flex items-center gap-0.5 text-[10px] font-bold cursor-pointer ${
+                            duplicatePurchaseSku
+                              ? 'text-rose-600 hover:text-rose-800'
+                              : 'text-indigo-600 hover:text-indigo-800'
+                          }`}
+                          title="Auto-generate structured SKU from Subcategory, Brand, Model, and Child Category / Color"
                         >
                           <RefreshCw className="w-2.5 h-2.5" />
-                          New
+                          {duplicatePurchaseSku ? 'New' : 'Auto'}
                         </button>
                       )}
                     </div>
                     <input
                       type="text"
                       value={itemSku}
+                      placeholder={isPhone ? 'Auto: SUB-BRAND-MODEL-COLOR' : 'Auto: SUB-BRAND-MODEL-CHILD'}
                       onChange={(e) => {
+                        setIsItemSkuAutoSync(false);
                         setItemSku(e.target.value);
                         if (itemFormError) setItemFormError(null);
                       }}

@@ -184,25 +184,280 @@ export const findSisterVariants = (
   });
 };
 
+export interface StructuredSkuSpecs {
+  category?: ProductCategory | string;
+  subCategory?: string;
+  brand?: string;
+  model?: string;
+  name?: string;
+  childCategory?: string;
+  variant?: string;
+  color?: string;
+  ram?: string;
+  rom?: string;
+  storage?: string;
+}
+
+const SKU_SUBCATEGORY_ABBREV: Array<[RegExp, string]> = [
+  // Phones
+  [/\bflagship\b/i, 'FLG'],
+  [/\bmid[\s-]*range\b/i, 'MID'],
+  [/\bbudget\b|\bentry\b/i, 'BDG'],
+  [/\bfoldable\b|\bflip\b/i, 'FLD'],
+  [/\bgaming\b/i, 'GMG'],
+  [/\bgrade\s*a\+/i, 'GAP'],
+  [/\bgrade\s*a\b/i, 'GA'],
+  [/\bgrade\s*b\b/i, 'GB'],
+  [/\bgrade\s*c\b/i, 'GC'],
+  [/\brefurb/i, 'REF'],
+  [/\bsecond[\s-]*hand\b|\bpre[\s-]*owned\b|\bused\b/i, 'USED'],
+  // Accessories & Gadgets
+  [/\bpower\s*bank\b|\bpowerbank\b/i, 'PB'],
+  [/\bfast\s*charg|\bcharg|\badapter\b|\bgan\b/i, 'CHG'],
+  [/\bscreen\s*protector|\btempered\s*glass\b|\bglass\b/i, 'SP'],
+  [/\bearbud|\btws\b|\bairpod/i, 'EBD'],
+  [/\bearphone|\bheadset\b/i, 'EAR'],
+  [/\bheadphone/i, 'HP'],
+  [/\bspeaker|\bsoundbar\b/i, 'SPK'],
+  [/\baudio\b/i, 'AUD'],
+  [/\bcable|\bcord\b|\bconnector/i, 'CBL'],
+  [/\bcase|\bcover\b|\bpouch\b/i, 'CAS'],
+  [/\bcar\s*mount|\bmount|\bholder|\bstand\b/i, 'HLD'],
+  [/\bsmart\s*watch|\bwatch\b|\bfitness\s*band\b|\bwearable/i, 'SW'],
+  [/\bmemory\s*card|\bsd\s*card|\btf\s*card/i, 'MEM'],
+  [/\bflash\s*drive|\busb\s*drive|\bpendrive\b/i, 'USB'],
+  [/\bmicrophone|\bmic\b/i, 'MIC'],
+  [/\btripod|\bselfie/i, 'TRP'],
+  [/\bbattery\b/i, 'BAT'],
+  [/\bkeyboard\b/i, 'KB'],
+  [/\bmouse\b/i, 'MS'],
+  [/\brouter|\bwifi\b/i, 'NET'],
+  [/\bfan\b|\bcooler\b/i, 'FAN'],
+  [/\btablet|\bipad\b/i, 'TAB'],
+  // Cookware
+  [/\brice\s*cooker/i, 'RC'],
+  [/\bpressure\s*cooker/i, 'PC'],
+  [/\binduction/i, 'IC'],
+  [/\bair\s*fryer/i, 'AF'],
+  [/\bkettle/i, 'KTL'],
+  [/\bfrying\s*pan|\bpan\b/i, 'PAN'],
+  [/\bblender|\bjuicer|\bmixer/i, 'BLD'],
+  [/\bmulti[\s-]*cooker|\bcooker|\bhot\s*pot/i, 'CKR'],
+  [/\bcookware|\bkitchen/i, 'CW'],
+  // SIM Cards
+  [/\besim\b/i, 'ESIM'],
+  [/\btop[\s-]*up|\bdata\s*pack/i, 'TOP'],
+  [/\bsim\b/i, 'SIM'],
+];
+
+const SKU_FILLER_WORDS = new Set(['and', 'or', 'of', 'for', 'the', 'with', 'in', 'to', 'by', 'on', 'a', 'an']);
+
+const cleanSkuAlnum = (val?: string, maxLen = 12): string => {
+  if (!val) return '';
+  const cleaned = val
+    .trim()
+    .replace(/[^a-zA-Z0-9]/g, '')
+    .toUpperCase();
+  if (!cleaned) return '';
+  return cleaned.slice(0, maxLen);
+};
+
 /**
- * Generates a clean, readable SKU for a variant
+ * Generates a short uppercase code for a Subcategory (falling back to Category short code).
+ * Examples:
+ * - "Fast Chargers & Adapters" -> "CHG"
+ * - "Power Banks" -> "PB"
+ * - "Bluetooth Speaker" -> "SPK"
+ * - "Flagship Phones" -> "FLG"
+ * - Custom "USB Hub" -> "UH", Custom "Gimbal" -> "GIM"
+ */
+export const abbreviateSubCategory = (
+  subCategory?: string,
+  category?: ProductCategory | string
+): string => {
+  const rawSub = normalizeVariantText(subCategory);
+  if (rawSub) {
+    for (const [pattern, code] of SKU_SUBCATEGORY_ABBREV) {
+      if (pattern.test(rawSub)) return code;
+    }
+
+    // Algorithmic fallback for custom user-entered subcategories
+    const withoutParens = rawSub.replace(/\([^)]*\)/g, ' ');
+    const words = withoutParens
+      .replace(/[^a-zA-Z0-9]+/g, ' ')
+      .trim()
+      .split(/\s+/)
+      .filter((w) => w && !SKU_FILLER_WORDS.has(w.toLowerCase()));
+
+    if (words.length >= 2) {
+      const initials = words
+        .slice(0, 4)
+        .map((w) => w[0].toUpperCase())
+        .join('');
+      if (initials.length >= 2) return initials;
+    }
+    if (words.length === 1) {
+      const w = words[0].toUpperCase();
+      return w.length <= 4 ? w : w.slice(0, 3);
+    }
+  }
+
+  // Fallback to canonical category short code
+  const cat = canonicalCategory(category);
+  switch (cat) {
+    case 'brand_new_phones':
+      return 'BNP';
+    case 'pre_owned_phones':
+      return 'POP';
+    case 'accessories_gadgets':
+      return 'ACC';
+    case 'cookware':
+      return 'CW';
+    case 'sim_cards':
+      return 'SIM';
+    default:
+      return 'SKU';
+  }
+};
+
+const SKU_COLOR_WORD_MAP: Record<string, string> = {
+  titanium: 'TI',
+  midnight: 'MID',
+  phantom: 'PHT',
+  awesome: 'AW',
+  natural: 'NAT',
+  desert: 'DES',
+  space: 'SPC',
+  crystal: 'CRY',
+  glacier: 'GLC',
+  aurora: 'AUR',
+  cosmic: 'COS',
+  mystic: 'MYS',
+  alpine: 'ALP',
+  pacific: 'PAC',
+  sierra: 'SRA',
+  forest: 'FOR',
+  velvet: 'VLV',
+  horizon: 'HRZ',
+  gravity: 'GRV',
+  black: 'BLK',
+  white: 'WHT',
+  silver: 'SLV',
+  purple: 'PRP',
+  green: 'GRN',
+  yellow: 'YLW',
+  orange: 'ORG',
+  blue: 'BLU',
+  gray: 'GRY',
+  grey: 'GRY',
+  gold: 'GLD',
+  pink: 'PNK',
+  brown: 'BRN',
+  cream: 'CRM',
+  beige: 'BGE',
+  violet: 'VLT',
+  bronze: 'BRZ',
+  graphite: 'GRP',
+  obsidian: 'OBS',
+  starlight: 'STL',
+  lavender: 'LAV',
+  burgundy: 'BRG',
+  champagne: 'CHP',
+};
+
+/**
+ * Formats a phone color cleanly for SKU usage.
+ * Short colors stay readable ("Black" -> "BLACK", "Ice Blue" -> "ICEBLUE");
+ * long multi-word colors compact cleanly ("Desert Titanium" -> "DESTI", "Black Titanium" -> "BLKTI").
+ */
+export const formatSkuColor = (color?: string): string => {
+  const norm = normalizeVariantText(color);
+  if (!norm) return '';
+  const rawCompact = cleanSkuAlnum(norm, 20);
+  if (rawCompact.length <= 8) return rawCompact;
+
+  const words = norm
+    .replace(/[^a-zA-Z0-9]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+
+  if (words.length >= 2) {
+    const compacted = words
+      .map((w) => SKU_COLOR_WORD_MAP[w.toLowerCase()] || w.toUpperCase().slice(0, 3))
+      .join('');
+    return compacted.slice(0, 10);
+  }
+
+  return (SKU_COLOR_WORD_MAP[norm] || rawCompact.slice(0, 8)).slice(0, 10);
+};
+
+/**
+ * Builds a structured human-readable SKU base (without random numbers):
+ * - Non-phone: {SHORT_SUBCAT}-{BRAND}-{MODEL}-{CHILDCAT}
+ * - Phone:     {SHORT_SUBCAT}-{BRAND}-{MODEL}-{COLOR}
+ *
+ * Returns empty string if neither brand nor model/name has alphanumeric content.
+ */
+export const buildStructuredSkuBase = (specs: StructuredSkuSpecs): string => {
+  const brandRaw = normalizeVariantText(specs.brand);
+  let modelRaw = normalizeVariantText(specs.model || specs.name);
+
+  // Strip duplicate brand prefix from model/name (e.g., "Redmi Note 13" under brand "Redmi" -> "Note 13")
+  if (brandRaw && modelRaw && modelRaw.startsWith(brandRaw)) {
+    const stripped = modelRaw.slice(brandRaw.length).trim();
+    if (stripped) modelRaw = stripped;
+  }
+
+  const brandToken = cleanSkuAlnum(brandRaw, 10);
+  const modelToken = cleanSkuAlnum(modelRaw, 14);
+
+  if (!brandToken && !modelToken) {
+    return '';
+  }
+
+  const subToken = abbreviateSubCategory(specs.subCategory, specs.category);
+  const isPhone = isPhoneCategory(specs.category);
+
+  const tailToken = isPhone
+    ? formatSkuColor(specs.color)
+    : cleanSkuAlnum(normalizeVariantText(specs.childCategory || specs.variant), 10);
+
+  const parts = [subToken, brandToken, modelToken, tailToken].filter(Boolean);
+  return parts.join('-');
+};
+
+/**
+ * Generates a clean, readable structured SKU for a product/variant.
+ * Supports both structured specs object and legacy positional arguments.
  */
 export const generateVariantSku = (
-  brand: string,
-  name: string,
+  brandOrSpecs: string | StructuredSkuSpecs,
+  name?: string,
   ram?: string,
   rom?: string,
   color?: string
 ): string => {
-  const cleanBrand = brand ? brand.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 4) : 'VAR';
-  const cleanName = name ? name.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 6) : 'ITEM';
-  const cleanRam = ram && ram !== '-' ? ram.replace(/[^a-zA-Z0-9]/g, '').toUpperCase() : '';
-  const cleanRom = rom ? rom.replace(/[^a-zA-Z0-9]/g, '').toUpperCase() : '';
-  const cleanColor = color ? color.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 3) : '';
-  
-  const rand = Math.floor(1000 + Math.random() * 9000);
-  const parts = [cleanBrand, cleanName, cleanRam, cleanRom, cleanColor, rand].filter(Boolean);
-  return `SKU-${parts.join('-')}`;
+  if (typeof brandOrSpecs !== 'string') {
+    const base = brandOrSpecs ? buildStructuredSkuBase(brandOrSpecs) : '';
+    if (base) return base;
+    const catShort = abbreviateSubCategory(brandOrSpecs?.subCategory, brandOrSpecs?.category);
+    return `${catShort}-${Math.floor(100000 + Math.random() * 900000)}`;
+  }
+
+  const structured = buildStructuredSkuBase({
+    category: ram || rom || color ? 'brand_new_phones' : 'accessories_gadgets',
+    brand: brandOrSpecs,
+    model: name,
+    name,
+    ram,
+    rom,
+    color,
+  });
+  if (structured) return structured;
+
+  const rand = Math.floor(100000 + Math.random() * 900000);
+  return `SKU-${rand}`;
 };
 
 /**

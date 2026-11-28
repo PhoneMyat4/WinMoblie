@@ -121,24 +121,25 @@ export const DuplicateCodeFixerModal: React.FC<DuplicateCodeFixerModalProps> = (
     });
 
     const nextUniqueSku = (p: Product): string => {
-      const base = generateVariantSku(
-        p.brand || 'ITEM',
-        p.model || p.name || 'PROD',
-        p.ram,
-        p.rom,
-        p.color
-      ).replace(/-\d{2,4}$/, '');
-      for (let i = 1; i <= 999; i++) {
-        const suffix = String(Math.floor(100 + Math.random() * 900));
-        const candidate = `${base}-${suffix}`;
-        if (!usedSkus.has(candidate.toLowerCase())) {
-          usedSkus.add(candidate.toLowerCase());
-          return candidate;
-        }
-      }
-      const fallback = `SKU-${Date.now().toString().slice(-6)}-${Math.floor(10 + Math.random() * 90)}`;
-      usedSkus.add(fallback.toLowerCase());
-      return fallback;
+      const virtualPool = Array.from(usedSkus).map((s, idx) => ({ id: `used-${idx}`, sku: s } as Product));
+      const candidate = StorageService.generateUniqueSku(
+        {
+          category: p.category,
+          subCategory: p.subCategory,
+          brand: p.brand,
+          model: p.model || p.name,
+          name: p.name,
+          childCategory: p.childCategory || p.variant,
+          variant: p.variant || p.childCategory,
+          color: p.color,
+          ram: p.ram,
+          rom: p.rom,
+          storage: p.storage,
+        },
+        virtualPool
+      );
+      usedSkus.add(candidate.toLowerCase());
+      return candidate;
     };
 
     const nextUniqueBarcode = (): string => {
@@ -232,7 +233,19 @@ export const DuplicateCodeFixerModal: React.FC<DuplicateCodeFixerModalProps> = (
 
     if (field === 'sku') {
       const freshSku = StorageService.generateUniqueSku(
-        generateVariantSku(prod.brand || 'ITEM', prod.model || prod.name, prod.ram, prod.rom, prod.color),
+        {
+          category: prod.category,
+          subCategory: prod.subCategory,
+          brand: prod.brand,
+          model: prod.model || prod.name,
+          name: prod.name,
+          childCategory: prod.childCategory || prod.variant,
+          variant: prod.variant || prod.childCategory,
+          color: prod.color,
+          ram: prod.ram,
+          rom: prod.rom,
+          storage: prod.storage,
+        },
         virtualPool
       );
       handleEditDraft(productId, 'sku', freshSku);

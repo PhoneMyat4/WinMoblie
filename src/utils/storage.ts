@@ -82,7 +82,17 @@ import {
   initialPersonalDebts
 } from '../data/initialPersonalFinance';
 import { DEFAULT_ROLE_PERMISSIONS } from './permissionUtils';
-import { isSameProductVariant, findExactVariantMatch, normalizeVariantText, getProductVariantKey } from './variantUtils';
+import {
+  isSameProductVariant,
+  findExactVariantMatch,
+  normalizeVariantText,
+  getProductVariantKey,
+  buildStructuredSkuBase,
+  abbreviateSubCategory,
+  extractNormalizedRam,
+  extractNormalizedRom,
+  StructuredSkuSpecs,
+} from './variantUtils';
 import { canonicalCategory, isPhoneCategory } from '../data/categoryTaxonomy';
 
 export const STORAGE_KEYS = {
@@ -924,16 +934,68 @@ export const StorageService = {
     }
     return `${Date.now()}${Math.floor(10 + Math.random() * 90)}`.slice(-12);
   },
-  generateUniqueSku: (baseSku?: string, productPool?: Product[]): string => {
+  generateUniqueSku: (
+    baseOrSpecs?: string | StructuredSkuSpecs,
+    productPool?: Product[],
+    excludeProductId?: string
+  ): string => {
     const pool = productPool ?? StorageService.getProducts();
     const existingSkus = new Set(
-      pool.map(p => String(p?.sku || '').trim().toLowerCase()).filter(Boolean)
+      pool
+        .filter((p) => p && (!excludeProductId || p.id !== excludeProductId))
+        .map((p) => String(p?.sku || '').trim().toLowerCase())
+        .filter(Boolean)
     );
-    const trimmedBase = String(baseSku || '').trim();
-    if (trimmedBase && trimmedBase !== '-' && !existingSkus.has(trimmedBase.toLowerCase())) {
-      return trimmedBase;
+
+    const isSpecs = Boolean(baseOrSpecs && typeof baseOrSpecs === 'object');
+    const specs = isSpecs ? (baseOrSpecs as StructuredSkuSpecs) : undefined;
+    const rawBase = isSpecs
+      ? buildStructuredSkuBase(specs!)
+      : String(baseOrSpecs || '').trim();
+
+    if (rawBase && rawBase !== '-') {
+      if (!existingSkus.has(rawBase.toLowerCase())) {
+        return rawBase;
+      }
+
+      // If a phone SKU collides (e.g. same model + color, different RAM/ROM), disambiguate cleanly with RAM/ROM first
+      if (specs && isPhoneCategory(specs.category)) {
+        const ram = extractNormalizedRam(specs.ram, specs.storage);
+        const rom = extractNormalizedRom(specs.rom, specs.storage);
+        const storageTag = [ram, rom]
+          .filter(Boolean)
+          .map((t) => t.replace(/GB$/i, 'G'))
+          .join('');
+        if (storageTag) {
+          const withStorage = `${rawBase}-${storageTag}`;
+          if (!existingSkus.has(withStorage.toLowerCase())) {
+            return withStorage;
+          }
+          for (let seq = 2; seq <= 99; seq++) {
+            const candidate = `${withStorage}-${seq}`;
+            if (!existingSkus.has(candidate.toLowerCase())) {
+              return candidate;
+            }
+          }
+        }
+      }
+
+      // Clean sequential suffix (-2, -3, ...) before falling back to random digits
+      const cleanRoot = rawBase.replace(/-\d{1,6}$/, '');
+      for (let seq = 2; seq <= 99; seq++) {
+        const candidate = `${cleanRoot}-${seq}`;
+        if (!existingSkus.has(candidate.toLowerCase())) {
+          return candidate;
+        }
+      }
     }
-    const prefix = trimmedBase && trimmedBase !== '-' ? trimmedBase.replace(/-\d{2,6}$/, '') : 'SKU';
+
+    const prefix = specs
+      ? abbreviateSubCategory(specs.subCategory, specs.category)
+      : rawBase && rawBase !== '-'
+        ? rawBase.replace(/-\d{2,6}$/, '')
+        : 'SKU';
+
     for (let attempt = 0; attempt < 40; attempt++) {
       const suffix = `${Date.now().toString().slice(-4)}${Math.floor(10 + Math.random() * 90)}`;
       const candidate = `${prefix}-${suffix}`;
@@ -941,7 +1003,7 @@ export const StorageService = {
         return candidate;
       }
     }
-    return `SKU-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
+    return `${prefix}-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
   },
   scanDuplicateProductCodes: (
     productPool?: Product[]
@@ -1084,6 +1146,42 @@ export const StorageService = {
       changedProducts.forEach(prod => {
         activeStorageSyncHandler?.onProductUpsert?.(prod);
       });
+    }
+
+    // Also update open (non-received, non-cancelled) Purchase Orders referencing repaired products
+    if (changedProducts.length > 0) {
+      const updatedById = new Map(changedProducts.map(p => [p.id, p]));
+      const purchases = StorageService.getPurchases();
+      let purchasesChanged = false;
+      const updatedPurchasesList: PurchaseRecord[] = [];
+      const nextPurchases = purchases.map(po => {
+        if (!po || po.status === 'received' || po.status === 'cancelled' || !Array.isArray(po.items)) {
+          return po;
+        }
+        let poModified = false;
+        const nextItems = po.items.map(item => {
+          const rep = item.productId ? updatedById.get(item.productId) : undefined;
+          if (!rep) return item;
+          if (item.sku === rep.sku && item.barcode === rep.barcode) return item;
+          poModified = true;
+          return {
+            ...item,
+            sku: rep.sku,
+            barcode: rep.barcode,
+          };
+        });
+        if (!poModified) return po;
+        purchasesChanged = true;
+        const updatedPo = { ...po, items: nextItems };
+        updatedPurchasesList.push(updatedPo);
+        return updatedPo;
+      });
+      if (purchasesChanged) {
+        StorageService.savePurchases(nextPurchases, false);
+        if (triggerSync && activeStorageSyncHandler?.onPurchaseUpsert) {
+          updatedPurchasesList.forEach(po => activeStorageSyncHandler?.onPurchaseUpsert?.(po));
+        }
+      }
     }
 
     return {
@@ -3314,7 +3412,22 @@ export const StorageService = {
           const desiredBarcode = String(item.barcode || '').trim();
           const safeSku = desiredSku && !StorageService.findDuplicateSkuOrBarcode(desiredSku, undefined, undefined, products)
             ? desiredSku
-            : StorageService.generateUniqueSku(desiredSku || undefined, products);
+            : StorageService.generateUniqueSku(
+                {
+                  category: item.category,
+                  subCategory: item.subCategory,
+                  brand: item.brand,
+                  model: item.name,
+                  name: item.name,
+                  childCategory: item.childCategory || item.variant,
+                  variant: item.variant || item.childCategory,
+                  color: item.color,
+                  ram: item.ram,
+                  rom: item.rom,
+                  storage: item.storage,
+                },
+                products
+              );
           const safeBarcode = desiredBarcode && !StorageService.findDuplicateSkuOrBarcode(undefined, desiredBarcode, undefined, products)
             ? desiredBarcode
             : StorageService.generateUniqueBarcode(products);

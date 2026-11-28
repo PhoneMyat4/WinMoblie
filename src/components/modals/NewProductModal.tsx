@@ -8,7 +8,8 @@ import {
   generateVariantSku, 
   formatVariantSpecsSummary,
   extractNormalizedRam,
-  extractNormalizedRom
+  extractNormalizedRom,
+  StructuredSkuSpecs
 } from '../../utils/variantUtils';
 import { BoxScannerModal } from './BoxScannerModal';
 import { PriceFormulaModal } from './PriceFormulaModal';
@@ -91,9 +92,8 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
   );
   const [subCategory, setSubCategory] = useState<string>(editingProduct?.subCategory || '');
   const [condition, setCondition] = useState<DeviceCondition>(editingProduct?.condition || 'brand_new');
-  const [sku, setSku] = useState<string>(
-    () => editingProduct?.sku || StorageService.generateUniqueSku(undefined, products.length > 0 ? products : undefined)
-  );
+  const [sku, setSku] = useState<string>(() => editingProduct?.sku || '');
+  const [isSkuAutoSync, setIsSkuAutoSync] = useState<boolean>(() => !editingProduct);
   const [barcode, setBarcode] = useState<string>(
     () => editingProduct?.barcode || StorageService.generateUniqueBarcode(products.length > 0 ? products : undefined)
   );
@@ -394,14 +394,25 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
       }
     }
 
-    // Auto generate fresh variant SKU
-    const freshSku = generateVariantSku(
-      specs.brand || brand,
-      specs.model || name,
-      specs.ram || ram,
-      specs.rom || rom,
-      specs.color || color
+    // Auto generate fresh structured variant SKU
+    const nextBrand = specs.brand || brand;
+    const nextModel = extractCleanModelName(specs.model || name, nextBrand) || specs.model || name;
+    const freshSku = StorageService.generateUniqueSku(
+      {
+        category,
+        subCategory,
+        brand: nextBrand,
+        model: nextModel,
+        name: specs.model || name,
+        childCategory,
+        ram: specs.ram || ram,
+        rom: specs.rom || rom,
+        color: specs.color || color,
+      },
+      products.length > 0 ? products : undefined,
+      editingProduct?.id
     );
+    setIsSkuAutoSync(true);
     setSku(freshSku);
   };
 
@@ -645,6 +656,63 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
     return dup?.field === 'barcode' ? dup.product : null;
   }, [barcode, excludeCodeOwnerId, catalogProductPool]);
 
+  const buildCurrentSkuSpecs = (overrides?: Partial<StructuredSkuSpecs>): StructuredSkuSpecs => {
+    const effBrand = overrides?.brand !== undefined ? overrides.brand : brand;
+    const rawMod = overrides?.model !== undefined ? overrides.model : (model || name);
+    const cleanMod = extractCleanModelName(rawMod, effBrand) || rawMod;
+    return {
+      category,
+      subCategory,
+      brand: effBrand,
+      model: cleanMod,
+      name: overrides?.name !== undefined ? overrides.name : name,
+      childCategory,
+      color,
+      ram,
+      rom,
+      ...overrides,
+    };
+  };
+
+  // Live Auto-SKU Generation:
+  // Generates structured "{SHORT_SUBCAT}-{BRAND}-{MODEL}-{CHILDCAT or COLOR}" automatically
+  // as soon as item details (brand + model/name + subcategory/childCategory/color) are entered.
+  useEffect(() => {
+    if (editingProduct || matchedExactVariant || !isSkuAutoSync) return;
+    const hasBrand = Boolean(brand.trim());
+    const hasModel = Boolean((model || name).trim());
+
+    if (!hasBrand || !hasModel) {
+      if (sku) setSku('');
+      return;
+    }
+
+    const generated = StorageService.generateUniqueSku(
+      buildCurrentSkuSpecs(),
+      catalogProductPool,
+      excludeCodeOwnerId
+    );
+    if (generated && generated !== sku) {
+      setSku(generated);
+    }
+  }, [
+    editingProduct,
+    matchedExactVariant,
+    isSkuAutoSync,
+    category,
+    subCategory,
+    brand,
+    model,
+    name,
+    childCategory,
+    color,
+    ram,
+    rom,
+    catalogProductPool,
+    excludeCodeOwnerId,
+    sku,
+  ]);
+
   // If user clicked an existing sister variant to clone it and then modified a spec (e.g. Color/RAM/ROM)
   // so it is now a NEW distinct variant, automatically replace the copied SKU/Barcode with fresh unique codes
   useEffect(() => {
@@ -654,9 +722,10 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
     const sameSkuAsSource = sku.trim() && sourceProd.sku && sku.trim().toLowerCase() === sourceProd.sku.trim().toLowerCase();
     const sameBarcodeAsSource = barcode.trim() && sourceProd.barcode && barcode.trim().toLowerCase() === sourceProd.barcode.trim().toLowerCase();
     if (sameSkuAsSource) {
+      setIsSkuAutoSync(true);
       setSku(
         StorageService.generateUniqueSku(
-          generateVariantSku(brand, name, ram, rom, color),
+          buildCurrentSkuSpecs(),
           catalogProductPool
         )
       );
@@ -667,7 +736,7 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
     if (sameSkuAsSource || sameBarcodeAsSource) {
       loadedFromExistingRef.current = null;
     }
-  }, [editingProduct, matchedExactVariant, catalogProductPool, sku, barcode, brand, name, ram, rom, color]);
+  }, [editingProduct, matchedExactVariant, catalogProductPool, sku, barcode, category, subCategory, brand, model, name, childCategory, ram, rom, color]);
 
   const showSessionLogPanel = Boolean(keepOpenOnAdd && !editingProduct);
 
@@ -744,7 +813,8 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
     setBatteryHealth(100);
     setFormError(null);
     setImeiError(null);
-    setSku(StorageService.generateUniqueSku(undefined, nextPool));
+    setIsSkuAutoSync(true);
+    setSku('');
     setBarcode(StorageService.generateUniqueBarcode(nextPool));
 
     requestAnimationFrame(() => {
@@ -774,7 +844,8 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
     setCondition('brand_new');
     setFormError(null);
     setImeiError(null);
-    setSku(StorageService.generateUniqueSku(undefined, pool));
+    setIsSkuAutoSync(true);
+    setSku('');
     setBarcode(StorageService.generateUniqueBarcode(pool));
   };
 
@@ -949,6 +1020,7 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
     setImageUrl(v.imageUrl);
     setIsGiftItem(Boolean(v.isGiftItem));
     setFocType(v.focType || 'supplier_bonus');
+    setIsSkuAutoSync(false);
     setSku(v.sku);
     setBarcode(v.barcode);
     setStock(v.stock);
@@ -972,9 +1044,11 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
 
   const handleGenerateFreshVariantSku = () => {
     const fresh = StorageService.generateUniqueSku(
-      generateVariantSku(brand, name, ram, rom, color),
-      catalogProductPool
+      buildCurrentSkuSpecs(),
+      catalogProductPool,
+      excludeCodeOwnerId
     );
+    setIsSkuAutoSync(true);
     setSku(fresh);
     setBarcode(StorageService.generateUniqueBarcode(catalogProductPool));
     setFormError(null);
@@ -1134,7 +1208,13 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
         childCategory: !isPhone && childCategory.trim() ? childCategory.trim() : undefined,
         variant: !isPhone && childCategory.trim() ? childCategory.trim() : undefined,
         condition: isPhone ? condition : 'brand_new',
-        sku: trimmedSku,
+        sku:
+          trimmedSku ||
+          StorageService.generateUniqueSku(
+            buildCurrentSkuSpecs({ brand: trimmedBrand, model: cleanModel || name, name: fullProductName }),
+            catalogProductPool,
+            editingProduct.id
+          ),
         barcode: trimmedBarcode,
         costPrice,
         sellingPrice,
@@ -1208,7 +1288,7 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
       sku:
         trimmedSku ||
         StorageService.generateUniqueSku(
-          generateVariantSku(trimmedBrand, fullProductName, ram, rom, color),
+          buildCurrentSkuSpecs({ brand: trimmedBrand, model: cleanModel || name, name: fullProductName }),
           catalogProductPool
         ),
       barcode: trimmedBarcode || StorageService.generateUniqueBarcode(catalogProductPool),
@@ -2719,31 +2799,46 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
 
             <div>
               <div className="flex items-center justify-between mb-1">
-                <label className="block text-xs font-semibold text-slate-700">SKU / Item Code</label>
-                {duplicateSkuProduct && (
+                <div className="flex items-center gap-1.5">
+                  <label className="block text-xs font-semibold text-slate-700">SKU / Item Code</label>
+                  {isSkuAutoSync && !editingProduct && !matchedExactVariant && (
+                    <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.2 rounded">
+                      Auto
+                    </span>
+                  )}
+                </div>
+                {!matchedExactVariant && (
                   <button
                     type="button"
                     onClick={() => {
+                      setIsSkuAutoSync(true);
                       setSku(
                         StorageService.generateUniqueSku(
-                          generateVariantSku(brand, name, ram, rom, color),
-                          catalogProductPool
+                          buildCurrentSkuSpecs(),
+                          catalogProductPool,
+                          excludeCodeOwnerId
                         )
                       );
                       setFormError(null);
                     }}
-                    className="inline-flex items-center gap-1 text-[10px] font-bold text-indigo-600 hover:text-indigo-800 cursor-pointer"
-                    title="Generate a unique SKU"
+                    className={`inline-flex items-center gap-1 text-[10px] font-bold cursor-pointer ${
+                      duplicateSkuProduct
+                        ? 'text-rose-600 hover:text-rose-800'
+                        : 'text-indigo-600 hover:text-indigo-800'
+                    }`}
+                    title="Auto-generate structured SKU from Subcategory, Brand, Model, and Child Category / Color"
                   >
                     <RefreshCw className="w-3 h-3" />
-                    New SKU
+                    {duplicateSkuProduct ? 'New SKU' : 'Auto SKU'}
                   </button>
                 )}
               </div>
               <input
                 type="text"
                 value={sku}
+                placeholder={isPhone ? 'Auto: SUB-BRAND-MODEL-COLOR' : 'Auto: SUB-BRAND-MODEL-CHILD'}
                 onChange={(e) => {
+                  setIsSkuAutoSync(false);
                   setSku(e.target.value);
                   if (formError) setFormError(null);
                 }}
