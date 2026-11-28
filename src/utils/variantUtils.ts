@@ -1,5 +1,5 @@
 import { Product, ProductCategory, DeviceCondition, ImeiPair } from '../types';
-import { canonicalCategory, isPhoneCategory } from '../data/categoryTaxonomy';
+import { CANONICAL_CATEGORIES, canonicalCategory, isPhoneCategory } from '../data/categoryTaxonomy';
 
 export interface VariantSpecifications {
   id?: string;
@@ -198,126 +198,64 @@ export interface StructuredSkuSpecs {
   storage?: string;
 }
 
-const SKU_SUBCATEGORY_ABBREV: Array<[RegExp, string]> = [
-  // Phones
-  [/\bflagship\b/i, 'FLG'],
-  [/\bmid[\s-]*range\b/i, 'MID'],
-  [/\bbudget\b|\bentry\b/i, 'BDG'],
-  [/\bfoldable\b|\bflip\b/i, 'FLD'],
-  [/\bgaming\b/i, 'GMG'],
-  [/\bgrade\s*a\+/i, 'GAP'],
-  [/\bgrade\s*a\b/i, 'GA'],
-  [/\bgrade\s*b\b/i, 'GB'],
-  [/\bgrade\s*c\b/i, 'GC'],
-  [/\brefurb/i, 'REF'],
-  [/\bsecond[\s-]*hand\b|\bpre[\s-]*owned\b|\bused\b/i, 'USED'],
-  // Accessories & Gadgets
-  [/\bpower\s*bank\b|\bpowerbank\b/i, 'PB'],
-  [/\bfast\s*charg|\bcharg|\badapter\b|\bgan\b/i, 'CHG'],
-  [/\bscreen\s*protector|\btempered\s*glass\b|\bglass\b/i, 'SP'],
-  [/\bearbud|\btws\b|\bairpod/i, 'EBD'],
-  [/\bearphone|\bheadset\b/i, 'EAR'],
-  [/\bheadphone/i, 'HP'],
-  [/\bspeaker|\bsoundbar\b/i, 'SPK'],
-  [/\baudio\b/i, 'AUD'],
-  [/\bcable|\bcord\b|\bconnector/i, 'CBL'],
-  [/\bcase|\bcover\b|\bpouch\b/i, 'CAS'],
-  [/\bcar\s*mount|\bmount|\bholder|\bstand\b/i, 'HLD'],
-  [/\bsmart\s*watch|\bwatch\b|\bfitness\s*band\b|\bwearable/i, 'SW'],
-  [/\bmemory\s*card|\bsd\s*card|\btf\s*card/i, 'MEM'],
-  [/\bflash\s*drive|\busb\s*drive|\bpendrive\b/i, 'USB'],
-  [/\bmicrophone|\bmic\b/i, 'MIC'],
-  [/\btripod|\bselfie/i, 'TRP'],
-  [/\bbattery\b/i, 'BAT'],
-  [/\bkeyboard\b/i, 'KB'],
-  [/\bmouse\b/i, 'MS'],
-  [/\brouter|\bwifi\b/i, 'NET'],
-  [/\bfan\b|\bcooler\b/i, 'FAN'],
-  [/\btablet|\bipad\b/i, 'TAB'],
-  // Cookware
-  [/\brice\s*cooker/i, 'RC'],
-  [/\bpressure\s*cooker/i, 'PC'],
-  [/\binduction/i, 'IC'],
-  [/\bair\s*fryer/i, 'AF'],
-  [/\bkettle/i, 'KTL'],
-  [/\bfrying\s*pan|\bpan\b/i, 'PAN'],
-  [/\bblender|\bjuicer|\bmixer/i, 'BLD'],
-  [/\bmulti[\s-]*cooker|\bcooker|\bhot\s*pot/i, 'CKR'],
-  [/\bcookware|\bkitchen/i, 'CW'],
-  // SIM Cards
-  [/\besim\b/i, 'ESIM'],
-  [/\btop[\s-]*up|\bdata\s*pack/i, 'TOP'],
-  [/\bsim\b/i, 'SIM'],
-];
-
 const SKU_FILLER_WORDS = new Set(['and', 'or', 'of', 'for', 'the', 'with', 'in', 'to', 'by', 'on', 'a', 'an']);
 
-const cleanSkuAlnum = (val?: string, maxLen = 12): string => {
+const cleanSkuAlnum = (val?: string, maxLen?: number): string => {
   if (!val) return '';
   const cleaned = val
     .trim()
     .replace(/[^a-zA-Z0-9]/g, '')
     .toUpperCase();
   if (!cleaned) return '';
-  return cleaned.slice(0, maxLen);
+  return typeof maxLen === 'number' ? cleaned.slice(0, maxLen) : cleaned;
 };
 
 /**
- * Generates a short uppercase code for a Subcategory (falling back to Category short code).
- * Examples:
- * - "Fast Chargers & Adapters" -> "CHG"
- * - "Power Banks" -> "PB"
- * - "Bluetooth Speaker" -> "SPK"
- * - "Flagship Phones" -> "FLG"
- * - Custom "USB Hub" -> "UH", Custom "Gimbal" -> "GIM"
+ * Converts a real category or subcategory name into its SKU prefix dynamically:
+ * - 2 or more words -> first letter of each word (e.g. "Bluetooth Speaker" -> "BS", "Power Bank" -> "PB", "Brand new phones" -> "BNP")
+ * - 1 word -> the real word itself in uppercase (e.g. "Speaker" -> "SPEAKER", "Cookware" -> "COOKWARE")
+ * Works automatically for any new subcategory added in the future.
+ */
+const abbreviateNameFromRealWords = (rawText?: string): string => {
+  const norm = normalizeVariantText(rawText);
+  if (!norm) return '';
+
+  // Remove parenthetical descriptions like "(Like New 99%)"
+  const withoutParens = norm.replace(/\([^)]*\)/g, ' ');
+  const words = withoutParens
+    .replace(/[^a-zA-Z0-9]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter((w) => w && !SKU_FILLER_WORDS.has(w.toLowerCase()));
+
+  if (words.length >= 2) {
+    return words.map((w) => w[0].toUpperCase()).join('');
+  }
+  if (words.length === 1) {
+    return words[0].toUpperCase();
+  }
+  return '';
+};
+
+/**
+ * Generates an uppercase SKU prefix from the real Subcategory name
+ * (falling back to the real Category label when Subcategory is empty).
+ * - 2+ words: first letter of each word ("Bluetooth Speaker" -> "BS", "Brand new phones" -> "BNP")
+ * - 1 word: real word uppercase ("Speaker" -> "SPEAKER", "Cookware" -> "COOKWARE")
  */
 export const abbreviateSubCategory = (
   subCategory?: string,
   category?: ProductCategory | string
 ): string => {
-  const rawSub = normalizeVariantText(subCategory);
-  if (rawSub) {
-    for (const [pattern, code] of SKU_SUBCATEGORY_ABBREV) {
-      if (pattern.test(rawSub)) return code;
-    }
+  const fromSub = abbreviateNameFromRealWords(subCategory);
+  if (fromSub) return fromSub;
 
-    // Algorithmic fallback for custom user-entered subcategories
-    const withoutParens = rawSub.replace(/\([^)]*\)/g, ' ');
-    const words = withoutParens
-      .replace(/[^a-zA-Z0-9]+/g, ' ')
-      .trim()
-      .split(/\s+/)
-      .filter((w) => w && !SKU_FILLER_WORDS.has(w.toLowerCase()));
-
-    if (words.length >= 2) {
-      const initials = words
-        .slice(0, 4)
-        .map((w) => w[0].toUpperCase())
-        .join('');
-      if (initials.length >= 2) return initials;
-    }
-    if (words.length === 1) {
-      const w = words[0].toUpperCase();
-      return w.length <= 4 ? w : w.slice(0, 3);
-    }
-  }
-
-  // Fallback to canonical category short code
   const cat = canonicalCategory(category);
-  switch (cat) {
-    case 'brand_new_phones':
-      return 'BNP';
-    case 'pre_owned_phones':
-      return 'POP';
-    case 'accessories_gadgets':
-      return 'ACC';
-    case 'cookware':
-      return 'CW';
-    case 'sim_cards':
-      return 'SIM';
-    default:
-      return 'SKU';
-  }
+  const catLabel =
+    CANONICAL_CATEGORIES.find((c) => c.id === cat)?.label ||
+    (typeof category === 'string' ? category : '');
+  const fromCat = abbreviateNameFromRealWords(catLabel);
+  return fromCat || 'SKU';
 };
 
 const SKU_COLOR_WORD_MAP: Record<string, string> = {
@@ -394,8 +332,10 @@ export const formatSkuColor = (color?: string): string => {
 
 /**
  * Builds a structured human-readable SKU base (without random numbers):
- * - Non-phone: {SHORT_SUBCAT}-{BRAND}-{MODEL}-{CHILDCAT}
- * - Phone:     {SHORT_SUBCAT}-{BRAND}-{MODEL}-{COLOR}
+ * - Subcategory/Category: real word (1 word) or first letter of each word (2+ words)
+ * - Brand: first 3 letters only (e.g. "Greatnice" -> "GRE", "Apple" -> "APP")
+ * - Model: full product model included (brand prefix stripped if duplicated)
+ * - Tail: Child Category for non-phones, or Color for phones
  *
  * Returns empty string if neither brand nor model/name has alphanumeric content.
  */
@@ -409,8 +349,8 @@ export const buildStructuredSkuBase = (specs: StructuredSkuSpecs): string => {
     if (stripped) modelRaw = stripped;
   }
 
-  const brandToken = cleanSkuAlnum(brandRaw, 10);
-  const modelToken = cleanSkuAlnum(modelRaw, 14);
+  const brandToken = cleanSkuAlnum(brandRaw, 3);
+  const modelToken = cleanSkuAlnum(modelRaw);
 
   if (!brandToken && !modelToken) {
     return '';
@@ -421,7 +361,7 @@ export const buildStructuredSkuBase = (specs: StructuredSkuSpecs): string => {
 
   const tailToken = isPhone
     ? formatSkuColor(specs.color)
-    : cleanSkuAlnum(normalizeVariantText(specs.childCategory || specs.variant), 10);
+    : cleanSkuAlnum(normalizeVariantText(specs.childCategory || specs.variant));
 
   const parts = [subToken, brandToken, modelToken, tailToken].filter(Boolean);
   return parts.join('-');
