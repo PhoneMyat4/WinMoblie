@@ -62,6 +62,7 @@ export const NoticeBoardView: React.FC<NoticeBoardViewProps> = ({
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [editingAnnouncement, setEditingAnnouncement] = useState<Announcement | null>(null);
   const [activeAckModalItem, setActiveAckModalItem] = useState<Announcement | null>(null);
+  const [pendingDeleteNoticeId, setPendingDeleteNoticeId] = useState<string | null>(null);
 
   // Form State
   const [formData, setFormData] = useState<{
@@ -186,9 +187,7 @@ export const NoticeBoardView: React.FC<NoticeBoardViewProps> = ({
 
   const handleDelete = (id: string) => {
     if (!canManageAnnouncements) return;
-    if (confirm('Are you sure you want to remove this notice?')) {
-      realtimeSync.deleteAnnouncement(id);
-    }
+    setPendingDeleteNoticeId(id);
   };
 
   const handleAcknowledge = (ann: Announcement) => {
@@ -768,6 +767,43 @@ export const NoticeBoardView: React.FC<NoticeBoardViewProps> = ({
                 className="px-4 py-1.5 text-xs font-medium bg-slate-200 hover:bg-slate-300 text-slate-800 rounded-lg"
               >
                 Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pendingDeleteNoticeId && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-sm w-full p-5">
+            <div className="flex items-start gap-3">
+              <div className="p-2 rounded-xl bg-rose-100 text-rose-600 shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">Remove Store Notice</h3>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  Are you sure you want to remove this announcement from the notice board?
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 mt-5">
+              <button
+                type="button"
+                onClick={() => setPendingDeleteNoticeId(null)}
+                className="px-3.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100 rounded-lg"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  realtimeSync.deleteAnnouncement(pendingDeleteNoticeId);
+                  setPendingDeleteNoticeId(null);
+                }}
+                className="px-4 py-1.5 text-xs font-semibold bg-rose-600 hover:bg-rose-700 text-white rounded-lg shadow-xs"
+              >
+                Remove Notice
               </button>
             </div>
           </div>

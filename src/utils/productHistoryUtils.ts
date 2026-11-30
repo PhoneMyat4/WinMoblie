@@ -272,6 +272,9 @@ export function getProductHistoryTimeline(
   // 8. Item Creation / Catalog Added Event
   const itemCreatedTimestamp = product.createdAt || product.lastRestockedAt;
   if (itemCreatedTimestamp) {
+    const netHistoricalStockDelta = events.reduce((acc, ev) => acc + (ev.quantityChange || 0), 0);
+    const estimatedInitialStock = Math.max(0, (Number(product.stock) || 0) - netHistoricalStockDelta);
+
     events.push({
       id: `create-${product.id}`,
       productId: product.id,
@@ -279,8 +282,8 @@ export function getProductHistoryTimeline(
       timestamp: itemCreatedTimestamp,
       type: 'creation',
       title: 'Item Created / Added to Catalog',
-      details: `Product "${product.name}" was registered in the inventory catalog under "${product.brand}" (${product.category}). Initial stock: ${product.stock} units at ${product.sellingPrice.toLocaleString()} Ks.`,
-      quantityChange: product.stock,
+      details: `Product "${product.name}" was registered in the inventory catalog under "${product.brand}" (${product.category}). Initial stock: ${estimatedInitialStock} units (Current stock: ${product.stock} units) at ${product.sellingPrice.toLocaleString()} Ks.`,
+      quantityChange: estimatedInitialStock,
       sellingPrice: product.sellingPrice,
       unitCost: product.costPrice,
       referenceDoc: product.sku || product.barcode,
@@ -614,9 +617,19 @@ export function getAllInventoryHistoryTimeline(
   });
 
   // 8. Catalog Registrations (Created / Added Date)
+  const netDeltaByProductId = new Map<string, number>();
+  events.forEach(ev => {
+    if (ev.productId && ev.quantityChange) {
+      netDeltaByProductId.set(ev.productId, (netDeltaByProductId.get(ev.productId) || 0) + ev.quantityChange);
+    }
+  });
+
   products.forEach(p => {
     const itemCreatedTimestamp = p.createdAt || p.lastRestockedAt;
     if (itemCreatedTimestamp) {
+      const netDelta = netDeltaByProductId.get(p.id) || 0;
+      const estimatedInitialStock = Math.max(0, (Number(p.stock) || 0) - netDelta);
+
       events.push({
         id: `create-${p.id}`,
         productId: p.id,
@@ -628,8 +641,8 @@ export function getAllInventoryHistoryTimeline(
         timestamp: itemCreatedTimestamp,
         type: 'creation',
         title: `Catalog Added: ${p.name}`,
-        details: `Product "${p.name}" registered in catalog under "${p.brand || 'Unbranded'}" (${p.category}). Initial stock: ${p.stock} units at ${p.sellingPrice.toLocaleString()} Ks.`,
-        quantityChange: p.stock,
+        details: `Product "${p.name}" registered in catalog under "${p.brand || 'Unbranded'}" (${p.category}). Initial stock: ${estimatedInitialStock} units (Current stock: ${p.stock} units) at ${p.sellingPrice.toLocaleString()} Ks.`,
+        quantityChange: estimatedInitialStock,
         sellingPrice: p.sellingPrice,
         unitCost: p.costPrice,
         referenceDoc: p.sku || p.barcode,

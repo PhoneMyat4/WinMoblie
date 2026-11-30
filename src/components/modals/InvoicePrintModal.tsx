@@ -219,11 +219,14 @@ export const InvoicePrintModal: React.FC<InvoicePrintModalProps> = ({
     }, 500);
   };
 
+  const [whatsappWarning, setWhatsappWarning] = useState<string | null>(null);
+
   const handleSendWhatsApp = () => {
     if (!sale.customerPhone) {
-      alert('No customer phone number provided for this sale.');
+      setWhatsappWarning('No customer phone number was provided for this sale. Edit or link a customer phone number first.');
       return;
     }
+    setWhatsappWarning(null);
     const message = generateWhatsAppSaleMessage(sale, settings);
     openWhatsAppChat(sale.customerPhone, message);
   };
@@ -233,6 +236,21 @@ export const InvoicePrintModal: React.FC<InvoicePrintModalProps> = ({
       <div className={`bg-white rounded-3xl shadow-2xl w-full max-h-[94vh] flex flex-col overflow-hidden border border-slate-200 animate-modal-content ${
         paperWidth === 'a5' ? 'max-w-3xl' : 'max-w-xl'
       }`}>
+        {whatsappWarning && (
+          <div data-print-hidden="true" className="print:hidden px-6 py-2.5 bg-amber-50 border-b border-amber-200 text-amber-900 text-xs font-semibold flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+              <span>{whatsappWarning}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setWhatsappWarning(null)}
+              className="text-amber-500 hover:text-amber-800 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
         
         {/* Modal Header (Hidden in Print) */}
         <div data-print-hidden="true" className="print:hidden flex flex-wrap items-center justify-between gap-3 px-6 py-4 border-b border-slate-200 bg-slate-50">

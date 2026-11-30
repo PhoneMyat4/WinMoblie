@@ -68,7 +68,7 @@ import {
   PreOrder
 } from '../../types';
 import { getEffectiveUserPermissions } from '../../utils/permissionUtils';
-import { formatCurrency, formatDate, formatDateTime, formatImei, getPaymentMethodInfo, getCategoryLabel } from '../../utils/formatters';
+import { formatCurrency, formatDate, formatDateTime, formatImei, getPaymentMethodInfo, getCategoryLabel, toMmtDateString } from '../../utils/formatters';
 import { compressImageToBase64 } from '../../utils/imageCompression';
 import { 
   exportPurchaseOrderPdf, 
@@ -94,6 +94,7 @@ import { PurchasePaymentModal } from './PurchasePaymentModal';
 import { PurchaseReceiveModal } from './PurchaseReceiveModal';
 import { PurchaseWorkflowDetailModal } from './PurchaseWorkflowDetailModal';
 import { StorageService } from '../../utils/storage';
+import { AuditLogger } from '../../utils/auditLogger';
 import { firestoreSync } from '../../services/firestoreSyncService';
 import {
   CANONICAL_CATEGORIES,
@@ -126,6 +127,7 @@ interface PurchasesManagerProps {
   staffUsers?: StaffUser[];
   rolePermissions?: Record<StaffRole, RolePermissions>;
   onSavePurchase: (purchase: PurchaseRecord) => void;
+  onDeletePurchase?: (id: string) => void;
   onSaveSupplier: (supplier: Supplier) => void;
 }
 
@@ -139,6 +141,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
   staffUsers,
   rolePermissions: propRolePermissions,
   onSavePurchase,
+  onDeletePurchase,
   onSaveSupplier,
 }) => {
   // Sync state with storage
@@ -182,13 +185,20 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
   const [workflowPurchase, setWorkflowPurchase] = useState<PurchaseRecord | null>(null);
   const [paymentModalPurchase, setPaymentModalPurchase] = useState<PurchaseRecord | null>(null);
   const [receiveModalPurchase, setReceiveModalPurchase] = useState<PurchaseRecord | null>(null);
+  const [pendingPurchaseConfirm, setPendingPurchaseConfirm] = useState<{
+    title: string;
+    message: string;
+    confirmLabel: string;
+    tone: 'danger' | 'amber';
+    onConfirm: () => void;
+  } | null>(null);
 
   // Form state inside New Purchase Modal (Draft Stage)
   const [supplierId, setSupplierId] = useState<string>(suppliers[0]?.id || '');
   const [supplierName, setSupplierName] = useState<string>(suppliers[0]?.name || '');
   const [supplierPhone, setSupplierPhone] = useState<string>(suppliers[0]?.phone || '');
   const [refInvoiceNo, setRefInvoiceNo] = useState<string>('');
-  const [purchaseDate, setPurchaseDate] = useState<string>(new Date().toISOString().split('T')[0]);
+  const [purchaseDate, setPurchaseDate] = useState<string>(() => toMmtDateString());
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('kbz');
   const [shippingFee, setShippingFee] = useState<number>(0);
   const [notes, setNotes] = useState<string>('');
@@ -1008,7 +1018,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
     const clean2 = newImei2Input.trim().replace(/\D/g, '');
 
     if (itemImeiPairs.some(p => p.imei1 === clean1)) {
-      alert('IMEI 1 is already added to this purchase item.');
+      setItemFormError('IMEI 1 is already added to this purchase item.');
       return;
     }
 
@@ -1208,7 +1218,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
     const file = e.target.files?.[0];
     if (file) {
       if (file.size > 8 * 1024 * 1024) {
-        alert('Voucher image size should be less than 8MB.');
+        setItemFormError('Voucher image size should be less than 8MB.');
         return;
       }
       setSupplierVoucherFileName(file.name);
@@ -1216,7 +1226,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
         const compressed = await compressImageToBase64(file, { maxDimension: 1200, quality: 0.8 });
         setSupplierVoucherPhoto(compressed);
       } catch (err: any) {
-        alert(err?.message || 'Failed to compress voucher image.');
+        setItemFormError(err?.message || 'Failed to compress voucher image.');
       }
     }
   };
@@ -1225,7 +1235,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
     const grandTotal = calculateGrandTotal();
     const supName = supplierName || 'Wholesale Supplier';
     const invoiceNum = refInvoiceNo || `INV-${Date.now().toString().slice(-6)}`;
-    const dateStr = purchaseDate || new Date().toISOString().split('T')[0];
+    const dateStr = purchaseDate || toMmtDateString();
     
     const svgVoucher = `data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="500" height="320" viewBox="0 0 500 320">` +
       `<rect width="100%" height="100%" fill="%23ffffff" rx="8"/>` +
@@ -1256,7 +1266,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
   // Open Draft for Editing
   const handleOpenEditDraft = (po: PurchaseRecord) => {
     if (!canManageDrafts && !canApprovePurchases) {
-      alert('Permission restricted: Your staff account does not have Stage 1 permission to edit Purchase Order drafts.');
+      setActionError('Permission restricted: Your staff account does not have Stage 1 permission to edit Purchase Order drafts.');
       return;
     }
     setEditingPoId(po.id);
@@ -1264,7 +1274,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
     setSupplierName(po.supplierName);
     setSupplierPhone(po.supplierPhone || '');
     setRefInvoiceNo(po.referenceInvoiceNo || '');
-    setPurchaseDate(po.date ? po.date.split('T')[0] : new Date().toISOString().split('T')[0]);
+    setPurchaseDate(po.date ? toMmtDateString(new Date(po.date)) : toMmtDateString());
     setPaymentMethod(po.paymentMethod);
     setShippingFee(po.shippingFee || 0);
     setNotes(po.notes || '');
@@ -1278,7 +1288,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
   // Open New Draft Creation Modal
   const handleOpenNewDraft = () => {
     if (!canManageDrafts && !canApprovePurchases) {
-      alert('Permission restricted: Your staff account does not have Stage 1 permission to create Purchase Order drafts.');
+      setActionError('Permission restricted: Your staff account does not have Stage 1 permission to create Purchase Order drafts.');
       return;
     }
     setEditingPoId(null);
@@ -1286,7 +1296,7 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
     setSupplierName(suppliers[0]?.name || '');
     setSupplierPhone(suppliers[0]?.phone || '');
     setRefInvoiceNo('');
-    setPurchaseDate(new Date().toISOString().split('T')[0]);
+    setPurchaseDate(toMmtDateString());
     setPaymentMethod('kbz');
     setShippingFee(0);
     setNotes('');
@@ -1301,12 +1311,12 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
   // Save Draft or Submit for Approval
   const handleSavePurchaseOrder = (targetStatus: 'draft' | 'pending_approval') => {
     if (!canManageDrafts && !canApprovePurchases) {
-      alert('Permission restricted: You do not have permission to save or submit Purchase Orders.');
+      setItemFormError('Permission restricted: You do not have permission to save or submit Purchase Orders.');
       return;
     }
 
     if (purchaseItems.length === 0) {
-      alert('Please add at least one item to this purchase invoice.');
+      setItemFormError('Please add at least one item to this purchase invoice.');
       return;
     }
 
@@ -1323,7 +1333,9 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
         supplierId: supplierId || `sup-${Date.now()}`,
         supplierName: supplierName || 'Wholesale Supplier',
         supplierPhone: supplierPhone,
-        date: new Date(purchaseDate).toISOString(),
+        date: /^\d{4}-\d{2}-\d{2}$/.test(purchaseDate)
+          ? new Date(`${purchaseDate}T12:00:00+06:30`).toISOString()
+          : new Date(purchaseDate).toISOString(),
         items: purchaseItems,
         subtotal,
         shippingFee,
@@ -1352,7 +1364,9 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
         supplierId: supplierId || `sup-${Date.now()}`,
         supplierName: supplierName || 'Wholesale Supplier',
         supplierPhone: supplierPhone,
-        date: new Date(purchaseDate).toISOString(),
+        date: /^\d{4}-\d{2}-\d{2}$/.test(purchaseDate)
+          ? new Date(`${purchaseDate}T12:00:00+06:30`).toISOString()
+          : new Date(purchaseDate).toISOString(),
         items: purchaseItems,
         subtotal,
         shippingFee,
@@ -1520,11 +1534,35 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
       );
       return;
     }
-    if (confirm('Are you sure you want to delete this draft purchase order?')) {
-      StorageService.deletePurchase(id);
-      const updated = StorageService.getPurchases();
-      setPurchases(updated);
-    }
+    setPendingPurchaseConfirm({
+      title: `Delete Draft PO #${targetPo?.purchaseOrderNumber || id}?`,
+      message: 'Are you sure you want to delete this draft purchase order? This action will permanently remove the draft.',
+      confirmLabel: 'Delete Draft PO',
+      tone: 'danger',
+      onConfirm: () => {
+        if (onDeletePurchase) {
+          onDeletePurchase(id);
+        } else {
+          StorageService.deletePurchase(id);
+          AuditLogger.log({
+            actionType: 'PURCHASE_DELETED',
+            category: 'purchases',
+            severity: 'danger',
+            summary: `Deleted draft purchase order #${targetPo?.purchaseOrderNumber || id}`,
+            details: {
+              targetId: id,
+              invoiceNumber: targetPo?.purchaseOrderNumber,
+              supplierName: targetPo?.supplierName,
+              amount: targetPo?.grandTotal,
+            },
+            staffUser: currentStaffUser,
+          });
+        }
+        const updated = StorageService.getPurchases();
+        setPurchases(updated);
+        setPendingPurchaseConfirm(null);
+      },
+    });
   };
 
   // Filtered purchases
@@ -2014,9 +2052,16 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
                               <button
                                 type="button"
                                 onClick={() => {
-                                  if (confirm('Revert this confirmed Purchase Order back to Draft status?')) {
-                                    handleRevertStage(po.id, 'draft');
-                                  }
+                                  setPendingPurchaseConfirm({
+                                    title: `Revert PO #${po.purchaseOrderNumber} to Draft?`,
+                                    message: 'Revert this confirmed Purchase Order back to Stage 1 Draft status for revision?',
+                                    confirmLabel: 'Revert to Draft',
+                                    tone: 'amber',
+                                    onConfirm: () => {
+                                      handleRevertStage(po.id, 'draft');
+                                      setPendingPurchaseConfirm(null);
+                                    },
+                                  });
                                 }}
                                 className="px-2 py-1 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 text-[11px] font-bold rounded-lg transition-colors cursor-pointer flex items-center space-x-1"
                                 title="Revert to Stage 1 Draft"
@@ -2056,9 +2101,16 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
                               <button
                                 type="button"
                                 onClick={() => {
-                                  if (confirm('Rollback inventory receipt? This will deduct the restocked units and IMEIs from inventory and return order to Confirmed status.')) {
-                                    handleRevertStage(po.id, 'confirmed');
-                                  }
+                                  setPendingPurchaseConfirm({
+                                    title: `Rollback Inventory Receipt for PO #${po.purchaseOrderNumber}?`,
+                                    message: 'This will deduct the restocked units and IMEIs from inventory and return the order to Confirmed status.',
+                                    confirmLabel: 'Confirm Rollback',
+                                    tone: 'danger',
+                                    onConfirm: () => {
+                                      handleRevertStage(po.id, 'confirmed');
+                                      setPendingPurchaseConfirm(null);
+                                    },
+                                  });
                                 }}
                                 className="px-2 py-1 bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-300 text-[11px] font-bold rounded-lg transition-colors cursor-pointer flex items-center space-x-1"
                                 title="Rollback stock and return to Confirmed status"
@@ -3796,6 +3848,45 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
         settings={settings}
         onSelectPreOrder={handleImportPreOrderSpecs}
       />
+
+      {/* In-App Purchase Action Confirmation Modal (Replaces browser confirm()) */}
+      {pendingPurchaseConfirm && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 animate-fadeIn">
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                pendingPurchaseConfirm.tone === 'danger' ? 'bg-rose-100 text-rose-600' : 'bg-amber-100 text-amber-600'
+              }`}>
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-slate-900">{pendingPurchaseConfirm.title}</h3>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">{pendingPurchaseConfirm.message}</p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setPendingPurchaseConfirm(null)}
+                className="px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={pendingPurchaseConfirm.onConfirm}
+                className={`px-4 py-2 text-xs font-bold text-white rounded-xl transition-colors cursor-pointer shadow-xs ${
+                  pendingPurchaseConfirm.tone === 'danger'
+                    ? 'bg-rose-600 hover:bg-rose-700'
+                    : 'bg-amber-600 hover:bg-amber-700'
+                }`}
+              >
+                {pendingPurchaseConfirm.confirmLabel}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

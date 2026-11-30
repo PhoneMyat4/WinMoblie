@@ -60,6 +60,7 @@ export const TeamChatView: React.FC<TeamChatViewProps> = ({
   const [newChannelName, setNewChannelName] = useState('');
   const [newChannelDesc, setNewChannelDesc] = useState('');
   const [newChannelRestricted, setNewChannelRestricted] = useState(false);
+  const [pendingDeleteMsgId, setPendingDeleteMsgId] = useState<string | null>(null);
 
   // Fallback to StorageService staff users if none passed
   const allStaff: StaffUser[] = (staffUsers && staffUsers.length > 0)
@@ -111,14 +112,27 @@ export const TeamChatView: React.FC<TeamChatViewProps> = ({
     setShowNewDmModal(false);
   };
 
+  // Helper to resolve the other participant ID from a DM channel safely (handles IDs containing underscores)
+  const resolveDmOtherUserId = (channelId: string, memberIds: string[] | undefined, selfId: string): string | undefined => {
+    const fromMembers = memberIds?.find(id => id !== selfId);
+    if (fromMembers) return fromMembers;
+    if (channelId.startsWith('dm_')) {
+      const rest = channelId.slice(3);
+      if (rest.startsWith(`${selfId}_`)) return rest.slice(selfId.length + 1);
+      if (rest.endsWith(`_${selfId}`)) return rest.slice(0, rest.length - selfId.length - 1);
+      const matchedStaff = allStaff.find(s => s.id !== selfId && (rest === `${selfId}_${s.id}` || rest === `${s.id}_${selfId}` || rest.includes(s.id)));
+      if (matchedStaff) return matchedStaff.id;
+    }
+    return undefined;
+  };
+
   // Active channel resolution
   let activeChannel = channels.find(c => c.id === activeChannelId);
 
   // If active channel is a DM but not in channels list, dynamically construct it
   if (!activeChannel && activeChannelId.startsWith('dm_') && currentUser) {
-    const userIds = activeChannelId.replace('dm_', '').split('_');
-    const otherUserId = userIds.find(id => id !== currentUser.id) || userIds[0];
-    const otherUser = allStaff.find(s => s.id === otherUserId);
+    const otherUserId = resolveDmOtherUserId(activeChannelId, undefined, currentUser.id);
+    const otherUser = otherUserId ? allStaff.find(s => s.id === otherUserId) : undefined;
     if (otherUser) {
       activeChannel = {
         id: activeChannelId,
@@ -169,11 +183,8 @@ export const TeamChatView: React.FC<TeamChatViewProps> = ({
   // Get recipient staff details for DMs
   let dmRecipientStaff: StaffUser | undefined;
   if (isDirectMessage && currentUser) {
-    const userIds = activeChannel.id.startsWith('dm_') 
-      ? activeChannel.id.replace('dm_', '').split('_')
-      : (activeChannel.memberIds || []);
-    const otherUserId = userIds.find(id => id !== currentUser.id);
-    dmRecipientStaff = allStaff.find(s => s.id === otherUserId);
+    const otherUserId = resolveDmOtherUserId(activeChannel.id, activeChannel.memberIds, currentUser.id);
+    dmRecipientStaff = otherUserId ? allStaff.find(s => s.id === otherUserId) : undefined;
   }
 
   // Filter messages for active channel
@@ -269,9 +280,7 @@ export const TeamChatView: React.FC<TeamChatViewProps> = ({
   };
 
   const handleDeleteMessage = (msgId: string) => {
-    if (confirm('Delete this message?')) {
-      realtimeSync.deleteMessage(msgId);
-    }
+    setPendingDeleteMsgId(msgId);
   };
 
   const handleCreateChannel = (e: React.FormEvent) => {
@@ -1108,6 +1117,43 @@ export const TeamChatView: React.FC<TeamChatViewProps> = ({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {pendingDeleteMsgId && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-sm w-full p-5">
+            <div className="flex items-start gap-3">
+              <div className="p-2 rounded-xl bg-rose-100 text-rose-600 shrink-0">
+                <AlertCircle className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">Delete Message</h3>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  Delete this message from the chat channel?
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 mt-5">
+              <button
+                type="button"
+                onClick={() => setPendingDeleteMsgId(null)}
+                className="px-3.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100 rounded-lg"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  realtimeSync.deleteMessage(pendingDeleteMsgId);
+                  setPendingDeleteMsgId(null);
+                }}
+                className="px-4 py-1.5 text-xs font-semibold bg-rose-600 hover:bg-rose-700 text-white rounded-lg shadow-xs"
+              >
+                Delete
+              </button>
+            </div>
           </div>
         </div>
       )}

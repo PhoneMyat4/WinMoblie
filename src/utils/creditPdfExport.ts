@@ -1,7 +1,7 @@
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { CreditSaleRecord, CreditRepaymentRecord, ShopSettings } from '../types';
-import { formatCurrency, formatDate, formatDateTime, formatImei, getPaymentMethodInfo } from './formatters';
+import { formatCurrency, formatDate, formatDateTime, formatImei, getPaymentMethodInfo, toMmtDateString } from './formatters';
 import { drawExecutiveHeader, drawExecutiveFooter } from './pdfLayoutStyles';
 
 /**
@@ -512,5 +512,5 @@ export function exportCreditSalesRegisterPdf(creditSales: CreditSaleRecord[], se
 
   drawExecutiveFooter(doc, settings);
 
-  doc.save(`Accounts_Receivable_Register_${new Date().toISOString().split('T')[0]}.pdf`);
+  doc.save(`Accounts_Receivable_Register_${toMmtDateString()}.pdf`);
 }

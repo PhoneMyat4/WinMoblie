@@ -17,9 +17,10 @@ import {
   Tag,
   FileText
 } from 'lucide-react';
-import { Product, ShopSettings } from '../../types';
-import { calculateInventoryAging, ProductAgingRow } from '../../utils/serializedUtils';
+import { Product, Sale, PurchaseRecord, ShopSettings } from '../../types';
+import { calculateInventoryAging, getAllSerializedDevices, ProductAgingRow } from '../../utils/serializedUtils';
 import { formatCurrency, getCategoryLabel } from '../../utils/formatters';
+import { canonicalCategory } from '../../data/categoryTaxonomy';
 import { exportToCsv } from '../../utils/reportUtils';
 import { exportReportToPdf } from '../../utils/pdfExportUtils';
 import { ColumnVisibilityFilter, ColumnDefinition } from '../common/ColumnVisibilityFilter';
@@ -38,12 +39,16 @@ const AGING_REPORT_COLUMNS: ColumnDefinition[] = [
 
 interface InventoryAgingReportProps {
   products: Product[];
+  sales?: Sale[];
+  purchases?: PurchaseRecord[];
   settings: ShopSettings;
   onOpenProductDetail?: (product: Product) => void;
 }
 
 export const InventoryAgingReport: React.FC<InventoryAgingReportProps> = ({
   products,
+  sales = [],
+  purchases = [],
   settings,
   onOpenProductDetail,
 }) => {
@@ -81,10 +86,14 @@ export const InventoryAgingReport: React.FC<InventoryAgingReportProps> = ({
     return AGING_REPORT_COLUMNS.filter(c => visibleColumns[c.id] !== false).length;
   }, [visibleColumns]);
 
-  // Compute live aging data
+  // Compute live serialized devices and aging data
+  const serializedDevices = useMemo(() => {
+    return getAllSerializedDevices(products, sales, purchases);
+  }, [products, sales, purchases]);
+
   const agingData = useMemo(() => {
-    return calculateInventoryAging(products, []);
-  }, [products]);
+    return calculateInventoryAging(products, serializedDevices);
+  }, [products, serializedDevices]);
 
   // Interactive Column Sorting
   const { sortField, sortDirection, handleSort, sortItems } = useTableSort<ProductAgingRow>();
@@ -93,7 +102,7 @@ export const InventoryAgingReport: React.FC<InventoryAgingReportProps> = ({
   const filteredRows = useMemo(() => {
     const matched = agingData.rows.filter(row => {
       if (selectedBucket !== 'all' && row.agingBucket !== selectedBucket) return false;
-      if (categoryFilter !== 'all' && row.category !== categoryFilter) return false;
+      if (categoryFilter !== 'all' && canonicalCategory(row.category) !== canonicalCategory(categoryFilter)) return false;
       if (!searchQuery.trim()) return true;
 
       const q = searchQuery.toLowerCase().trim();
@@ -399,11 +408,11 @@ export const InventoryAgingReport: React.FC<InventoryAgingReportProps> = ({
             className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800 focus:outline-hidden"
           >
             <option value="all">All Categories</option>
-            <option value="new_phones">Brand New Phones</option>
-            <option value="used_phones">Pre-Owned Phones</option>
-            <option value="accessories">Accessories</option>
-            <option value="gadgets">Audio & Gadgets</option>
-            <option value="spare_parts">Spare Parts</option>
+            <option value="brand_new_phones">Brand New Phones</option>
+            <option value="pre_owned_phones">Pre-Owned Phones</option>
+            <option value="accessories_gadgets">Accessories & Gadgets</option>
+            <option value="cookware">Cookware</option>
+            <option value="sim_cards">SIM Cards & Top-up</option>
           </select>
 
           <select

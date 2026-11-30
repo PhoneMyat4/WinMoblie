@@ -508,16 +508,23 @@ export default function App() {
   };
 
   const handleSaveProduct = (prod: Product) => {
+    const existedBefore = StorageService.getProducts().some(p => p.id === prod.id);
     const result = StorageService.saveProduct(prod);
     if (result && !result.success) {
       return;
     }
     setProducts(StorageService.getProducts());
-    AuditLogger.logInventory('PRODUCT_UPDATED', `Saved product: ${prod.name}`, currentActiveUser, {
-      targetId: prod.id,
-      targetName: prod.name,
-      newValue: prod.stock
-    });
+    AuditLogger.logInventory(
+      existedBefore ? 'PRODUCT_UPDATED' : 'PRODUCT_CREATED',
+      `${existedBefore ? 'Updated' : 'Created'} product: ${prod.name} (SKU: ${prod.sku || '-'})`,
+      currentActiveUser,
+      {
+        targetId: prod.id,
+        targetName: prod.name,
+        newValue: prod.stock,
+        amount: prod.sellingPrice,
+      }
+    );
   };
 
   const handleBulkSaveProducts = (newProducts: Product[], mergeWithExisting: boolean) => {
@@ -530,7 +537,10 @@ export default function App() {
     const existing = StorageService.getProducts().find(p => p.id === id);
     StorageService.deleteProduct(id);
     setProducts(StorageService.getProducts());
-    AuditLogger.logInventory('PRODUCT_DELETED', `Deleted product: ${existing?.name || id}`, currentActiveUser, { targetId: id });
+    AuditLogger.logInventory('PRODUCT_DELETED', `Deleted product: ${existing?.name || id}`, currentActiveUser, {
+      targetId: id,
+      targetName: existing?.name,
+    });
   };
 
   const handleClearAllProducts = () => {
@@ -560,10 +570,10 @@ export default function App() {
   const handleSavePurchase = (purchase: PurchaseRecord) => {
     StorageService.savePurchase(purchase);
     AuditLogger.log({
-      actionType: 'PURCHASE_RECEIVED',
+      actionType: purchase.status === 'received' ? 'PURCHASE_RECEIVED' : 'PURCHASE_CREATED',
       category: 'purchases',
       severity: 'success',
-      summary: `Supplier purchase recorded: ${purchase.purchaseOrderNumber || purchase.id} from ${purchase.supplierName}`,
+      summary: `Supplier purchase order ${purchase.status === 'received' ? 'received' : 'saved'}: ${purchase.purchaseOrderNumber || purchase.id} from ${purchase.supplierName}`,
       details: {
         targetId: purchase.id,
         supplierName: purchase.supplierName,
@@ -589,7 +599,12 @@ export default function App() {
   const handleSaveStockAudit = (audit: StockAuditSession) => {
     StorageService.saveStockAudit(audit);
     setStockAudits(StorageService.getStockAudits());
-    AuditLogger.logInventory('STOCK_ADJUSTED', `Saved stock audit session: ${audit.title || audit.id}`, currentActiveUser, { targetId: audit.id });
+    AuditLogger.logInventory(
+      'STOCK_AUDIT_SAVED',
+      `Saved stock audit session: ${audit.auditNumber || audit.title || audit.id}`,
+      currentActiveUser,
+      { targetId: audit.id, targetName: audit.auditNumber || audit.title }
+    );
   };
 
   const handleReconcileStockAudit = (auditId: string, staffName?: string, options?: { includeUncounted?: boolean }) => {
@@ -599,7 +614,7 @@ export default function App() {
       setProducts(StorageService.getProducts());
       setStockAudits(StorageService.getStockAudits());
       AuditLogger.logInventory(
-        'STOCK_ADJUSTED',
+        'STOCK_AUDIT_RECONCILED',
         `Reconciled stock audit discrepancies for session ${auditId} (${res.adjustedCount || 0} item(s) adjusted by ${actor})`,
         currentActiveUser,
         { targetId: auditId }
@@ -612,7 +627,7 @@ export default function App() {
     const res = StorageService.deleteStockAudit(auditId);
     if (res.success) {
       setStockAudits(StorageService.getStockAudits());
-      AuditLogger.logInventory('STOCK_ADJUSTED', `Deleted stock audit session ${auditId}`, currentActiveUser, { targetId: auditId });
+      AuditLogger.logInventory('STOCK_AUDIT_DELETED', `Deleted stock audit session ${auditId}`, currentActiveUser, { targetId: auditId });
     }
     return res;
   };
@@ -711,12 +726,6 @@ export default function App() {
     setCashDrawer(StorageService.getCashDrawer());
     setSales(StorageService.getSales());
     setProducts(StorageService.getProducts());
-    AuditLogger.logSale(
-      sale || { id: saleId, totalAmount: 0 },
-      currentActiveUser,
-      true,
-      reason
-    );
     return { success: true };
   };
 
@@ -754,16 +763,11 @@ export default function App() {
     if (updatedInvoice && selectedInvoiceToView?.id === params.saleId) {
       setSelectedInvoiceToView(updatedInvoice);
     }
-    AuditLogger.logSale(
-      { id: params.saleId, totalAmount: params.totalRefundAmount },
-      currentActiveUser,
-      true,
-      `${params.reason} (Source: ${params.refundFundingSource === 'cash_drawer' ? 'Daily Cash Drawer' : 'Digital Cash Pool'}, Method: ${params.refundMethod}, Restock: ${params.restockItems ? 'Yes' : params.quarantineDefectiveItems ? 'Quarantined' : 'No'})`
-    );
     return { success: true };
   };
 
   const handleDeleteSale = (saleId: string, options?: { restockItems?: boolean }) => {
+    const existingSale = StorageService.getSales().find(s => s.id === saleId);
     const result = StorageService.deleteSale(saleId, {
       restockItems: options?.restockItems,
       staffName: currentActiveUser?.name || 'Owner',
@@ -772,6 +776,19 @@ export default function App() {
       const deletedSet = new Set(result.deletedIds);
       setSales(prev => prev.filter(s => !deletedSet.has(s.id)));
       setProducts(StorageService.getProducts());
+      AuditLogger.log({
+        actionType: 'SALE_DELETED',
+        category: 'sales',
+        severity: 'danger',
+        summary: `Deleted sale record #${existingSale?.invoiceNumber || saleId}${options?.restockItems ? ' (items restocked)' : ''}`,
+        details: {
+          targetId: saleId,
+          invoiceNumber: existingSale?.invoiceNumber,
+          amount: existingSale?.grandTotal,
+          customerName: existingSale?.customerName,
+        },
+        staffUser: currentActiveUser,
+      });
     }
     return result;
   };
@@ -785,6 +802,16 @@ export default function App() {
       const deletedSet = new Set(result.deletedIds);
       setSales(prev => prev.filter(s => !deletedSet.has(s.id)));
       setProducts(StorageService.getProducts());
+      AuditLogger.log({
+        actionType: 'SALE_DELETED',
+        category: 'sales',
+        severity: 'danger',
+        summary: `Bulk deleted ${result.deletedIds.length} sale record(s)${options?.restockItems ? ' (items restocked)' : ''}`,
+        details: {
+          notes: `Deleted IDs: ${result.deletedIds.slice(0, 10).join(', ')}`,
+        },
+        staffUser: currentActiveUser,
+      });
     }
     return result;
   };
@@ -792,6 +819,14 @@ export default function App() {
   const handleSaveCustomer = (cust: Customer) => {
     StorageService.saveCustomer(cust);
     setCustomers(StorageService.getCustomers());
+    AuditLogger.log({
+      actionType: 'CUSTOMER_UPDATED',
+      category: 'sales',
+      severity: 'info',
+      summary: `Saved customer profile: ${cust.name} (${cust.phone || 'No phone'})`,
+      details: { targetId: cust.id, targetName: cust.name, customerName: cust.name },
+      staffUser: currentActiveUser,
+    });
   };
 
   const handleDeleteCustomer = (id: string): { success: boolean; error?: string } => {
@@ -814,6 +849,14 @@ export default function App() {
   const handleSaveSupplier = (sup: Supplier) => {
     StorageService.saveSupplier(sup);
     setSuppliers(StorageService.getSuppliers());
+    AuditLogger.log({
+      actionType: 'SUPPLIER_UPDATED',
+      category: 'purchases',
+      severity: 'info',
+      summary: `Saved supplier profile: ${sup.name}`,
+      details: { targetId: sup.id, targetName: sup.name, supplierName: sup.name },
+      staffUser: currentActiveUser,
+    });
   };
 
   const handleDeleteSupplier = (id: string): { success: boolean; error?: string } => {

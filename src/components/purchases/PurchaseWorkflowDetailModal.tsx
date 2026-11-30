@@ -604,10 +604,8 @@ export const PurchaseWorkflowDetailModal: React.FC<PurchaseWorkflowDetailModalPr
               <button
                 type="button"
                 onClick={() => {
-                  if (confirm('Return this Purchase Order back to Draft status for revision?')) {
-                    onRevertStage(purchase.id, 'draft');
-                    onClose();
-                  }
+                  onRevertStage(purchase.id, 'draft');
+                  onClose();
                 }}
                 className="px-3.5 py-2 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 font-bold text-xs rounded-xl transition-colors cursor-pointer flex items-center space-x-1"
                 title="Revert back to Draft stage"
@@ -620,10 +618,8 @@ export const PurchaseWorkflowDetailModal: React.FC<PurchaseWorkflowDetailModalPr
               <button
                 type="button"
                 onClick={() => {
-                  if (confirm('Revert this confirmed Purchase Order back to Draft status for revision?')) {
-                    onRevertStage(purchase.id, 'draft');
-                    onClose();
-                  }
+                  onRevertStage(purchase.id, 'draft');
+                  onClose();
                 }}
                 className="px-3.5 py-2 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 font-bold text-xs rounded-xl transition-colors cursor-pointer flex items-center space-x-1"
                 title="Revert back to Draft stage"
@@ -636,10 +632,8 @@ export const PurchaseWorkflowDetailModal: React.FC<PurchaseWorkflowDetailModalPr
               <button
                 type="button"
                 onClick={() => {
-                  if (confirm('Rollback inventory receipt? This will deduct the restocked units and IMEIs from current inventory and return the order to Confirmed status.')) {
-                    onRevertStage(purchase.id, 'confirmed');
-                    onClose();
-                  }
+                  onRevertStage(purchase.id, 'confirmed');
+                  onClose();
                 }}
                 className="px-3.5 py-2 bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-300 font-bold text-xs rounded-xl transition-colors cursor-pointer flex items-center space-x-1"
                 title="Rollback inventory restock and return to Stage 2"

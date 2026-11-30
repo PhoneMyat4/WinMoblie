@@ -1,7 +1,7 @@
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { PurchaseRecord, ShopSettings } from '../types';
-import { formatCurrency, formatDate, formatDateTime, formatImei, getPaymentMethodInfo } from './formatters';
+import { formatCurrency, formatDate, formatDateTime, formatImei, getPaymentMethodInfo, toMmtDateString } from './formatters';
 
 /**
  * Common PDF layout helper to draw consistent executive headers and footers
@@ -344,7 +344,7 @@ export function exportPurchaseOrderPdf(purchase: PurchaseRecord, settings: ShopS
   ]);
 
   drawDocumentFooter(doc, settings);
-  doc.save(`Purchase_Order_${purchase.purchaseOrderNumber}_${new Date().toISOString().slice(0, 10)}.pdf`);
+  doc.save(`Purchase_Order_${purchase.purchaseOrderNumber}_${toMmtDateString()}.pdf`);
 }
 
 /**
@@ -503,7 +503,7 @@ export function exportPurchasePaymentVoucherPdf(
   ]);
 
   drawDocumentFooter(doc, settings);
-  doc.save(`Payment_Voucher_${purchase.purchaseOrderNumber}_${new Date().toISOString().slice(0, 10)}.pdf`);
+  doc.save(`Payment_Voucher_${purchase.purchaseOrderNumber}_${toMmtDateString()}.pdf`);
 }
 
 /**
@@ -737,7 +737,7 @@ export function exportGoodsReceiptNotePdf(
   ]);
 
   drawDocumentFooter(doc, settings);
-  doc.save(`Goods_Receipt_Note_${purchase.purchaseOrderNumber}_${new Date().toISOString().slice(0, 10)}.pdf`);
+  doc.save(`Goods_Receipt_Note_${purchase.purchaseOrderNumber}_${toMmtDateString()}.pdf`);
 }
 
 /**
@@ -837,7 +837,7 @@ export function exportPurchaseFullDossierPdf(purchase: PurchaseRecord, settings:
   ]);
 
   drawDocumentFooter(doc, settings);
-  doc.save(`ERP_Procurement_Dossier_${purchase.purchaseOrderNumber}_${new Date().toISOString().slice(0, 10)}.pdf`);
+  doc.save(`ERP_Procurement_Dossier_${purchase.purchaseOrderNumber}_${toMmtDateString()}.pdf`);
 }
 
 /**
@@ -955,5 +955,5 @@ export function exportPurchasesRegisterPdf(
   });
 
   drawDocumentFooter(doc, settings);
-  doc.save(`Procurement_Register_${filterName.replace(/[^a-zA-Z0-9]/g, '_')}_${new Date().toISOString().slice(0, 10)}.pdf`);
+  doc.save(`Procurement_Register_${filterName.replace(/[^a-zA-Z0-9]/g, '_')}_${toMmtDateString()}.pdf`);
 }

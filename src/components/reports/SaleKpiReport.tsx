@@ -58,7 +58,7 @@ import {
   CartesianGrid
 } from 'recharts';
 import { Sale, Product, ShopSettings, PaymentMethod } from '../../types';
-import { formatCurrency, formatDateTime, formatDate, getCategoryLabel, getPaymentMethodInfo } from '../../utils/formatters';
+import { formatCurrency, formatDateTime, formatDate, getCategoryLabel, getPaymentMethodInfo, toMmtDateString } from '../../utils/formatters';
 import { canonicalCategory } from '../../data/categoryTaxonomy';
 import {
   exportToCsv,
@@ -507,16 +507,50 @@ export const SaleKpiReport: React.FC<SaleKpiReportProps> = ({
         staffMap[staff].profit += saleProfit;
         staffMap[staff].discounts += sale.discountTotal || 0;
 
-        // Payment mix
-        const payMethod = sale.paymentMethod || 'cash';
-        if (!paymentMap[payMethod]) {
-          paymentMap[payMethod] = { method: payMethod, count: 0, total: 0 };
+        // Payment mix (decompose split payments into underlying channels when paymentDetails is present)
+        if (sale.paymentMethod === 'split' && sale.paymentDetails) {
+          const pd = sale.paymentDetails;
+          const channelEntries: Array<[string, number]> = [
+            ['cash', Number(pd.cashAmount) || 0],
+            ['kpay', Number(pd.kpayAmount) || 0],
+            ['wave', Number(pd.waveAmount) || 0],
+            ['kbz', Number(pd.kbzAmount) || 0],
+            ['aya', Number(pd.ayaAmount) || 0],
+            ['cb', Number(pd.cbAmount) || 0],
+            ['yoma', Number(pd.yomaAmount) || 0],
+            ['credit', Number(pd.creditAmount) || 0],
+          ];
+          const sumChannels = channelEntries.reduce((acc, [, v]) => acc + v, 0);
+          if (sumChannels > 0) {
+            const scale = saleNet / sumChannels;
+            channelEntries.forEach(([ch, amt]) => {
+              if (amt > 0) {
+                if (!paymentMap[ch]) {
+                  paymentMap[ch] = { method: ch, count: 0, total: 0 };
+                }
+                paymentMap[ch].count += 1;
+                paymentMap[ch].total += Math.round(amt * scale);
+              }
+            });
+          } else {
+            const payMethod = sale.paymentMethod || 'cash';
+            if (!paymentMap[payMethod]) {
+              paymentMap[payMethod] = { method: payMethod, count: 0, total: 0 };
+            }
+            paymentMap[payMethod].count += 1;
+            paymentMap[payMethod].total += saleNet;
+          }
+        } else {
+          const payMethod = sale.paymentMethod || 'cash';
+          if (!paymentMap[payMethod]) {
+            paymentMap[payMethod] = { method: payMethod, count: 0, total: 0 };
+          }
+          paymentMap[payMethod].count += 1;
+          paymentMap[payMethod].total += saleNet;
         }
-        paymentMap[payMethod].count += 1;
-        paymentMap[payMethod].total += saleNet;
 
-        // Date breakdown
-        const dateKey = sale.date.slice(0, 10);
+        // Date breakdown in Myanmar Standard Time
+        const dateKey = toMmtDateString(sale.date);
         if (!dailyMap[dateKey]) {
           dailyMap[dateKey] = {
             date: dateKey,

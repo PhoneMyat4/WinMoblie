@@ -36,6 +36,7 @@ import { formatCurrency, formatDateTime } from '../../utils/formatters';
 import { getColorDotHex } from '../../utils/variantUtils';
 import { PreOrderFormModal } from '../modals/PreOrderFormModal';
 import { StorageService } from '../../utils/storage';
+import { AuditLogger } from '../../utils/auditLogger';
 
 interface PreOrdersManagerProps {
   preOrders: PreOrder[];
@@ -68,6 +69,7 @@ export const PreOrdersManager: React.FC<PreOrdersManagerProps> = ({
   const [orderToCancel, setOrderToCancel] = useState<PreOrder | null>(null);
   const [cancelReason, setCancelReason] = useState<string>('Customer Request');
   const [refundDepositOption, setRefundDepositOption] = useState<boolean>(true);
+  const [cancelError, setCancelError] = useState<string | null>(null);
   const [orderToDelete, setOrderToDelete] = useState<PreOrder | null>(null);
   const [deleteBlockReason, setDeleteBlockReason] = useState<{ preOrderNumber: string; reason: string } | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -91,7 +93,17 @@ export const PreOrdersManager: React.FC<PreOrdersManagerProps> = ({
       const matchNum = order.preOrderNumber.toLowerCase().includes(q);
       const matchModel = order.phoneModel.toLowerCase().includes(q);
       const matchBrand = order.brand ? order.brand.toLowerCase().includes(q) : false;
-      const matchImei = order.allocatedImei ? order.allocatedImei.toLowerCase().includes(q) : false;
+      const matchImei =
+        (order.allocatedImei ? order.allocatedImei.toLowerCase().includes(q) : false) ||
+        (order.allocatedImei2 ? order.allocatedImei2.toLowerCase().includes(q) : false) ||
+        (order.allocatedImeis ? order.allocatedImeis.some(im => im.toLowerCase().includes(q)) : false) ||
+        (order.allocatedImeiPairs
+          ? order.allocatedImeiPairs.some(
+              p =>
+                (p.imei1 && p.imei1.toLowerCase().includes(q)) ||
+                (p.imei2 && p.imei2.toLowerCase().includes(q))
+            )
+          : false);
 
       return matchName || matchPhone || matchNum || matchModel || matchBrand || matchImei;
     });
@@ -124,12 +136,26 @@ export const PreOrdersManager: React.FC<PreOrdersManagerProps> = ({
 
   const handleSaveOrder = (saved: PreOrder) => {
     StorageService.savePreOrder(saved);
+    AuditLogger.log({
+      actionType: 'PRE_ORDER_CREATED',
+      category: 'sales',
+      severity: 'info',
+      summary: `Saved pre-order booking #${saved.preOrderNumber} for ${saved.customerName} (${saved.phoneModel}) - Deposit: ${(saved.depositAmount || 0).toLocaleString()} Ks`,
+      details: {
+        targetId: saved.id,
+        invoiceNumber: saved.preOrderNumber,
+        customerName: saved.customerName,
+        targetName: saved.phoneModel,
+        amount: saved.depositAmount || 0,
+      },
+    });
     onRefreshData();
     showToast(`Pre-Order #${saved.preOrderNumber} saved successfully`);
   };
 
   const handleConfirmCancelOrder = () => {
     if (!orderToCancel) return;
+    setCancelError(null);
     // Prevent double-cancellation or cancelling a completed order
     if (orderToCancel.status === 'Cancelled' || orderToCancel.status === 'Completed') {
       setOrderToCancel(null);
@@ -140,6 +166,24 @@ export const PreOrdersManager: React.FC<PreOrdersManagerProps> = ({
     const reasonText = cancelReason.trim() || 'Customer Request';
     const hasUnrefundedDeposit = (orderToCancel.depositAmount || 0) > 0 && !orderToCancel.depositRefunded;
     const willRefundDeposit = refundDepositOption && hasUnrefundedDeposit;
+
+    // Validate open Cash Drawer shift & sufficient balance BEFORE mutating pre-order state if refunding cash deposit
+    if (willRefundDeposit && orderToCancel.depositPaymentMethod === 'cash') {
+      const liveDrawer = StorageService.getCashDrawer();
+      if (liveDrawer.status === 'closed') {
+        setCancelError(
+          'Cash drawer shift is closed. Please open a new shift in Cash Drawer Manager before processing a cash deposit refund, or uncheck the cash refund option.'
+        );
+        return;
+      }
+      const drawerAvail = Math.max(0, liveDrawer.expectedInDrawer || 0);
+      if (orderToCancel.depositAmount > drawerAvail) {
+        setCancelError(
+          `Insufficient cash in active drawer (${formatCurrency(drawerAvail, settings.currencySymbol)}) to refund cash deposit of ${formatCurrency(orderToCancel.depositAmount, settings.currencySymbol)}.`
+        );
+        return;
+      }
+    }
 
     // 1. If stock was allocated, unallocate it
     if (
@@ -178,6 +222,20 @@ export const PreOrdersManager: React.FC<PreOrdersManagerProps> = ({
         depositRefundedAt: nowIso,
         depositRefundMethod: orderToCancel.depositPaymentMethod || 'cash',
       } : {}),
+    });
+
+    AuditLogger.log({
+      actionType: 'PRE_ORDER_CANCELLED',
+      category: 'sales',
+      severity: 'warning',
+      summary: `Cancelled pre-order #${orderToCancel.preOrderNumber} (${orderToCancel.customerName}) - Reason: ${reasonText}${refundTag}`,
+      details: {
+        targetId: orderToCancel.id,
+        invoiceNumber: orderToCancel.preOrderNumber,
+        customerName: orderToCancel.customerName,
+        amount: willRefundDeposit ? orderToCancel.depositAmount : 0,
+        reason: reasonText,
+      },
     });
 
     onRefreshData();
@@ -233,6 +291,17 @@ export const PreOrdersManager: React.FC<PreOrdersManagerProps> = ({
       });
       return;
     }
+    AuditLogger.log({
+      actionType: 'SALE_DELETED',
+      category: 'sales',
+      severity: 'danger',
+      summary: `Deleted pre-order record #${num} (${orderToDelete.customerName})`,
+      details: {
+        targetId: orderToDelete.id,
+        invoiceNumber: num,
+        customerName: orderToDelete.customerName,
+      },
+    });
     onRefreshData();
     showToast(`Pre-Order #${num} deleted`);
     setOrderToDelete(null);
@@ -643,6 +712,7 @@ export const PreOrdersManager: React.FC<PreOrdersManagerProps> = ({
                       type="button"
                       id={`cancel-preorder-btn-${order.id}`}
                       onClick={() => {
+                        setCancelError(null);
                         setOrderToCancel(order);
                         setCancelReason('Customer Request');
                         setRefundDepositOption(order.depositAmount > 0 && !order.depositRefunded);
@@ -726,6 +796,12 @@ export const PreOrdersManager: React.FC<PreOrdersManagerProps> = ({
 
             {/* Body */}
             <div className="p-6 space-y-4 text-xs">
+              {cancelError && (
+                <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-rose-800 font-bold flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <span>{cancelError}</span>
+                </div>
+              )}
               {/* Order summary card */}
               <div className="bg-slate-50 p-4 rounded-2xl border border-slate-200 space-y-2">
                 <div className="flex justify-between items-center pb-2 border-b border-slate-200">

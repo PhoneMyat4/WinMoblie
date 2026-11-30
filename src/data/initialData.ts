@@ -21,6 +21,7 @@ import {
   DamageLog,
   AuditLogEntry
 } from '../types';
+import { toMmtDateString } from '../utils/formatters';
 
 export const initialExpenseCategories: ExpenseCategoryItem[] = [
   { id: 'damaged_stock', name: 'Damaged Stock / Write-Off Loss', icon: 'Trash2', badgeColor: 'rose', description: 'Financial losses from scrapped or written-off damaged inventory', isDefault: true, isPermanent: true },
@@ -141,7 +142,7 @@ export const initialStockAudits: StockAuditSession[] = [];
 
 export const initialCashDrawer: CashDrawerRecord = {
   id: 'shift-101',
-  date: new Date().toISOString().split('T')[0],
+  date: toMmtDateString(),
   openedAt: new Date().toISOString(),
   openedBy: 'Store Staff',
   status: 'open',

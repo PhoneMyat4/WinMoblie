@@ -63,7 +63,7 @@ import {
   StaffUser
 } from '../../types';
 import { canonicalCategory, isPhoneCategory } from '../../data/categoryTaxonomy';
-import { formatCurrency, formatImei, formatDualImei, getCategoryLabel, getConditionLabel } from '../../utils/formatters';
+import { formatCurrency, formatImei, formatDualImei, getCategoryLabel, getConditionLabel, toMmtDateString } from '../../utils/formatters';
 import { getColorDotHex } from '../../utils/variantUtils';
 import { isItemSellable } from '../../utils/damageManager';
 import { PaymentModal } from '../modals/PaymentModal';
@@ -712,42 +712,44 @@ export const PointOfSale: React.FC<PointOfSaleProps> = ({
       return true;
     } else {
       // Accessories / spare parts can increase quantity up to sellableStock
-      let success = true;
+      const existingIndex = cart.findIndex(i => i.product.id === product.id);
+      if (existingIndex > -1) {
+        const currentQty = cart[existingIndex].quantity;
+        if (currentQty >= sellableStock) {
+          if (scannerSoundEnabled) playErrorBeep();
+          setScanToast({
+            type: 'error',
+            text: `Max Branch Sellable Limit: ${product.name}`,
+            subtext: product.quarantinedStock && product.quarantinedStock > 0
+              ? `${sellableStock} units sellable at this branch (${product.quarantinedStock} quarantined)`
+              : `Only ${sellableStock} sellable unit(s) available at this branch`,
+          });
+          return false;
+        }
+      }
+
       setCart(prev => {
-        const existingIndex = prev.findIndex(i => i.product.id === product.id);
-        if (existingIndex > -1) {
-          const currentQty = prev[existingIndex].quantity;
-          if (currentQty >= sellableStock) {
-            if (scannerSoundEnabled) playErrorBeep();
-            setScanToast({
-              type: 'error',
-              text: `Max Branch Sellable Limit: ${product.name}`,
-              subtext: product.quarantinedStock && product.quarantinedStock > 0
-                ? `${sellableStock} units sellable at this branch (${product.quarantinedStock} quarantined)`
-                : `Only ${sellableStock} sellable unit(s) available at this branch`,
-            });
-            success = false;
-            return prev;
-          }
+        const idx = prev.findIndex(i => i.product.id === product.id);
+        if (idx > -1) {
+          if (prev[idx].quantity >= sellableStock) return prev;
           const updated = [...prev];
-          updated[existingIndex] = {
-            ...updated[existingIndex],
-            quantity: updated[existingIndex].quantity + 1,
+          updated[idx] = {
+            ...updated[idx],
+            quantity: updated[idx].quantity + 1,
           };
           return updated;
-        } else {
-          return [
-            ...prev,
-            {
-              product,
-              quantity: 1,
-              discount: 0,
-              warrantyPeriod: product.warrantyMonths > 0 ? `${product.warrantyMonths} Months` : 'Standard Checking',
-            }
-          ];
         }
+        return [
+          ...prev,
+          {
+            product,
+            quantity: 1,
+            discount: 0,
+            warrantyPeriod: product.warrantyMonths > 0 ? `${product.warrantyMonths} Months` : 'Standard Checking',
+          }
+        ];
       });
-      return success;
+      return true;
     }
   }, [cart, scannerSoundEnabled, getBranchSellableStock]);
 
@@ -948,6 +950,18 @@ export const PointOfSale: React.FC<PointOfSaleProps> = ({
     const backupItems = [...cart];
     const backupDiscount = orderDiscount;
     const totalItemsCount = backupItems.reduce((s, i) => s + i.quantity, 0);
+    AuditLogger.log({
+      actionType: 'SALE_DELETED',
+      category: 'sales',
+      severity: 'warning',
+      staffUser: currentStaffUser || null,
+      summary: `Cleared active POS cart (${totalItemsCount} unit(s) across ${backupItems.length} line(s))`,
+      details: {
+        quantityChange: totalItemsCount,
+        amount: subtotal,
+        notes: backupItems.map(i => `${i.quantity}x ${i.product.name}`).join(', '),
+      },
+    });
     setCart([]);
     setOrderDiscount(0);
     setCheckoutError(null);
@@ -1234,31 +1248,79 @@ export const PointOfSale: React.FC<PointOfSaleProps> = ({
     }
     // Validate linked Pre-Order against live preOrders so a Completed/Cancelled pre-order cannot be fulfilled twice from a held cart
     let resolvedPreOrder = target.preOrderFulfillment || null;
-    let preOrderStaleNotice: string | null = null;
+    const resumeWarnings: string[] = [];
     if (resolvedPreOrder) {
       const liveOrders = StorageService.getPreOrders();
       const liveMatch = liveOrders.find(o => o.id === resolvedPreOrder!.id);
       if (!liveMatch || liveMatch.status === 'Completed' || liveMatch.status === 'Cancelled') {
-        preOrderStaleNotice = `Linked Pre-Order #${resolvedPreOrder.preOrderNumber} is already ${liveMatch?.status || 'removed'} — pre-order deposit link was cleared.`;
+        resumeWarnings.push(`Linked Pre-Order #${resolvedPreOrder.preOrderNumber} is already ${liveMatch?.status || 'removed'} — pre-order deposit link was cleared.`);
         resolvedPreOrder = null;
       } else {
         resolvedPreOrder = liveMatch;
       }
     }
 
+    // Refresh held cart items against live catalog products, prices, branch stock, and IMEI availability
+    const activeLocId = StorageService.getActiveLocationId();
+    const refreshedCart: CartItem[] = target.cart.map(heldItem => {
+      const liveProduct = products.find(p => p.id === heldItem.product.id);
+      if (!liveProduct) {
+        resumeWarnings.push(`"${heldItem.product.name}" was removed from inventory while parked.`);
+        return heldItem;
+      }
+
+      const branchAvail = getBranchSellableStock(liveProduct);
+      if (branchAvail < heldItem.quantity) {
+        resumeWarnings.push(`"${liveProduct.name}" now has only ${branchAvail} sellable unit(s) at this branch (held cart had ${heldItem.quantity}).`);
+      }
+
+      let resolvedImei1 = heldItem.selectedImei;
+      let resolvedImei2 = heldItem.selectedImei2;
+      if (resolvedImei1 && liveProduct.imeiPairs && liveProduct.imeiPairs.length > 0) {
+        const matchedPair = liveProduct.imeiPairs.find(p => p.imei1 === resolvedImei1 || p.imei2 === resolvedImei1);
+        const isPairStillSellable =
+          matchedPair &&
+          matchedPair.status !== 'Sold' &&
+          matchedPair.status !== 'Quarantined' &&
+          matchedPair.status !== 'Pending RMA' &&
+          matchedPair.status !== 'Written-Off' &&
+          matchedPair.status !== 'In Transit' &&
+          !liveProduct.quarantinedImeis?.includes(matchedPair.imei1) &&
+          (!matchedPair.locationId || matchedPair.locationId === activeLocId);
+
+        if (!isPairStillSellable) {
+          resumeWarnings.push(`IMEI ${resolvedImei1} for "${liveProduct.name}" is no longer available (${matchedPair?.status || 'sold/moved'}). Please select another IMEI.`);
+        }
+      }
+
+      // Preserve pre-order agreed unit price if linked to an active pre-order; otherwise refresh product reference
+      const effectiveProduct = resolvedPreOrder
+        ? { ...liveProduct, sellingPrice: heldItem.product.sellingPrice }
+        : liveProduct;
+
+      return {
+        ...heldItem,
+        product: effectiveProduct,
+        selectedImei: resolvedImei1,
+        selectedImei2: resolvedImei2,
+      };
+    });
+
+    const combinedWarning = resumeWarnings.length > 0 ? resumeWarnings.join(' ') : null;
+
     persistHeldOrders(remaining);
-    setCart(target.cart);
+    setCart(refreshedCart);
     setSelectedCustomerId(target.customerId || '');
     setOrderDiscount(target.orderDiscount || 0);
     setDiscountType(target.discountType || 'flat');
     setTaxEnabled(target.taxEnabled !== undefined ? target.taxEnabled : true);
     setActivePreOrderFulfillment(resolvedPreOrder);
-    setCheckoutError(preOrderStaleNotice);
+    setCheckoutError(combinedWarning);
     setIsHeldOrdersModalOpen(false);
     setScanToast({
-      type: preOrderStaleNotice ? 'warning' : 'success',
+      type: combinedWarning ? 'warning' : 'success',
       text: `Resumed Order: ${target.label}`,
-      subtext: preOrderStaleNotice || `${target.cart.reduce((s, i) => s + i.quantity, 0)} item(s) restored to active register.`,
+      subtext: combinedWarning || `${refreshedCart.reduce((s, i) => s + i.quantity, 0)} item(s) restored with live stock & pricing.`,
     });
   };
 
@@ -1355,7 +1417,7 @@ export const PointOfSale: React.FC<PointOfSaleProps> = ({
       totalSpent: 0,
       totalVisits: 1,
       loyaltyPoints: 0,
-      createdAt: new Date().toISOString().split('T')[0],
+      createdAt: toMmtDateString(),
     };
     onAddNewCustomer(newCust);
     setSelectedCustomerId(newCust.id);
@@ -1378,7 +1440,28 @@ export const PointOfSale: React.FC<PointOfSaleProps> = ({
 
     const invoiceNumber = StorageService.generateNextInvoiceNumber(settings.invoicePrefix);
 
-    const saleItems = cart.map(item => {
+    const staffName = currentStaffUser?.name || settings.currentStaffName || 'Cashier';
+    const pointsRedeemed = Math.max(0, Math.round(paymentInfo.pointsRedeemed || 0));
+    const effectiveGrandTotal = Number(Math.max(0, grandTotal - pointsRedeemed).toFixed(2));
+
+    // Proportionally distribute order-level global discount & loyalty points across non-FOC line items so item-level revenue reports match invoice totals
+    const netAfterLineDiscounts = cart.reduce((sum, item) => {
+      if (item.isFoc) return sum;
+      const lineGross = (item.customPrice ?? item.product.sellingPrice) * item.quantity;
+      return sum + Math.max(0, lineGross - (item.discount || 0));
+    }, 0);
+    const totalOrderLevelReduction = Math.min(
+      netAfterLineDiscounts,
+      Math.max(0, Math.round(globalDiscountAmount))
+    );
+
+    let remainingOrderReduction = Math.round(totalOrderLevelReduction);
+    const nonFocIndices = cart
+      .map((item, idx) => (!item.isFoc ? idx : -1))
+      .filter(idx => idx !== -1);
+    const lastNonFocIdx = nonFocIndices.length > 0 ? nonFocIndices[nonFocIndices.length - 1] : -1;
+
+    const saleItems = cart.map((item, idx) => {
       const matchedPair = item.selectedImei
         ? item.product.imeiPairs?.find(
             p =>
@@ -1394,6 +1477,24 @@ export const PointOfSale: React.FC<PointOfSaleProps> = ({
           ? Number(matchedPair.costPrice)
           : Number(item.product.costPrice);
       const snapshotCostPrice = Number.isFinite(rawUnitCost) && rawUnitCost >= 0 ? Math.round(rawUnitCost) : 0;
+
+      const unitPrice = item.isFoc ? 0 : (item.customPrice ?? item.product.sellingPrice);
+      const lineDiscount = item.isFoc ? 0 : Math.round(item.discount || 0);
+      const lineNetBeforeGlobal = item.isFoc ? 0 : Math.max(0, Math.round(unitPrice * item.quantity - lineDiscount));
+
+      let allocatedGlobalReduction = 0;
+      if (!item.isFoc && totalOrderLevelReduction > 0 && netAfterLineDiscounts > 0) {
+        if (idx === lastNonFocIdx) {
+          allocatedGlobalReduction = Math.min(lineNetBeforeGlobal, Math.max(0, remainingOrderReduction));
+        } else {
+          allocatedGlobalReduction = Math.min(
+            lineNetBeforeGlobal,
+            Math.round((lineNetBeforeGlobal / netAfterLineDiscounts) * totalOrderLevelReduction)
+          );
+          remainingOrderReduction = Math.max(0, remainingOrderReduction - allocatedGlobalReduction);
+        }
+      }
+
       return {
         productId: item.product.id,
         name: item.product.name,
@@ -1406,10 +1507,10 @@ export const PointOfSale: React.FC<PointOfSaleProps> = ({
         imei: item.selectedImei,
         imei2: item.selectedImei2,
         quantity: item.quantity,
-        unitPrice: item.isFoc ? 0 : (item.customPrice ?? item.product.sellingPrice),
+        unitPrice,
         costPrice: snapshotCostPrice,
-        discount: item.isFoc ? 0 : Math.round(item.discount || 0),
-        finalPrice: item.isFoc ? 0 : Math.round((item.customPrice ?? item.product.sellingPrice) * item.quantity - (item.discount || 0)),
+        discount: lineDiscount + allocatedGlobalReduction,
+        finalPrice: Math.max(0, lineNetBeforeGlobal - allocatedGlobalReduction),
         warrantyPeriod: item.warrantyPeriod,
         isFoc: item.isFoc,
         focReason: item.focReason,
@@ -1417,10 +1518,6 @@ export const PointOfSale: React.FC<PointOfSaleProps> = ({
         originalPrice: item.originalPrice ?? (item.customPrice ?? item.product.sellingPrice),
       };
     });
-
-    const staffName = currentStaffUser?.name || settings.currentStaffName || 'Cashier';
-    const pointsRedeemed = Math.max(0, Math.round(paymentInfo.pointsRedeemed || 0));
-    const effectiveGrandTotal = Number(Math.max(0, grandTotal - pointsRedeemed).toFixed(2));
 
     const newSale: Sale = {
       id: `sale-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
@@ -1451,7 +1548,7 @@ export const PointOfSale: React.FC<PointOfSaleProps> = ({
       depositDeducted: preOrderDepositDeduction > 0 ? preOrderDepositDeduction : undefined,
     };
 
-    // Automatically log audit trail for any FOC Gift items given
+    // Automatically log audit trail for FOC Gifts, Price Overrides, Discounts, and Loyalty Redemptions
     cart.forEach(item => {
       if (item.isFoc) {
         const giftVal = (item.originalPrice ?? (item.customPrice ?? item.product.sellingPrice)) * item.quantity;
@@ -1462,8 +1559,56 @@ export const PointOfSale: React.FC<PointOfSaleProps> = ({
           item.focReason || 'Customer Gift / Promotion',
           currentStaffUser || null
         );
+      } else if (item.customPrice !== undefined && item.customPrice !== item.product.sellingPrice) {
+        AuditLogger.log({
+          actionType: 'PRICE_CHANGED',
+          category: 'sales',
+          severity: 'warning',
+          staffUser: currentStaffUser || null,
+          summary: `Custom price override on ${item.product.name} (${invoiceNumber}): ${item.product.sellingPrice.toLocaleString()} -> ${item.customPrice.toLocaleString()}`,
+          details: {
+            invoiceNumber,
+            targetId: item.product.id,
+            targetName: item.product.name,
+            previousValue: item.product.sellingPrice,
+            newValue: item.customPrice,
+          },
+        });
       }
     });
+
+    if (totalDiscount > 0) {
+      AuditLogger.log({
+        actionType: 'SALE_CREATED',
+        category: 'sales',
+        severity: 'info',
+        staffUser: currentStaffUser || null,
+        summary: `Applied discount of ${totalDiscount.toLocaleString()} on Invoice #${invoiceNumber}`,
+        details: {
+          invoiceNumber,
+          amount: totalDiscount,
+          notes:
+            globalDiscountAmount > 0
+              ? `Line discounts: ${itemDiscounts.toLocaleString()} + Order discount: ${globalDiscountAmount.toLocaleString()}`
+              : 'Line-item discount applied',
+        },
+      });
+    }
+
+    if (pointsRedeemed > 0) {
+      AuditLogger.log({
+        actionType: 'SALE_CREATED',
+        category: 'sales',
+        severity: 'info',
+        staffUser: currentStaffUser || null,
+        summary: `Redeemed ${pointsRedeemed.toLocaleString()} loyalty points on Invoice #${invoiceNumber}`,
+        details: {
+          invoiceNumber,
+          customerName: newSale.customerName,
+          amount: pointsRedeemed,
+        },
+      });
+    }
 
     // If Credit Sale (Accounts Receivable), generate and store CreditSaleRecord
     let creditRecord: CreditSaleRecord | undefined;
@@ -1471,7 +1616,7 @@ export const PointOfSale: React.FC<PointOfSaleProps> = ({
       const downPayment = Math.max(0, paymentInfo.paymentDetails?.downPayment || 0);
       const principalCredit = Math.max(0, effectiveGrandTotal - downPayment);
       const creditNumber = StorageService.generateNextCreditNumber();
-      const dueDate = paymentInfo.paymentDetails?.dueDate || new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+      const dueDate = paymentInfo.paymentDetails?.dueDate || toMmtDateString(new Date(Date.now() + 30 * 24 * 60 * 60 * 1000));
 
       creditRecord = {
         id: `credit-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
@@ -1587,6 +1732,20 @@ export const PointOfSale: React.FC<PointOfSaleProps> = ({
 
       if (committedCreditRecord) {
         StorageService.saveCreditSale(committedCreditRecord, false);
+        AuditLogger.log({
+          actionType: 'SALE_CREATED',
+          category: 'sales',
+          severity: 'warning',
+          staffUser: currentStaffUser || null,
+          summary: `Created Credit Sale #${committedCreditRecord.creditNumber} (${committedSale.invoiceNumber}) for ${committedCreditRecord.customerName} — Balance Due: ${committedCreditRecord.remainingBalance.toLocaleString()}`,
+          details: {
+            targetId: committedCreditRecord.id,
+            invoiceNumber: committedSale.invoiceNumber,
+            customerName: committedCreditRecord.customerName,
+            amount: committedCreditRecord.remainingBalance,
+            paymentMethod: 'credit',
+          },
+        });
       }
 
       // Fulfill pre-order in storage if active

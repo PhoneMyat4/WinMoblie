@@ -52,6 +52,7 @@ import {
   TransferStatus,
   FocDistributionRecord
 } from '../types';
+import { toMmtDateString } from './formatters';
 import { 
   initialSettings, 
   initialProducts, 
@@ -1272,7 +1273,7 @@ export const StorageService = {
           reason: priceDelta < 0 ? 'promo_discount' : 'market_adjustment',
           reasonNotes: `Price updated via product catalog editor (${priceDelta >= 0 ? '+' : ''}${priceDelta.toLocaleString()} Ks)`,
           changedBy: changedByStaff || 'Authorized Staff',
-          effectiveDate: new Date().toISOString().split('T')[0],
+          effectiveDate: toMmtDateString(),
         };
         StorageService.recordPriceChange(priceRecord);
       }
@@ -1555,16 +1556,40 @@ export const StorageService = {
   // User Activity & Audit Log History
   getAuditLogs: (): AuditLogEntry[] => {
     const raw = getItem<AuditLogEntry[]>(STORAGE_KEYS.AUDIT_LOGS, []);
-    return (Array.isArray(raw) ? raw : []).filter(l => l && !isMockAuditLog(l));
+    const list = (Array.isArray(raw) ? raw : []).filter(l => l && !isMockAuditLog(l));
+    list.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+    return list;
   },
   saveAuditLogs: (logs: AuditLogEntry[], triggerSync = true) => setItem(STORAGE_KEYS.AUDIT_LOGS, logs, triggerSync),
   addAuditLog: (entry: AuditLogEntry | (Partial<AuditLogEntry> & { actionType: AuditActionType; category: AuditCategory; severity: AuditSeverity; summary: string }), triggerSync = true): AuditLogEntry => {
+    const currentSettings = StorageService.getSettings();
+    const staffUsers = StorageService.getStaffUsers();
+    let resolvedStaffId = entry.staffId || currentSettings?.currentStaffId || 'staff-admin';
+    let resolvedStaffName = entry.staffName || currentSettings?.currentStaffName || 'System Admin';
+    let resolvedStaffRole = entry.staffRole || currentSettings?.currentStaffRole || 'Owner';
+
+    // If caller passed a staff name into staffId without staffName, resolve against staffUsers
+    if (entry.staffId && !entry.staffName) {
+      const matchedById = staffUsers.find(u => u.id === entry.staffId);
+      const matchedByName = !matchedById
+        ? staffUsers.find(u => u.name.toLowerCase() === entry.staffId!.toLowerCase())
+        : undefined;
+      const matched = matchedById || matchedByName;
+      if (matched) {
+        resolvedStaffId = matched.id;
+        resolvedStaffName = matched.name;
+        resolvedStaffRole = matched.role;
+      } else if (entry.staffId !== 'admin' && entry.staffId !== 'staff-admin') {
+        resolvedStaffName = entry.staffId;
+      }
+    }
+
     const fullEntry: AuditLogEntry = {
       id: entry.id || `audit-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
       timestamp: entry.timestamp || new Date().toISOString(),
-      staffId: entry.staffId || 'staff-admin',
-      staffName: entry.staffName || 'System Admin',
-      staffRole: entry.staffRole || 'Owner',
+      staffId: resolvedStaffId,
+      staffName: resolvedStaffName,
+      staffRole: resolvedStaffRole,
       actionType: entry.actionType,
       category: entry.category,
       severity: entry.severity,
@@ -1574,12 +1599,16 @@ export const StorageService = {
       ipAddress: entry.ipAddress,
       expireAt: entry.expireAt || new Date(Date.now() + 180 * 24 * 60 * 60 * 1000).toISOString()
     };
-    const logs = StorageService.getAuditLogs();
+    const logs = StorageService.getAuditLogs().filter(l => l.id !== fullEntry.id);
     logs.unshift(fullEntry);
     if (logs.length > 1500) {
       logs.length = 1500;
     }
     StorageService.saveAuditLogs(logs, false);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('mobileshop_audit_logged', { detail: fullEntry }));
+      window.dispatchEvent(new CustomEvent('mobileshop_data_updated', { detail: { key: 'AUDIT_LOGS' } }));
+    }
     if (triggerSync && activeStorageSyncHandler?.onAuditLogUpsert) {
       activeStorageSyncHandler.onAuditLogUpsert(fullEntry);
     }
@@ -1757,7 +1786,7 @@ export const StorageService = {
       reason,
       reasonNotes: reasonNotes || `Price revised: ${priceDelta >= 0 ? '+' : ''}${priceDelta.toLocaleString()} Ks`,
       changedBy,
-      effectiveDate: new Date().toISOString().split('T')[0],
+      effectiveDate: toMmtDateString(),
     };
 
     StorageService.recordPriceChange(priceRecord);
@@ -2522,10 +2551,17 @@ export const StorageService = {
       const updatedImeiPairs = prod.imeiPairs
         ? prod.imeiPairs.filter(p => !usedImeis.includes(p.imei1) && (!p.imei2 || !usedImei2s.includes(p.imei2)))
         : undefined;
+      const latestRemainingPair =
+        updatedImeiPairs && updatedImeiPairs.length > 0
+          ? [...updatedImeiPairs].reverse().find(p => p.costPrice !== undefined && Number(p.costPrice) >= 0)
+          : undefined;
 
       updatedProducts[prodIndex] = {
         ...prod,
         stock: Math.max(0, prod.stock - totalQtySold),
+        ...(latestRemainingPair?.costPrice !== undefined
+          ? { costPrice: Math.round(Number(latestRemainingPair.costPrice)) }
+          : {}),
         imeiList: updatedImeiList,
         imeiPairs: updatedImeiPairs,
         updatedAt: new Date().toISOString(),
@@ -3281,8 +3317,8 @@ export const StorageService = {
 
       const affectedProducts: Product[] = [];
       purchase.items.forEach(item => {
-        // Retain the supplier unit cost and selling price input at Stage 1
-        item.landedUnitCost = item.unitCost;
+        // Record apportioned landed unit cost on the PO line item while keeping supplier unitCost for product/IMEI costPrice
+        item.landedUnitCost = Math.round((Number(item.unitCost) || 0) + deliveryPerUnit);
 
         // Locate matching product in catalog
         let targetProduct: Product | undefined;
@@ -3320,17 +3356,26 @@ export const StorageService = {
           const oldCost = targetProduct.costPrice || 0;
           const oldSelling = targetProduct.sellingPrice || 0;
 
-          // Restock existing variant with Moving Weighted Average Cost (AVCO) and target retail price
+          // Restock existing variant: Specific Identification (per-IMEI cost) for phones, Moving Weighted Average Cost (AVCO) for bulk accessories
           const previousStock = Math.max(0, Number(targetProduct.stock) || 0);
           const itemQty = Math.max(0, Number(item.quantity) || 0);
           const incomingUnitCost =
             item.isFoc && (item.focType === 'supplier_bonus' || item.focType === 'shop_funded_expensed' || item.unitCost === 0)
               ? 0
               : Math.max(0, Number(item.unitCost) || 0);
+          const isSerializedItem =
+            isPhoneCategory(targetProduct.category) ||
+            (Array.isArray(item.imeiPairs) && item.imeiPairs.length > 0) ||
+            (Array.isArray(targetProduct.imeiPairs) && targetProduct.imeiPairs.length > 0);
 
           targetProduct.stock = previousStock + itemQty;
           if (itemQty > 0) {
-            if (previousStock > 0 && oldCost >= 0) {
+            if (isSerializedItem) {
+              // Serialized phones track exact unit cost on each imeiPair; keep catalog costPrice at the latest received paid unit cost
+              if (incomingUnitCost > 0 || previousStock === 0) {
+                targetProduct.costPrice = Math.round(incomingUnitCost);
+              }
+            } else if (previousStock > 0 && oldCost >= 0) {
               targetProduct.costPrice = Math.round(
                 (previousStock * oldCost + itemQty * incomingUnitCost) / (previousStock + itemQty)
               );
@@ -3401,7 +3446,7 @@ export const StorageService = {
               reason: 'supplier_cost_change',
               reasonNotes: `Price revised from Purchase Invoice #${purchase.purchaseOrderNumber}`,
               changedBy: purchase.receivedBy || purchase.createdBy || 'Authorized Staff',
-              effectiveDate: new Date().toISOString().split('T')[0],
+              effectiveDate: toMmtDateString(),
             });
           }
           affectedProducts.push(targetProduct);
@@ -3815,6 +3860,12 @@ export const StorageService = {
         if (item.imeiPairs && item.imeiPairs.length > 0) {
           const itemImei1Set = new Set(item.imeiPairs.map(p => p.imei1));
           targetProduct.imeiPairs = (targetProduct.imeiPairs || []).filter(p => !itemImei1Set.has(p.imei1));
+          const latestRemainingPair = [...(targetProduct.imeiPairs || [])]
+            .reverse()
+            .find(p => p.costPrice !== undefined && Number(p.costPrice) >= 0);
+          if (latestRemainingPair && latestRemainingPair.costPrice !== undefined) {
+            targetProduct.costPrice = Math.round(Number(latestRemainingPair.costPrice));
+          }
         }
         if (item.imeiList && item.imeiList.length > 0) {
           const itemImeiSet = new Set(item.imeiList);
@@ -4339,7 +4390,7 @@ export const StorageService = {
     const settings = StorageService.getSettings();
     const activeLocId = StorageService.getActiveLocationId();
     const activeLocName = StorageService.getLocations().find(l => l.id === activeLocId)?.name || 'Main Store';
-    const shiftId = drawer.id || `shift-${drawer.date || new Date().toISOString().slice(0, 10)}-${Date.now()}`;
+    const shiftId = drawer.id || `shift-${drawer.date || toMmtDateString()}-${Date.now()}`;
     const closedShift: CashDrawerRecord = {
       ...drawer,
       id: shiftId,
@@ -4575,7 +4626,7 @@ export const StorageService = {
           loyaltyPoints: 10, // Initial welcome bonus
           totalSpent: 0,
           totalVisits: 1,
-          createdAt: new Date().toISOString().split('T')[0],
+          createdAt: toMmtDateString(),
           notes: `Registered via Pre-Order #${order.preOrderNumber} (${order.phoneModel})`,
         };
 
@@ -4591,13 +4642,16 @@ export const StorageService = {
     }
     StorageService.savePreOrders(orders);
 
-    // If deposit was paid in Cash, log cash deposit into Cash Drawer
+    // If deposit was paid in Cash, log cash deposit into Cash Drawer if shift is open
     if (order.depositPaymentMethod === 'cash' && order.depositAmount > 0 && index === -1) {
-      StorageService.recordCashTransaction(
-        'in', 
-        order.depositAmount, 
-        `Pre-Order Deposit #${order.preOrderNumber} - ${order.customerName} (${order.phoneModel})`
-      );
+      const currentDrawer = StorageService.getCashDrawer();
+      if (currentDrawer.status !== 'closed') {
+        StorageService.recordCashTransaction(
+          'in', 
+          order.depositAmount, 
+          `Pre-Order Deposit #${order.preOrderNumber} - ${order.customerName} (${order.phoneModel})`
+        );
+      }
     }
   },
   updatePreOrderStatus: (
@@ -5000,6 +5054,17 @@ export const StorageService = {
       };
     }
 
+    // Validate open Cash Drawer shift BEFORE mutating credit contract when collecting physical cash
+    if (repayment.paymentMethod === 'cash') {
+      const activeDrawer = StorageService.getCashDrawer();
+      if (activeDrawer.status === 'closed') {
+        return {
+          success: false,
+          error: 'Cash drawer shift is closed. Please open a new shift in Cash Drawer Manager or select a digital payment channel (KPay / WavePay / Bank).',
+        };
+      }
+    }
+
     const sanitizedRepayment: CreditRepaymentRecord = {
       ...repayment,
       amount: repayAmt,
@@ -5066,7 +5131,7 @@ export const StorageService = {
     if (sanitizedRepayment.paymentMethod === 'cash') {
       const txId = `tx-cr-${sanitizedRepayment.id}`;
       const drawerBefore = StorageService.getCashDrawer();
-      cashDrawerShiftId = drawerBefore.id || `shift-${drawerBefore.date || new Date().toISOString().slice(0, 10)}`;
+      cashDrawerShiftId = drawerBefore.id || `shift-${drawerBefore.date || toMmtDateString()}`;
       StorageService.recordCashTransaction(
         'in',
         sanitizedRepayment.amount,
@@ -5280,11 +5345,13 @@ export const StorageService = {
     localStorage.setItem(STORAGE_KEYS.PERSONAL_GOALS, JSON.stringify([]));
     localStorage.setItem(STORAGE_KEYS.PERSONAL_DEBTS, JSON.stringify([]));
     localStorage.setItem(STORAGE_KEYS.FACEBOOK_POSTS, JSON.stringify([]));
+    localStorage.setItem('staff_payroll_records', JSON.stringify([]));
+    localStorage.setItem('staff_monthly_kpi_settings', JSON.stringify({}));
 
     // Reset cash drawer to clean closed state
     const cleanDrawer: CashDrawerRecord = {
       id: `shift_${Date.now()}`,
-      date: new Date().toISOString().split('T')[0],
+      date: toMmtDateString(),
       openedAt: new Date().toISOString(),
       closedAt: new Date().toISOString(),
       openedBy: 'Administrator',
@@ -5398,6 +5465,24 @@ export const StorageService = {
       personalGoals: StorageService.getPersonalSavingsGoals(),
       personalDebts: StorageService.getPersonalDebts(),
       auditLogs: StorageService.getAuditLogs(),
+      staffPayrollRecords: (() => {
+        try {
+          const raw = localStorage.getItem('staff_payroll_records');
+          const parsed = raw ? JSON.parse(raw) : [];
+          return Array.isArray(parsed) ? parsed : [];
+        } catch {
+          return [];
+        }
+      })(),
+      staffMonthlyKpiSettings: (() => {
+        try {
+          const raw = localStorage.getItem('staff_monthly_kpi_settings');
+          const parsed = raw ? JSON.parse(raw) : {};
+          return parsed && typeof parsed === 'object' ? parsed : {};
+        } catch {
+          return {};
+        }
+      })(),
       exportedAt: new Date().toISOString(),
     };
     return JSON.stringify(backup, null, 2);
@@ -5425,7 +5510,18 @@ export const StorageService = {
         if (parsed.announcements) StorageService.saveAnnouncements(parsed.announcements);
         if (parsed.chatChannels) StorageService.saveChatChannels(parsed.chatChannels);
         if (parsed.chatMessages) StorageService.saveChatMessages(parsed.chatMessages);
+        if (parsed.personalWallets) StorageService.savePersonalWallets(parsed.personalWallets);
+        if (parsed.personalTransactions) StorageService.savePersonalTransactions(parsed.personalTransactions);
+        if (parsed.personalBudgets) StorageService.savePersonalBudgets(parsed.personalBudgets);
+        if (parsed.personalGoals) StorageService.savePersonalSavingsGoals(parsed.personalGoals);
+        if (parsed.personalDebts) StorageService.savePersonalDebts(parsed.personalDebts);
         if (parsed.auditLogs) StorageService.saveAuditLogs(parsed.auditLogs);
+        if (Array.isArray(parsed.staffPayrollRecords)) {
+          localStorage.setItem('staff_payroll_records', JSON.stringify(parsed.staffPayrollRecords));
+        }
+        if (parsed.staffMonthlyKpiSettings && typeof parsed.staffMonthlyKpiSettings === 'object') {
+          localStorage.setItem('staff_monthly_kpi_settings', JSON.stringify(parsed.staffMonthlyKpiSettings));
+        }
         window.dispatchEvent(new CustomEvent('mobileshop_data_updated', { detail: { key: 'ALL_IMPORTED' } }));
         return true;
       }
@@ -5477,6 +5573,24 @@ export const StorageService = {
       branchInventory: StorageService.getBranchInventoryList(),
       stockTransfers: StorageService.getStockTransfers(),
       focDistributions: StorageService.getFocDistributions(),
+      staffPayrollRecords: (() => {
+        try {
+          const raw = localStorage.getItem('staff_payroll_records');
+          const parsed = raw ? JSON.parse(raw) : [];
+          return Array.isArray(parsed) ? parsed : [];
+        } catch {
+          return [];
+        }
+      })(),
+      staffMonthlyKpiSettings: (() => {
+        try {
+          const raw = localStorage.getItem('staff_monthly_kpi_settings');
+          const parsed = raw ? JSON.parse(raw) : {};
+          return parsed && typeof parsed === 'object' ? parsed : {};
+        } catch {
+          return {};
+        }
+      })(),
       deletedLocationIds: StorageService.getDeletedLocationIds(),
       deletedProductIds: StorageService.getDeletedProductIds(),
       lastUpdated: StorageService.getLastUpdatedTimestamp() || Date.now(),
@@ -5653,6 +5767,12 @@ export const StorageService = {
       }
       if (data.focDistributions && Array.isArray(data.focDistributions)) {
         localStorage.setItem(STORAGE_KEYS.FOC_DISTRIBUTIONS, JSON.stringify(data.focDistributions));
+      }
+      if (Array.isArray(data.staffPayrollRecords) && (data.staffPayrollRecords.length > 0 || isResetAction)) {
+        localStorage.setItem('staff_payroll_records', JSON.stringify(data.staffPayrollRecords));
+      }
+      if (data.staffMonthlyKpiSettings && typeof data.staffMonthlyKpiSettings === 'object' && (Object.keys(data.staffMonthlyKpiSettings).length > 0 || isResetAction)) {
+        localStorage.setItem('staff_monthly_kpi_settings', JSON.stringify(data.staffMonthlyKpiSettings));
       }
       if (data.activeLocationId && typeof data.activeLocationId === 'string') {
         const deletedLocIds = new Set(StorageService.getDeletedLocationIds());
@@ -5943,7 +6063,12 @@ export const StorageService = {
   savePersonalTransaction: (tx: PersonalTransaction) => {
     const transactions = StorageService.getPersonalTransactions();
     const existingIdx = transactions.findIndex(t => t.id === tx.id);
-    const prevTx = existingIdx >= 0 ? transactions[existingIdx] : null;
+    const prevTx = existingIdx >= 0 ? { ...transactions[existingIdx] } : null;
+
+    const nextTx: PersonalTransaction = {
+      ...tx,
+      amount: Math.round(Number(tx.amount) || 0),
+    };
 
     const wallets = StorageService.getPersonalWallets();
 
@@ -5978,72 +6103,130 @@ export const StorageService = {
     if (prevTx) {
       applyImpact(prevTx, true);
     }
-    applyImpact(tx, false);
+    applyImpact(nextTx, false);
 
-    let updatedTxList: PersonalTransaction[];
-    if (existingIdx >= 0) {
-      updatedTxList = transactions.map(t => t.id === tx.id ? tx : t);
-    } else {
-      updatedTxList = [tx, ...transactions];
+    // Business synchronization hook (run before saving transactions so linkedShopExpenseId & linkedCashDrawerRecord persist)
+    const prevWasSyncedDrawing = Boolean(prevTx?.syncWithBusiness && prevTx.type === 'drawing_from_business' && prevTx.linkedShopExpenseId);
+    const nextIsSyncedDrawing = Boolean(nextTx.syncWithBusiness && nextTx.type === 'drawing_from_business');
+
+    if (prevWasSyncedDrawing && !nextIsSyncedDrawing && prevTx?.linkedShopExpenseId) {
+      StorageService.deleteExpense(prevTx.linkedShopExpenseId);
+      nextTx.linkedShopExpenseId = undefined;
     }
 
-    StorageService.savePersonalWallets(wallets);
-    StorageService.savePersonalTransactions(updatedTxList);
+    const prevWasSyncedCashInjection = Boolean(
+      prevTx?.syncWithBusiness &&
+      prevTx.type === 'injection_to_business' &&
+      (prevTx.businessFundingSource || 'cash_drawer') === 'cash_drawer'
+    );
+    const nextFundingSource = nextTx.businessFundingSource || 'cash_drawer';
+    const nextIsSyncedCashInjection = Boolean(
+      nextTx.syncWithBusiness &&
+      nextTx.type === 'injection_to_business' &&
+      nextFundingSource === 'cash_drawer'
+    );
 
-    // Business synchronization hook
-    if (tx.syncWithBusiness) {
-      const fundingSource = tx.businessFundingSource || 'cash_drawer';
-      const channel = tx.digitalChannel || 'kpay';
+    if (prevWasSyncedCashInjection && !nextIsSyncedCashInjection && prevTx) {
+      const prevAmt = Math.round(Number(prevTx.amount) || 0);
+      const drawer = StorageService.getCashDrawer();
+      const recordedInDrawer =
+        drawer.status !== 'closed' &&
+        (Boolean(prevTx.linkedCashDrawerRecord) ||
+          Boolean(drawer.transactions?.some(t => t.id.startsWith(`tx-inj-${prevTx.id}`))) ||
+          (prevTx.date || '').slice(0, 10) === drawer.date);
+      if (prevAmt > 0 && recordedInDrawer) {
+        StorageService.recordCashTransaction(
+          'out',
+          prevAmt,
+          `[Owner Capital Injection Reversed] ${prevTx.title}`,
+          true,
+          `tx-inj-rev-${prevTx.id}-${Date.now()}`,
+          'manual'
+        );
+      }
+      nextTx.linkedCashDrawerRecord = false;
+    }
 
-      if (tx.type === 'drawing_from_business') {
+    if (nextTx.syncWithBusiness) {
+      const fundingSource = nextFundingSource;
+      const channel = nextTx.digitalChannel || 'kpay';
+
+      if (nextTx.type === 'drawing_from_business') {
+        const expenseId = prevTx?.linkedShopExpenseId || nextTx.linkedShopExpenseId || `exp-draw-${nextTx.id}`;
+        const existingExp = StorageService.getExpenses().find(e => e.id === expenseId);
+        const voucherNumber = existingExp?.voucherNumber || `DRAW-${Date.now().toString().slice(-6)}`;
+
         if (fundingSource === 'cash_drawer') {
           const drawingExpense: ExpenseRecord = {
-            id: tx.linkedShopExpenseId || `exp-draw-${Date.now()}`,
-            voucherNumber: `DRAW-${Date.now().toString().slice(-6)}`,
-            title: `[Owner Drawing] ${tx.title} (Cash Drawer)`,
+            id: expenseId,
+            voucherNumber,
+            title: `[Owner Drawing] ${nextTx.title} (Cash Drawer)`,
             category: 'other_general',
-            amount: tx.amount,
-            date: tx.date,
+            amount: nextTx.amount,
+            date: nextTx.date,
             paymentMethod: 'cash',
             fundingSource: 'cash_drawer',
-            notes: `Personal Drawing withdrawn from physical cash drawer by owner: ${tx.notes || ''}`,
+            notes: `Personal Drawing withdrawn from physical cash drawer by owner: ${nextTx.notes || ''}`,
             recordedBy: 'Owner',
             deductFromCashDrawer: true,
           };
-          tx.linkedShopExpenseId = drawingExpense.id;
+          nextTx.linkedShopExpenseId = drawingExpense.id;
           StorageService.saveExpense(drawingExpense);
         } else {
           const drawingExpense: ExpenseRecord = {
-            id: tx.linkedShopExpenseId || `exp-draw-${Date.now()}`,
-            voucherNumber: `DRAW-${Date.now().toString().slice(-6)}`,
-            title: `[Owner Drawing] ${tx.title} (Digital Pool [${channel.toUpperCase()}])`,
+            id: expenseId,
+            voucherNumber,
+            title: `[Owner Drawing] ${nextTx.title} (Digital Pool [${channel.toUpperCase()}])`,
             category: 'other_general',
-            amount: tx.amount,
-            date: tx.date,
+            amount: nextTx.amount,
+            date: nextTx.date,
             paymentMethod: channel as any,
             fundingSource: 'revenue_cash',
-            notes: `Personal Drawing withdrawn from Digital Cash Pool [${channel.toUpperCase()}] by owner: ${tx.notes || ''}`,
+            notes: `Personal Drawing withdrawn from Digital Cash Pool [${channel.toUpperCase()}] by owner: ${nextTx.notes || ''}`,
             recordedBy: 'Owner',
             deductFromCashDrawer: false,
           };
-          tx.linkedShopExpenseId = drawingExpense.id;
+          nextTx.linkedShopExpenseId = drawingExpense.id;
           StorageService.saveExpense(drawingExpense);
         }
-      } else if (tx.type === 'injection_to_business') {
+      } else if (nextTx.type === 'injection_to_business') {
         if (fundingSource === 'cash_drawer') {
-          StorageService.recordCashTransaction('in', tx.amount, `[Owner Capital Injection] ${tx.title} (Cash Drawer)`);
+          if (prevWasSyncedCashInjection && prevTx) {
+            const delta = nextTx.amount - Math.round(Number(prevTx.amount) || 0);
+            if (delta !== 0) {
+              StorageService.recordCashTransaction(
+                delta > 0 ? 'in' : 'out',
+                Math.abs(delta),
+                `[Owner Capital Injection - Edited Delta] ${nextTx.title} (Cash Drawer)`,
+                true,
+                `tx-inj-edit-${nextTx.id}-${Date.now()}`,
+                'manual'
+              );
+            }
+          } else {
+            StorageService.recordCashTransaction(
+              'in',
+              nextTx.amount,
+              `[Owner Capital Injection] ${nextTx.title} (Cash Drawer)`,
+              true,
+              `tx-inj-${nextTx.id}-${Date.now()}`,
+              'manual'
+            );
+          }
+          nextTx.linkedCashDrawerRecord = true;
         } else {
+          nextTx.linkedCashDrawerRecord = false;
           // Capital injection directly into Digital Cash Pool (Bank/e-Wallet)
           StorageService.addAuditLog({
             actionType: 'SETTINGS_UPDATED',
             category: 'settings',
             severity: 'info',
-            summary: `Owner deposited ${tx.amount.toLocaleString()} Ks capital injection into Digital Cash Pool [${channel.toUpperCase()}]`,
+            summary: `Owner deposited ${nextTx.amount.toLocaleString()} Ks capital injection into Digital Cash Pool [${channel.toUpperCase()}]`,
             details: {
-              targetId: tx.id,
-              amount: tx.amount,
+              targetId: nextTx.id,
+              amount: nextTx.amount,
               paymentMethod: channel,
-              notes: tx.notes,
+              notes: nextTx.notes,
               metadata: {
                 flowType: 'injection_to_business',
                 fundingSource: 'digital_cash_pool',
@@ -6055,6 +6238,16 @@ export const StorageService = {
         }
       }
     }
+
+    let updatedTxList: PersonalTransaction[];
+    if (existingIdx >= 0) {
+      updatedTxList = transactions.map(t => t.id === nextTx.id ? nextTx : t);
+    } else {
+      updatedTxList = [nextTx, ...transactions];
+    }
+
+    StorageService.savePersonalWallets(wallets);
+    StorageService.savePersonalTransactions(updatedTxList);
   },
   deletePersonalTransaction: (id: string) => {
     const transactions = StorageService.getPersonalTransactions();
@@ -6077,6 +6270,30 @@ export const StorageService = {
 
       if (target.linkedShopExpenseId) {
         StorageService.deleteExpense(target.linkedShopExpenseId);
+      }
+
+      if (
+        target.syncWithBusiness &&
+        target.type === 'injection_to_business' &&
+        (target.businessFundingSource || 'cash_drawer') === 'cash_drawer' &&
+        target.amount > 0
+      ) {
+        const drawer = StorageService.getCashDrawer();
+        const recordedInDrawer =
+          drawer.status !== 'closed' &&
+          (Boolean(target.linkedCashDrawerRecord) ||
+            Boolean(drawer.transactions?.some(t => t.id.startsWith(`tx-inj-${target.id}`))) ||
+            (target.date || '').slice(0, 10) === drawer.date);
+        if (recordedInDrawer) {
+          StorageService.recordCashTransaction(
+            'out',
+            target.amount,
+            `[Owner Capital Injection Reversal] Deleted: ${target.title}`,
+            true,
+            `tx-inj-del-${target.id}-${Date.now()}`,
+            'manual'
+          );
+        }
       }
     }
     StorageService.savePersonalTransactions(transactions.filter(t => t.id !== id));

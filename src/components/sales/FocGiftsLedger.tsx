@@ -18,8 +18,9 @@ import {
   Smartphone
 } from 'lucide-react';
 import { Sale, ShopSettings, FocDistributionRecord, StoreLocation } from '../../types';
-import { formatCurrency, formatDateTime } from '../../utils/formatters';
+import { formatCurrency, formatDateTime, toMmtDateString } from '../../utils/formatters';
 import { StorageService } from '../../utils/storage';
+import { isRevenueBearingSale, getSaleItemActiveQuantity } from '../../utils/reportUtils';
 
 export interface UnifiedGiftRecord {
   id: string;
@@ -72,12 +73,13 @@ export const FocGiftsLedger: React.FC<FocGiftsLedgerProps> = ({
   const unifiedGifts: UnifiedGiftRecord[] = useMemo(() => {
     const list: UnifiedGiftRecord[] = [];
 
-    // 1. From completed sales invoices
+    // 1. From completed and partially refunded sales invoices (excluding returned FOC items)
     sales
-      .filter(s => s.status === 'completed')
+      .filter(isRevenueBearingSale)
       .forEach(sale => {
         sale.items.forEach((item, idx) => {
-          if (item.isFoc) {
+          const activeQty = getSaleItemActiveQuantity(item);
+          if (item.isFoc && activeQty > 0) {
             const retailVal = item.originalPrice ?? (item.unitPrice || 0);
             const cost = item.costPrice || 0;
             list.push({
@@ -89,11 +91,11 @@ export const FocGiftsLedger: React.FC<FocGiftsLedgerProps> = ({
               productName: item.name,
               brand: item.brand,
               category: item.category,
-              quantity: item.quantity,
+              quantity: activeQty,
               unitCost: cost,
               retailPrice: retailVal,
-              totalCost: cost * item.quantity,
-              totalRetailValue: retailVal * item.quantity,
+              totalCost: cost * activeQty,
+              totalRetailValue: retailVal * activeQty,
               reason: item.focReason || 'Customer Promotional Gift',
               recipientName: sale.customerName || 'Walk-in Customer',
               recipientPhone: sale.customerPhone,
@@ -139,10 +141,10 @@ export const FocGiftsLedger: React.FC<FocGiftsLedgerProps> = ({
     return list.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
   }, [sales, standaloneRecords]);
 
-  // Date filtering helper
+  // Date filtering helper (in Myanmar Standard Time)
   const now = new Date();
-  const todayStr = now.toISOString().split('T')[0];
-  const yesterdayStr = new Date(Date.now() - 86400000).toISOString().split('T')[0];
+  const todayStr = toMmtDateString(now);
+  const yesterdayStr = toMmtDateString(new Date(Date.now() - 86400000));
 
   const filteredGifts = useMemo(() => {
     return unifiedGifts.filter(gift => {
@@ -162,16 +164,16 @@ export const FocGiftsLedger: React.FC<FocGiftsLedgerProps> = ({
 
       // Date Filter
       let matchesDate = true;
+      const giftDateMmt = toMmtDateString(gift.date);
       if (dateFilter === 'today') {
-        matchesDate = gift.date.startsWith(todayStr);
+        matchesDate = giftDateMmt === todayStr;
       } else if (dateFilter === 'yesterday') {
-        matchesDate = gift.date.startsWith(yesterdayStr);
+        matchesDate = giftDateMmt === yesterdayStr;
       } else if (dateFilter === 'week') {
         const giftTime = new Date(gift.date).getTime();
         matchesDate = (now.getTime() - giftTime) <= 7 * 86400000;
       } else if (dateFilter === 'month') {
-        const gDate = new Date(gift.date);
-        matchesDate = gDate.getMonth() === now.getMonth() && gDate.getFullYear() === now.getFullYear();
+        matchesDate = giftDateMmt.slice(0, 7) === todayStr.slice(0, 7);
       }
 
       return matchesSearch && matchesSource && matchesDate;
@@ -234,7 +236,7 @@ export const FocGiftsLedger: React.FC<FocGiftsLedgerProps> = ({
     const encodedUri = encodeURI(csvContent);
     const link = document.createElement('a');
     link.setAttribute('href', encodedUri);
-    link.setAttribute('download', `foc_gifts_ledger_${new Date().toISOString().split('T')[0]}.csv`);
+    link.setAttribute('download', `foc_gifts_ledger_${toMmtDateString()}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);

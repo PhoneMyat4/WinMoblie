@@ -132,11 +132,14 @@ export const BulkProductImportModal: React.FC<BulkProductImportModalProps> = ({
     }
   };
 
+  const [importError, setImportError] = useState<string | null>(null);
+
   // Execute Bulk Import
   const handleExecuteImport = () => {
+    setImportError(null);
     const validProducts = rows.filter(r => r.isValid).map(r => r.product);
     if (validProducts.length === 0) {
-      alert('No valid product rows available to import. Please check your data format.');
+      setImportError('No valid product rows available to import. Please check your data format.');
       return;
     }
 
@@ -155,7 +158,7 @@ export const BulkProductImportModal: React.FC<BulkProductImportModalProps> = ({
     } catch (err) {
       console.error('Error during bulk import:', err);
       setIsProcessing(false);
-      alert('An error occurred while importing products. Please try again.');
+      setImportError('An error occurred while importing products. Please try again.');
     }
   };
 
@@ -194,6 +197,13 @@ export const BulkProductImportModal: React.FC<BulkProductImportModalProps> = ({
             <X className="w-5 h-5" />
           </button>
         </div>
+
+        {importError && (
+          <div className="px-5 py-2.5 bg-rose-50 border-b border-rose-200 text-xs font-semibold text-rose-800 flex items-center justify-between gap-2 shrink-0">
+            <span>{importError}</span>
+            <button type="button" onClick={() => setImportError(null)} className="text-rose-700 hover:text-rose-900 font-bold">✕</button>
+          </div>
+        )}
 
         {/* Tab Navigation */}
         <div className="flex items-center justify-between px-5 py-2.5 bg-slate-50 border-b border-slate-200 text-xs shrink-0 flex-wrap gap-2">

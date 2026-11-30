@@ -119,18 +119,34 @@ export class AuditLogger {
    */
   private static getActiveStaffUser(): StaffUser | null {
     try {
-      // 1. Try session storage for current logged in user
+      const staffUsers = StorageService.getStaffUsers();
+      // 1. Check currentStaffId stored in active settings
+      const settings = StorageService.getSettings();
+      if (settings?.currentStaffId) {
+        const matched = staffUsers.find(u => u.id === settings.currentStaffId);
+        if (matched) return matched;
+        if (settings.currentStaffName) {
+          return {
+            id: settings.currentStaffId,
+            username: settings.currentStaffName.toLowerCase().replace(/\s+/g, ''),
+            name: settings.currentStaffName,
+            role: settings.currentStaffRole || 'Cashier',
+            phone: '',
+            pin: '',
+            active: true,
+          };
+        }
+      }
+      // 2. Try session storage for current logged in user
       if (typeof sessionStorage !== 'undefined') {
         const sessionUserId = sessionStorage.getItem('mobileshop_active_user_id');
         if (sessionUserId) {
-          const staffUsers = StorageService.getStaffUsers();
           const user = staffUsers.find(u => u.id === sessionUserId);
           if (user) return user;
         }
       }
-      // 2. Default to first active user or Owner
-      const allUsers = StorageService.getStaffUsers();
-      return allUsers.find(u => u.active && u.role === 'Owner') || allUsers[0] || null;
+      // 3. Default to first active user or Owner
+      return staffUsers.find(u => u.active && u.role === 'Owner') || staffUsers[0] || null;
     } catch {
       return null;
     }
@@ -160,12 +176,12 @@ export class AuditLogger {
   }
 
   public static logSale(
-    sale: { id: string; invoiceNumber?: string; totalAmount?: number; total?: number; paymentMethod?: string; customerName?: string; items?: unknown[] },
+    sale: { id: string; invoiceNumber?: string; grandTotal?: number; totalAmount?: number; total?: number; paymentMethod?: string; customerName?: string; items?: unknown[] },
     cashier: StaffUser | null,
     isRefund = false,
     reason?: string
   ) {
-    const calculatedAmount = sale.totalAmount ?? sale.total ?? 0;
+    const calculatedAmount = sale.grandTotal ?? sale.totalAmount ?? sale.total ?? 0;
     return this.log({
       actionType: isRefund ? 'SALE_REFUNDED' : 'SALE_CREATED',
       category: 'sales',
@@ -210,13 +226,23 @@ export class AuditLogger {
   }
 
   public static logInventory(
-    actionType: 'PRODUCT_CREATED' | 'PRODUCT_UPDATED' | 'PRODUCT_DELETED' | 'STOCK_ADJUSTED' | 'PRICE_CHANGED' | 'BULK_IMPORT',
+    actionType:
+      | 'PRODUCT_CREATED'
+      | 'PRODUCT_UPDATED'
+      | 'PRODUCT_DELETED'
+      | 'STOCK_ADJUSTED'
+      | 'PRICE_CHANGED'
+      | 'BULK_IMPORT'
+      | 'STOCK_AUDIT_SAVED'
+      | 'STOCK_AUDIT_RECONCILED'
+      | 'STOCK_AUDIT_DELETED',
     summary: string,
     staffUser: StaffUser | null,
     details?: AuditLogDetails
   ) {
     const severity: AuditSeverity = 
-      actionType === 'PRODUCT_DELETED' ? 'danger' :
+      actionType === 'PRODUCT_DELETED' || actionType === 'STOCK_AUDIT_DELETED' ? 'danger' :
+      actionType === 'PRODUCT_CREATED' || actionType === 'STOCK_AUDIT_RECONCILED' ? 'success' :
       actionType === 'STOCK_ADJUSTED' || actionType === 'PRICE_CHANGED' ? 'warning' : 'info';
 
     return this.log({

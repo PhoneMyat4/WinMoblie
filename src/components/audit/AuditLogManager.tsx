@@ -102,6 +102,48 @@ export const AuditLogManager: React.FC<AuditLogManagerProps> = ({
   const [showAutoPurgeModal, setShowAutoPurgeModal] = useState<boolean>(false);
   const [showTtlInfoModal, setShowTtlInfoModal] = useState<boolean>(false);
   const [purgeFeedback, setPurgeFeedback] = useState<string | null>(null);
+  const [errorFeedback, setErrorFeedback] = useState<string | null>(null);
+  const [visibleCount, setVisibleCount] = useState<number>(100);
+
+  // Format any Date or ISO timestamp into YYYY-MM-DD in Myanmar Standard Time (MMT, Asia/Yangon)
+  const toMmtDateString = (input: Date | string): string => {
+    try {
+      const d = typeof input === 'string' ? new Date(input) : input;
+      if (isNaN(d.getTime())) return typeof input === 'string' ? input.split('T')[0] : '';
+      return new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Yangon',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).format(d);
+    } catch {
+      return typeof input === 'string' ? input.split('T')[0] : '';
+    }
+  };
+
+  // Combine configured staffUsers with any historical/system staff operators present in logs
+  const staffFilterOptions = useMemo(() => {
+    const map = new Map<string, { id: string; name: string; role: string }>();
+    staffUsers.forEach(u => {
+      map.set(u.id, { id: u.id, name: u.name, role: u.role });
+    });
+    logs.forEach(l => {
+      if (l.staffId && !map.has(l.staffId)) {
+        // Also check if another entry already matches by exact name
+        const existingByName = Array.from(map.values()).find(
+          u => u.name.toLowerCase() === (l.staffName || '').toLowerCase()
+        );
+        if (!existingByName) {
+          map.set(l.staffId, {
+            id: l.staffId,
+            name: l.staffName || l.staffId,
+            role: l.staffRole || 'Staff',
+          });
+        }
+      }
+    });
+    return Array.from(map.values());
+  }, [staffUsers, logs]);
 
   // Permissions check
   const userPerms = rolePermissions?.[currentStaffUser.role];
@@ -169,19 +211,24 @@ export const AuditLogManager: React.FC<AuditLogManagerProps> = ({
   // Filter logic
   const filteredLogs = useMemo(() => {
     const now = new Date();
-    const todayStr = now.toISOString().split('T')[0];
+    const todayStr = toMmtDateString(now);
 
-    const yesterday = new Date(now);
-    yesterday.setDate(now.getDate() - 1);
-    const yesterdayStr = yesterday.toISOString().split('T')[0];
+    const yesterday = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+    const yesterdayStr = toMmtDateString(yesterday);
 
     const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
     const thirtyDaysAgo = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
 
+    const selectedStaffOption = staffFilterOptions.find(u => u.id === selectedStaffId);
+
     return logs.filter(log => {
-      // Staff filter
-      if (selectedStaffId !== 'all' && log.staffId !== selectedStaffId) {
-        return false;
+      // Staff filter (match by staffId or resolved staffName)
+      if (selectedStaffId !== 'all') {
+        const matchesId = log.staffId === selectedStaffId;
+        const matchesName = selectedStaffOption && log.staffName.toLowerCase() === selectedStaffOption.name.toLowerCase();
+        if (!matchesId && !matchesName) {
+          return false;
+        }
       }
 
       // Category filter
@@ -194,9 +241,9 @@ export const AuditLogManager: React.FC<AuditLogManagerProps> = ({
         return false;
       }
 
-      // Date Range filter
+      // Date Range filter (evaluated in Myanmar Standard Time - MMT)
       const logDate = new Date(log.timestamp);
-      const logDateStr = log.timestamp.split('T')[0];
+      const logDateStr = toMmtDateString(log.timestamp);
 
       if (dateRangeOption === 'today') {
         if (logDateStr !== todayStr) return false;
@@ -220,10 +267,12 @@ export const AuditLogManager: React.FC<AuditLogManagerProps> = ({
         const invoiceMatch = log.details?.invoiceNumber?.toLowerCase().includes(query);
         const targetMatch = log.details?.targetName?.toLowerCase().includes(query);
         const customerMatch = log.details?.customerName?.toLowerCase().includes(query);
+        const supplierMatch = log.details?.supplierName?.toLowerCase().includes(query);
         const reasonMatch = log.details?.reason?.toLowerCase().includes(query);
+        const notesMatch = log.details?.notes?.toLowerCase().includes(query);
         const deviceMatch = log.clientDevice?.toLowerCase().includes(query);
 
-        if (!staffMatch && !actionMatch && !summaryMatch && !invoiceMatch && !targetMatch && !customerMatch && !reasonMatch && !deviceMatch) {
+        if (!staffMatch && !actionMatch && !summaryMatch && !invoiceMatch && !targetMatch && !customerMatch && !supplierMatch && !reasonMatch && !notesMatch && !deviceMatch) {
           return false;
         }
       }
@@ -258,15 +307,19 @@ export const AuditLogManager: React.FC<AuditLogManagerProps> = ({
     customEndDate, 
     searchQuery,
     sortField,
-    sortDirection
+    sortDirection,
+    staffFilterOptions
   ]);
+
+  const displayedLogs = useMemo(() => {
+    return filteredLogs.slice(0, visibleCount);
+  }, [filteredLogs, visibleCount]);
 
   // Key KPI metrics calculations
   const stats = useMemo(() => {
     const totalEntries = logs.length;
-    const now = new Date();
-    const todayStr = now.toISOString().split('T')[0];
-    const todayEntries = logs.filter(l => l.timestamp.split('T')[0] === todayStr).length;
+    const todayStr = toMmtDateString(new Date());
+    const todayEntries = logs.filter(l => toMmtDateString(l.timestamp) === todayStr).length;
 
     const warningCount = logs.filter(l => l.severity === 'warning').length;
     const dangerCount = logs.filter(l => l.severity === 'danger').length;
@@ -310,6 +363,8 @@ export const AuditLogManager: React.FC<AuditLogManagerProps> = ({
         return { label: 'Staff & Security', color: 'bg-rose-50 text-rose-700 border-rose-200' };
       case 'settings':
         return { label: 'Shop Settings', color: 'bg-slate-100 text-slate-700 border-slate-300' };
+      case 'system':
+        return { label: 'System & Maintenance', color: 'bg-violet-50 text-violet-700 border-violet-200' };
       default:
         return { label: category, color: 'bg-gray-50 text-gray-700 border-gray-200' };
     }
@@ -373,7 +428,7 @@ export const AuditLogManager: React.FC<AuditLogManagerProps> = ({
       const encodedUri = encodeURI(csvContent);
       const link = document.createElement('a');
       link.setAttribute('href', encodedUri);
-      link.setAttribute('download', `Audit_Log_Report_${new Date().toISOString().split('T')[0]}.csv`);
+      link.setAttribute('download', `Audit_Log_Report_${toMmtDateString(new Date())}.csv`);
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
@@ -434,7 +489,8 @@ export const AuditLogManager: React.FC<AuditLogManagerProps> = ({
       setShowAutoPurgeModal(false);
       setTimeout(() => setPurgeFeedback(null), 6000);
     } catch (err: any) {
-      alert(`Purge Error: ${err.message}`);
+      setErrorFeedback(`Purge Error: ${err?.message || 'Unable to purge archived logs.'}`);
+      setTimeout(() => setErrorFeedback(null), 6000);
     }
   };
 
@@ -475,7 +531,8 @@ export const AuditLogManager: React.FC<AuditLogManagerProps> = ({
       onViewInvoice(foundSale);
       setSelectedLogForDetails(null);
     } else {
-      alert(`Invoice ${invoiceNumber || targetId} not found in active records.`);
+      setErrorFeedback(`Invoice ${invoiceNumber || targetId} was not found in active sales records (it may have been deleted or archived).`);
+      setTimeout(() => setErrorFeedback(null), 6000);
     }
   };
 
@@ -654,6 +711,18 @@ export const AuditLogManager: React.FC<AuditLogManagerProps> = ({
         </div>
       )}
 
+      {errorFeedback && (
+        <div className="p-4 rounded-2xl bg-rose-50 border border-rose-200 text-sm font-semibold text-rose-800 flex items-center justify-between gap-3 animate-fadeIn">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0" />
+            <span>{errorFeedback}</span>
+          </div>
+          <button onClick={() => setErrorFeedback(null)} className="text-rose-700 hover:text-rose-900 text-xs underline">
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* Metric Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {/* Total Logs */}
@@ -779,11 +848,11 @@ export const AuditLogManager: React.FC<AuditLogManagerProps> = ({
             <label className="block text-xs font-semibold text-slate-500 mb-1">Staff Member</label>
             <select
               value={selectedStaffId}
-              onChange={(e) => setSelectedStaffId(e.target.value)}
+              onChange={(e) => { setSelectedStaffId(e.target.value); setVisibleCount(100); }}
               className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium text-slate-700 focus:outline-hidden focus:ring-2 focus:ring-slate-900"
             >
-              <option value="all">All Staff Members ({staffUsers.length})</option>
-              {staffUsers.map(user => (
+              <option value="all">All Staff Members ({staffFilterOptions.length})</option>
+              {staffFilterOptions.map(user => (
                 <option key={user.id} value={user.id}>
                   {user.name} ({user.role})
                 </option>
@@ -796,18 +865,19 @@ export const AuditLogManager: React.FC<AuditLogManagerProps> = ({
             <label className="block text-xs font-semibold text-slate-500 mb-1">Activity Category</label>
             <select
               value={selectedCategory}
-              onChange={(e) => setSelectedCategory(e.target.value)}
+              onChange={(e) => { setSelectedCategory(e.target.value); setVisibleCount(100); }}
               className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium text-slate-700 focus:outline-hidden focus:ring-2 focus:ring-slate-900"
             >
               <option value="all">All Categories</option>
-              <option value="sales">Sales & POS Checkout</option>
-              <option value="inventory">Inventory & Stock Pricing</option>
-              <option value="cash_drawer">Cash Register & Shift Float</option>
-              <option value="purchases">Purchases & Supplier Restock</option>
+              <option value="sales">Sales &amp; POS Checkout</option>
+              <option value="inventory">Inventory &amp; Stock Pricing</option>
+              <option value="cash_drawer">Cash Register &amp; Shift Float</option>
+              <option value="purchases">Purchases &amp; Supplier Restock</option>
               <option value="expenses">Shop Expenses</option>
-              <option value="auth">Staff Login & Terminal Locks</option>
-              <option value="staff_roles">Security & User Permissions</option>
-              <option value="settings">Shop Profile & Settings</option>
+              <option value="auth">Staff Login &amp; Terminal Locks</option>
+              <option value="staff_roles">Security &amp; User Permissions</option>
+              <option value="settings">Shop Profile &amp; Settings</option>
+              <option value="system">System &amp; Maintenance</option>
             </select>
           </div>
 
@@ -876,7 +946,7 @@ export const AuditLogManager: React.FC<AuditLogManagerProps> = ({
             <span className="text-slate-400 font-medium">Active Filters:</span>
             {selectedStaffId !== 'all' && (
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-200">
-                Staff: {staffUsers.find(u => u.id === selectedStaffId)?.name || selectedStaffId}
+                Staff: {staffFilterOptions.find(u => u.id === selectedStaffId)?.name || selectedStaffId}
                 <button onClick={() => setSelectedStaffId('all')} className="hover:text-slate-900 font-bold ml-1">×</button>
               </span>
             )}
@@ -954,7 +1024,7 @@ export const AuditLogManager: React.FC<AuditLogManagerProps> = ({
       ) : viewMode === 'timeline' ? (
         /* Timeline Feed View */
         <div className="relative border-l-2 border-slate-200/80 ml-4 sm:ml-6 pl-5 sm:pl-7 space-y-4">
-          {filteredLogs.map((log) => {
+          {displayedLogs.map((log) => {
             const cat = getCategoryBadge(log.category);
             const sev = getSeverityBadge(log.severity);
             const SevIcon = sev.icon;
@@ -1027,6 +1097,22 @@ export const AuditLogManager: React.FC<AuditLogManagerProps> = ({
                       {log.details.customerName && (
                         <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-50 text-slate-700 border border-slate-200">
                           Customer: {log.details.customerName}
+                        </span>
+                      )}
+
+                      {log.details.supplierName && (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-800 border border-indigo-200/70">
+                          Supplier: {log.details.supplierName}
+                        </span>
+                      )}
+
+                      {log.details.quantityChange !== undefined && log.details.quantityChange !== 0 && (
+                        <span className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-semibold border ${
+                          log.details.quantityChange > 0
+                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200/70'
+                            : 'bg-rose-50 text-rose-800 border-rose-200/70'
+                        }`}>
+                          Qty Delta: {log.details.quantityChange > 0 ? `+${log.details.quantityChange}` : log.details.quantityChange}
                         </span>
                       )}
 
@@ -1138,7 +1224,7 @@ export const AuditLogManager: React.FC<AuditLogManagerProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {filteredLogs.map(log => {
+                {displayedLogs.map(log => {
                   const cat = getCategoryBadge(log.category);
                   const sev = getSeverityBadge(log.severity);
                   const SevIcon = sev.icon;
@@ -1198,6 +1284,18 @@ export const AuditLogManager: React.FC<AuditLogManagerProps> = ({
               </tbody>
             </table>
           </div>
+        </div>
+      )}
+
+      {/* Load More Pagination Control */}
+      {filteredLogs.length > visibleCount && (
+        <div className="flex flex-col items-center justify-center pt-2 gap-2">
+          <button
+            onClick={() => setVisibleCount(c => c + 100)}
+            className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-xl shadow-xs transition-all active:scale-95"
+          >
+            <span>Load More Activity Logs ({filteredLogs.length - visibleCount} remaining)</span>
+          </button>
         </div>
       )}
 
@@ -1292,6 +1390,36 @@ export const AuditLogManager: React.FC<AuditLogManagerProps> = ({
                       <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex justify-between items-center">
                         <span className="text-slate-600 font-medium">Customer:</span>
                         <span className="font-bold text-slate-900">{selectedLogForDetails.details.customerName}</span>
+                      </div>
+                    )}
+                    {selectedLogForDetails.details.supplierName && (
+                      <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex justify-between items-center">
+                        <span className="text-slate-600 font-medium">Supplier:</span>
+                        <span className="font-bold text-slate-900">{selectedLogForDetails.details.supplierName}</span>
+                      </div>
+                    )}
+                    {selectedLogForDetails.details.quantityChange !== undefined && (
+                      <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex justify-between items-center">
+                        <span className="text-slate-600 font-medium">Quantity Change:</span>
+                        <span className="font-bold text-slate-900">
+                          {selectedLogForDetails.details.quantityChange > 0
+                            ? `+${selectedLogForDetails.details.quantityChange}`
+                            : selectedLogForDetails.details.quantityChange}
+                        </span>
+                      </div>
+                    )}
+                    {selectedLogForDetails.details.previousValue !== undefined && selectedLogForDetails.details.newValue !== undefined && (
+                      <div className="p-2.5 rounded-xl bg-amber-50/70 border border-amber-200 flex justify-between items-center col-span-1 sm:col-span-2">
+                        <span className="text-amber-800 font-medium">State Change:</span>
+                        <span className="font-bold text-amber-950 font-mono">
+                          {typeof selectedLogForDetails.details.previousValue === 'object'
+                            ? JSON.stringify(selectedLogForDetails.details.previousValue)
+                            : String(selectedLogForDetails.details.previousValue)}{' '}
+                          →{' '}
+                          {typeof selectedLogForDetails.details.newValue === 'object'
+                            ? JSON.stringify(selectedLogForDetails.details.newValue)
+                            : String(selectedLogForDetails.details.newValue)}
+                        </span>
                       </div>
                     )}
                     {selectedLogForDetails.details.targetName && (

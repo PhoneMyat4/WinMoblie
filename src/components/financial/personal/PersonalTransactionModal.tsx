@@ -22,7 +22,7 @@ import {
   ShopSettings 
 } from '../../../types';
 import { PERSONAL_CATEGORIES } from '../../../data/initialPersonalFinance';
-import { formatCurrency, getPaymentMethodInfo } from '../../../utils/formatters';
+import { formatCurrency, getPaymentMethodInfo, toMmtDateString } from '../../../utils/formatters';
 import { StorageService } from '../../../utils/storage';
 import { calculateRunningCapital } from '../../../utils/capitalUtils';
 
@@ -67,12 +67,16 @@ export const PersonalTransactionModal: React.FC<PersonalTransactionModalProps> =
   const [date, setDate] = useState<string>(
     editingTransaction 
       ? editingTransaction.date 
-      : new Date().toISOString().split('T')[0]
+      : toMmtDateString()
   );
   const [time, setTime] = useState<string>(() => {
     if (editingTransaction?.time) return editingTransaction.time;
-    const now = new Date();
-    return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+    return new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Yangon',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(new Date());
   });
   const [notes, setNotes] = useState<string>(editingTransaction?.notes || '');
   const [recipientOrPayer, setRecipientOrPayer] = useState<string>(editingTransaction?.recipientOrPayer || '');

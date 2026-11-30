@@ -37,7 +37,7 @@ import {
   AlertTriangle
 } from 'lucide-react';
 import { PurchaseRecord, PurchaseItem, Product, ShopSettings, StaffRole, ImeiPair, PreOrder } from '../../types';
-import { formatCurrency, formatDate, formatImei } from '../../utils/formatters';
+import { formatCurrency, formatDate, formatImei, toMmtDateString } from '../../utils/formatters';
 import { exportGoodsReceiptNotePdf } from '../../utils/purchasePdfExport';
 import { BoxScannerModal } from '../modals/BoxScannerModal';
 import { NewProductModal } from '../modals/NewProductModal';
@@ -99,7 +99,7 @@ export const PurchaseReceiveModal: React.FC<PurchaseReceiveModalProps> = ({
     purchase.deliveryCharges !== undefined ? purchase.deliveryCharges : (purchase.shippingFee || 0)
   );
   const [receivedBy, setReceivedBy] = useState<string>(currentStaffName || purchase.receivedBy || 'Store Owner');
-  const [receivedDate, setReceivedDate] = useState<string>(new Date().toISOString().split('T')[0]);
+  const [receivedDate, setReceivedDate] = useState<string>(() => toMmtDateString());
   const [receivingNotes, setReceivingNotes] = useState<string>(purchase.receivingNotes || '');
   const [inspectionAcknowledged, setInspectionAcknowledged] = useState<boolean>(true);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
@@ -328,7 +328,7 @@ export const PurchaseReceiveModal: React.FC<PurchaseReceiveModalProps> = ({
       const currentPairs = target.imeiPairs ? [...target.imeiPairs] : [];
 
       if (currentPairs.some(p => p.imei1 === i1)) {
-        alert('This IMEI is already captured for this item.');
+        setSubmitError('This IMEI is already captured for this item.');
         return prev;
       }
 
@@ -533,7 +533,9 @@ export const PurchaseReceiveModal: React.FC<PurchaseReceiveModalProps> = ({
         deliveryCharges: Number(deliveryCharges || 0),
         receivedBy: receivedBy.trim(),
         receivingNotes: receivingNotes.trim() || undefined,
-        receivedDate: new Date(receivedDate).toISOString(),
+        receivedDate: /^\d{4}-\d{2}-\d{2}$/.test(receivedDate)
+          ? new Date(`${receivedDate}T12:00:00+06:30`).toISOString()
+          : new Date(receivedDate).toISOString(),
         updatedItems: items,
       });
       if (result && result.success === false) {

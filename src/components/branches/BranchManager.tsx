@@ -104,8 +104,9 @@ export const BranchManager: React.FC<BranchManagerProps> = ({
   const [approvingTransferId, setApprovingTransferId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
-  // Matrix inline edit state
+  // Matrix inline edit & pagination state
   const [editingMatrixEntry, setEditingMatrixEntry] = useState<{ productId: string; locationId: string; minThreshold: number; localPrice?: number } | null>(null);
+  const [showAllMatrixProducts, setShowAllMatrixProducts] = useState(false);
 
   // Reload data on custom events
   const reloadData = () => {
@@ -160,14 +161,23 @@ export const BranchManager: React.FC<BranchManagerProps> = ({
     };
   }, []);
 
-  // Filtered Transfers
+  // Filtered Transfers (includes transfer #, branch names, product name, brand, SKU, and dispatched/received IMEIs)
   const filteredTransfers = useMemo(() => {
+    const q = searchQuery.toLowerCase().trim();
     return transfers.filter(t => {
-      const matchesSearch = 
-        t.transferNumber.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        t.fromLocationName.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        t.toLocationName.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        t.items.some(i => i.productName.toLowerCase().includes(searchQuery.toLowerCase()) || i.brand.toLowerCase().includes(searchQuery.toLowerCase()));
+      const matchesSearch =
+        !q ||
+        t.transferNumber.toLowerCase().includes(q) ||
+        t.fromLocationName.toLowerCase().includes(q) ||
+        t.toLocationName.toLowerCase().includes(q) ||
+        t.items.some(
+          i =>
+            i.productName.toLowerCase().includes(q) ||
+            i.brand.toLowerCase().includes(q) ||
+            (i.sku && i.sku.toLowerCase().includes(q)) ||
+            (i.imeiList && i.imeiList.some(im => im.toLowerCase().includes(q))) ||
+            (i.receivedImeiList && i.receivedImeiList.some(im => im.toLowerCase().includes(q)))
+        );
       
       const matchesStatus = statusFilter === 'all' || t.status === statusFilter;
       const matchesLocation = locationFilter === 'all' || t.fromLocationId === locationFilter || t.toLocationId === locationFilter;
@@ -195,7 +205,6 @@ export const BranchManager: React.FC<BranchManagerProps> = ({
 
   const handleApprove = async (transfer: StockTransfer) => {
     if (approvingTransferId) return;
-    if (!window.confirm(`Approve transfer request ${transfer.transferNumber}? Origin warehouse can then dispatch goods.`)) return;
     setActionError(null);
     setApprovingTransferId(transfer.id);
     try {
@@ -251,7 +260,7 @@ export const BranchManager: React.FC<BranchManagerProps> = ({
   // -------------------------------------------------------------------------
   const handleSaveLocation = (locData: Partial<StoreLocation>) => {
     if (!locData.name || !locData.code) {
-      alert('Please provide location Name and Code.');
+      setActionError('Please provide location Name and Code.');
       return;
     }
 
@@ -1006,73 +1015,110 @@ export const BranchManager: React.FC<BranchManagerProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200">
-                  {products
-                    .filter(p => p.name.toLowerCase().includes(searchQuery.toLowerCase()) || p.brand.toLowerCase().includes(searchQuery.toLowerCase()) || (p.sku && p.sku.toLowerCase().includes(searchQuery.toLowerCase())))
-                    .slice(0, 50)
-                    .map((p) => {
-                      const crossStock = StorageService.getCrossBranchStock(p.id);
-                      const totalAvail = crossStock.reduce((s, i) => s + i.available, 0);
-                      const totalOnHand = crossStock.reduce((s, i) => s + i.onHand, 0);
-                      const inTransitQty = transfers
-                        .filter(t => t.status === 'dispatched')
-                        .reduce(
-                          (sum, t) =>
-                            sum +
-                            t.items
-                              .filter(it => it.productId === p.id)
-                              .reduce((s2, it) => s2 + (Number(it.dispatchedQty) || 0), 0),
-                          0
-                        );
-                      const networkTotal = totalOnHand + inTransitQty;
-
+                  {(() => {
+                    const q = searchQuery.toLowerCase().trim();
+                    const matchingProducts = products.filter(p => {
+                      if (!q) return true;
                       return (
-                        <tr key={p.id} className="hover:bg-slate-50">
-                          <td className="p-3.5">
-                            <p className="font-black text-slate-900">{p.name}</p>
-                            <p className="text-[10px] text-slate-500">{p.brand} • SKU: {p.sku || 'N/A'}</p>
-                          </td>
-
-                          <td className="p-3.5 text-center font-bold text-slate-700">
-                            {formatCurrency(p.sellingPrice, settings.currencySymbol)}
-                          </td>
-
-                          {locations.map((loc) => {
-                            const entry = crossStock.find(c => c.location.id === loc.id);
-                            const avail = entry?.available ?? 0;
-                            const isZero = avail <= 0;
-
-                            return (
-                              <td key={loc.id} className="p-3.5 text-center border-l border-slate-100">
-                                <span className={`font-black text-xs px-2 py-0.5 rounded-md ${
-                                  isZero ? 'bg-rose-50 text-rose-600' : 'bg-emerald-50 text-emerald-700'
-                                }`}>
-                                  {avail} avail
-                                </span>
-                                <p className="text-[9px] text-slate-400 mt-0.5">({entry?.onHand ?? 0} on hand)</p>
-                              </td>
-                            );
-                          })}
-
-                          <td className="p-3.5 text-center border-l border-slate-100 bg-amber-50/40">
-                            {inTransitQty > 0 ? (
-                              <span className="inline-flex items-center gap-1 font-black text-xs px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 border border-amber-200">
-                                <Truck className="w-3 h-3" />
-                                {inTransitQty}
-                              </span>
-                            ) : (
-                              <span className="text-xs font-semibold text-slate-300">0</span>
-                            )}
-                          </td>
-
-                          <td className="p-3.5 text-center font-black text-slate-900 border-l border-slate-200 bg-slate-50/70">
-                            <span className="text-sm font-black text-indigo-700">{networkTotal}</span>
-                            <span className="text-[10px] text-slate-400 block">
-                              {inTransitQty > 0 ? `${totalAvail} avail • ${inTransitQty} transit` : `${totalAvail} avail`}
-                            </span>
-                          </td>
-                        </tr>
+                        p.name.toLowerCase().includes(q) ||
+                        p.brand.toLowerCase().includes(q) ||
+                        (p.sku && p.sku.toLowerCase().includes(q)) ||
+                        (p.barcode && p.barcode.toLowerCase().includes(q)) ||
+                        (p.imeiList && p.imeiList.some(im => im.toLowerCase().includes(q))) ||
+                        (p.imeiPairs &&
+                          p.imeiPairs.some(
+                            pair =>
+                              (pair.imei1 && pair.imei1.toLowerCase().includes(q)) ||
+                              (pair.imei2 && pair.imei2.toLowerCase().includes(q))
+                          ))
                       );
-                    })}
+                    });
+                    const displayedProducts = showAllMatrixProducts ? matchingProducts : matchingProducts.slice(0, 50);
+
+                    return (
+                      <>
+                        {displayedProducts.map((p) => {
+                          const crossStock = StorageService.getCrossBranchStock(p.id);
+                          const totalAvail = crossStock.reduce((s, i) => s + i.available, 0);
+                          const totalOnHand = crossStock.reduce((s, i) => s + i.onHand, 0);
+                          const inTransitQty = transfers
+                            .filter(t => t.status === 'dispatched')
+                            .reduce(
+                              (sum, t) =>
+                                sum +
+                                t.items
+                                  .filter(it => it.productId === p.id)
+                                  .reduce((s2, it) => s2 + (Number(it.dispatchedQty) || 0), 0),
+                              0
+                            );
+                          const networkTotal = totalOnHand + inTransitQty;
+
+                          return (
+                            <tr key={p.id} className="hover:bg-slate-50">
+                              <td className="p-3.5">
+                                <p className="font-black text-slate-900">{p.name}</p>
+                                <p className="text-[10px] text-slate-500">{p.brand} • SKU: {p.sku || 'N/A'}</p>
+                              </td>
+
+                              <td className="p-3.5 text-center font-bold text-slate-700">
+                                {formatCurrency(p.sellingPrice, settings.currencySymbol)}
+                              </td>
+
+                              {locations.map((loc) => {
+                                const entry = crossStock.find(c => c.location.id === loc.id);
+                                const avail = entry?.available ?? 0;
+                                const isZero = avail <= 0;
+
+                                return (
+                                  <td key={loc.id} className="p-3.5 text-center border-l border-slate-100">
+                                    <span className={`font-black text-xs px-2 py-0.5 rounded-md ${
+                                      isZero ? 'bg-rose-50 text-rose-600' : 'bg-emerald-50 text-emerald-700'
+                                    }`}>
+                                      {avail} avail
+                                    </span>
+                                    <p className="text-[9px] text-slate-400 mt-0.5">({entry?.onHand ?? 0} on hand)</p>
+                                  </td>
+                                );
+                              })}
+
+                              <td className="p-3.5 text-center border-l border-slate-100 bg-amber-50/40">
+                                {inTransitQty > 0 ? (
+                                  <span className="inline-flex items-center gap-1 font-black text-xs px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 border border-amber-200">
+                                    <Truck className="w-3 h-3" />
+                                    {inTransitQty}
+                                  </span>
+                                ) : (
+                                  <span className="text-xs font-semibold text-slate-300">0</span>
+                                )}
+                              </td>
+
+                              <td className="p-3.5 text-center font-black text-slate-900 border-l border-slate-200 bg-slate-50/70">
+                                <span className="text-sm font-black text-indigo-700">{networkTotal}</span>
+                                <span className="text-[10px] text-slate-400 block">
+                                  {inTransitQty > 0 ? `${totalAvail} avail • ${inTransitQty} transit` : `${totalAvail} avail`}
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                        {matchingProducts.length > 50 && (
+                          <tr>
+                            <td colSpan={locations.length + 4} className="p-3 text-center bg-slate-50">
+                              <button
+                                type="button"
+                                onClick={() => setShowAllMatrixProducts(prev => !prev)}
+                                className="px-4 py-1.5 bg-white hover:bg-slate-100 text-indigo-700 border border-indigo-200 rounded-xl text-xs font-bold shadow-2xs cursor-pointer"
+                              >
+                                {showAllMatrixProducts
+                                  ? 'Show Top 50 Products'
+                                  : `Show All ${matchingProducts.length} Products (+${matchingProducts.length - 50} more)`}
+                              </button>
+                            </td>
+                          </tr>
+                        )}
+                      </>
+                    );
+                  })()}
                 </tbody>
               </table>
             </div>
@@ -1807,8 +1853,53 @@ const DispatchTransferModal: React.FC<DispatchTransferModalProps> = ({
     dispatchedQty: i.requestedQty,
     imeiList: i.imeiList || [],
   })));
+  const [scanImeiInput, setScanImeiInput] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+
+  const getOriginAvailableImeisForProduct = (productId: string) => {
+    const prod = products.find(p => p.id === productId);
+    const allLocs = StorageService.getLocations();
+    const primaryLocId = allLocs.find(l => l.isDefault)?.id || allLocs[0]?.id || 'loc_main_default';
+    const quarantinedSet = new Set((prod?.quarantinedImeis || []).map(im => String(im).trim()));
+    const activeInTransitImeis = new Set(
+      StorageService.getStockTransfers()
+        .filter(t => t.status === 'dispatched' && t.id !== transfer.id)
+        .flatMap(t => t.items.flatMap(it => it.imeiList || []))
+        .map(im => String(im).trim())
+    );
+
+    let availableImeis: string[] = [];
+    const imei2ToPrimaryMap = new Map<string, string>();
+    let excludedCount = 0;
+
+    if (prod?.imeiPairs && prod.imeiPairs.length > 0) {
+      const blockedStatuses = new Set(['In Transit', 'Quarantined', 'Pending RMA', 'Written-Off', 'Sold', 'RMA', 'Defective']);
+      const eligiblePairs = prod.imeiPairs.filter(pair => {
+        const im1 = String(pair.imei1 || '').trim();
+        if (!im1) return false;
+        if (pair.status && blockedStatuses.has(pair.status)) return false;
+        if (quarantinedSet.has(im1) || activeInTransitImeis.has(im1)) return false;
+        if (pair.locationId) {
+          return pair.locationId === transfer.fromLocationId;
+        }
+        return transfer.fromLocationId === primaryLocId || !transfer.fromLocationId;
+      });
+      availableImeis = eligiblePairs.map(p => p.imei1);
+      eligiblePairs.forEach(p => {
+        if (p.imei2) imei2ToPrimaryMap.set(String(p.imei2).trim().toLowerCase(), p.imei1);
+      });
+      excludedCount = Math.max(0, prod.imeiPairs.length - availableImeis.length);
+    } else if (prod?.imeiList && prod.imeiList.length > 0) {
+      availableImeis = prod.imeiList.filter(im => {
+        const clean = String(im || '').trim();
+        return clean && !quarantinedSet.has(clean) && !activeInTransitImeis.has(clean);
+      });
+      excludedCount = Math.max(0, prod.imeiList.length - availableImeis.length);
+    }
+
+    return { prod, availableImeis, imei2ToPrimaryMap, excludedCount };
+  };
 
   const handleToggleImei = (productId: string, imei: string) => {
     setSubmitError(null);
@@ -1835,9 +1926,44 @@ const DispatchTransferModal: React.FC<DispatchTransferModalProps> = ({
     }));
   };
 
+  const handleScanDispatchImei = () => {
+    const clean = scanImeiInput.trim().toLowerCase();
+    if (!clean) return;
+    setSubmitError(null);
+
+    for (const item of dispatchedItems) {
+      const { availableImeis, imei2ToPrimaryMap } = getOriginAvailableImeisForProduct(item.productId);
+      const primaryMatch =
+        availableImeis.find(im => im.toLowerCase() === clean) ||
+        imei2ToPrimaryMap.get(clean);
+      if (primaryMatch) {
+        handleToggleImei(item.productId, primaryMatch);
+        setScanImeiInput('');
+        return;
+      }
+    }
+    setSubmitError(`Scanned IMEI "${scanImeiInput.trim()}" is not an available in-stock unit at ${transfer.fromLocationName} for this transfer.`);
+  };
+
   const handleConfirmDispatch = async () => {
     if (isSubmitting) return;
     setSubmitError(null);
+
+    // Ensure serialized phones have exact IMEI count selected matching dispatchedQty
+    for (const item of dispatchedItems) {
+      const { prod, availableImeis } = getOriginAvailableImeisForProduct(item.productId);
+      const isSerializedProduct =
+        availableImeis.length > 0 ||
+        Boolean(prod?.imeiPairs && prod.imeiPairs.length > 0) ||
+        Boolean(prod?.imeiList && prod.imeiList.length > 0);
+      if (isSerializedProduct && item.dispatchedQty > 0 && (item.imeiList || []).length !== item.dispatchedQty) {
+        setSubmitError(
+          `Please select ${item.dispatchedQty} serial IMEI(s) for "${item.productName}" (currently selected: ${(item.imeiList || []).length}).`
+        );
+        return;
+      }
+    }
+
     setIsSubmitting(true);
     try {
       const staffInfo = {
@@ -1886,44 +2012,34 @@ const DispatchTransferModal: React.FC<DispatchTransferModalProps> = ({
             Confirm items and assign physical 15-digit serial IMEIs being dispatched from <strong>{transfer.fromLocationName}</strong> to <strong>{transfer.toLocationName}</strong>.
           </p>
 
+          {/* Quick Barcode / IMEI Scanner Input */}
+          <div className="flex items-center gap-2 bg-blue-50/70 p-2.5 rounded-2xl border border-blue-200">
+            <QrCode className="w-4 h-4 text-blue-600 shrink-0 ml-1" />
+            <input
+              type="text"
+              value={scanImeiInput}
+              onChange={(e) => setScanImeiInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  handleScanDispatchImei();
+                }
+              }}
+              placeholder="Scan or type 15-digit IMEI (IMEI 1 or IMEI 2) and press Enter..."
+              className="flex-1 bg-white px-3 py-1.5 rounded-xl border border-blue-200 text-xs font-mono text-slate-900 focus:outline-hidden focus:ring-2 focus:ring-blue-500"
+            />
+            <button
+              type="button"
+              onClick={handleScanDispatchImei}
+              className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-xl cursor-pointer shrink-0"
+            >
+              Select IMEI
+            </button>
+          </div>
+
           <div className="space-y-3">
             {dispatchedItems.map((item) => {
-              const prod = products.find(p => p.id === item.productId);
-              const allLocs = StorageService.getLocations();
-              const primaryLocId = allLocs.find(l => l.isDefault)?.id || allLocs[0]?.id || 'loc_main_default';
-              const quarantinedSet = new Set((prod?.quarantinedImeis || []).map(im => String(im).trim()));
-              const activeInTransitImeis = new Set(
-                StorageService.getStockTransfers()
-                  .filter(t => t.status === 'dispatched' && t.id !== transfer.id)
-                  .flatMap(t => t.items.flatMap(it => it.imeiList || []))
-                  .map(im => String(im).trim())
-              );
-
-              // Filter IMEIs strictly to origin branch & available status (exclude In Transit, Quarantined, Sold, or other branches)
-              let availableImeis: string[] = [];
-              let excludedCount = 0;
-              if (prod?.imeiPairs && prod.imeiPairs.length > 0) {
-                const blockedStatuses = new Set(['In Transit', 'Quarantined', 'Pending RMA', 'Written-Off', 'Sold', 'RMA', 'Defective']);
-                const eligiblePairs = prod.imeiPairs.filter(pair => {
-                  const im1 = String(pair.imei1 || '').trim();
-                  if (!im1) return false;
-                  if (pair.status && blockedStatuses.has(pair.status)) return false;
-                  if (quarantinedSet.has(im1) || activeInTransitImeis.has(im1)) return false;
-                  // Multi-branch ownership check: unassigned legacy pairs default to primary branch
-                  if (pair.locationId) {
-                    return pair.locationId === transfer.fromLocationId;
-                  }
-                  return transfer.fromLocationId === primaryLocId || !transfer.fromLocationId;
-                });
-                availableImeis = eligiblePairs.map(p => p.imei1);
-                excludedCount = Math.max(0, prod.imeiPairs.length - availableImeis.length);
-              } else if (prod?.imeiList && prod.imeiList.length > 0) {
-                availableImeis = prod.imeiList.filter(im => {
-                  const clean = String(im || '').trim();
-                  return clean && !quarantinedSet.has(clean) && !activeInTransitImeis.has(clean);
-                });
-                excludedCount = Math.max(0, prod.imeiList.length - availableImeis.length);
-              }
+              const { availableImeis, excludedCount } = getOriginAvailableImeisForProduct(item.productId);
 
               return (
                 <div key={item.productId} className="p-3.5 bg-slate-50 rounded-2xl border border-slate-200 space-y-2">
@@ -2061,11 +2177,38 @@ const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
     receivedImeiList: i.imeiList ? [...i.imeiList] : [],
     discrepancyQty: 0,
   })));
+  const [scanReceiveImeiInput, setScanReceiveImeiInput] = useState('');
   const [discrepancyReason, setDiscrepancyReason] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   const hasAnyDiscrepancy = receivedItems.some(i => (i.dispatchedQty - i.receivedQty) > 0);
+  const hasAnySerializedDispatched = receivedItems.some(i => i.imeiList && i.imeiList.length > 0);
+
+  const handleScanReceiveImei = () => {
+    const clean = scanReceiveImeiInput.trim().toLowerCase();
+    if (!clean) return;
+    setSubmitError(null);
+
+    for (const item of receivedItems) {
+      const dispatchedImeis = item.imeiList || [];
+      if (dispatchedImeis.length === 0) continue;
+      const prod = products.find(p => p.id === item.productId);
+      let matchedDispatchedImei = dispatchedImeis.find(im => im.toLowerCase() === clean);
+      if (!matchedDispatchedImei && prod?.imeiPairs) {
+        const pairMatch = prod.imeiPairs.find(
+          p => p.imei2 && p.imei2.trim().toLowerCase() === clean && dispatchedImeis.includes(p.imei1)
+        );
+        if (pairMatch) matchedDispatchedImei = pairMatch.imei1;
+      }
+      if (matchedDispatchedImei) {
+        handleToggleReceivedImei(item.productId, matchedDispatchedImei);
+        setScanReceiveImeiInput('');
+        return;
+      }
+    }
+    setSubmitError(`Scanned IMEI "${scanReceiveImeiInput.trim()}" is not part of the dispatched serial list for transfer ${transfer.transferNumber}.`);
+  };
 
   const handleUpdateReceivedQty = (productId: string, val: number) => {
     setSubmitError(null);
@@ -2158,6 +2301,32 @@ const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
           <p className="text-xs text-slate-600">
             Verify actual counted units arriving at <strong>{transfer.toLocationName}</strong>. If fewer items arrived than were dispatched, uncheck any missing IMEIs and indicate the reason below for automated transit damage/shrinkage logging.
           </p>
+
+          {hasAnySerializedDispatched && (
+            <div className="flex items-center gap-2 bg-emerald-50/70 p-2.5 rounded-2xl border border-emerald-200">
+              <QrCode className="w-4 h-4 text-emerald-600 shrink-0 ml-1" />
+              <input
+                type="text"
+                value={scanReceiveImeiInput}
+                onChange={(e) => setScanReceiveImeiInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleScanReceiveImei();
+                  }
+                }}
+                placeholder="Scan or type dispatched 15-digit IMEI (IMEI 1 or IMEI 2) to toggle receipt..."
+                className="flex-1 bg-white px-3 py-1.5 rounded-xl border border-emerald-200 text-xs font-mono text-slate-900 focus:outline-hidden focus:ring-2 focus:ring-emerald-500"
+              />
+              <button
+                type="button"
+                onClick={handleScanReceiveImei}
+                className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl cursor-pointer shrink-0"
+              >
+                Toggle IMEI
+              </button>
+            </div>
+          )}
 
           <div className="space-y-3">
             {receivedItems.map((item) => {

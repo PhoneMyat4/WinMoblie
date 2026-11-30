@@ -19,7 +19,7 @@ import {
   AlertTriangle
 } from 'lucide-react';
 import { PaymentMethod, Customer, ShopSettings, CreditInstallmentPlan } from '../../types';
-import { formatCurrency, formatDate, getPaymentMethodInfo } from '../../utils/formatters';
+import { formatCurrency, formatDate, getPaymentMethodInfo, toMmtDateString } from '../../utils/formatters';
 import { useLanguage } from '../../context/LanguageContext';
 
 interface PaymentModalProps {
@@ -151,12 +151,15 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
 
   const pointsEarned = Math.floor(finalPayable * settings.loyaltyPointsPerDollar);
 
-  // Credit calculation
+  // Credit calculation (MMT calendar dates)
   const creditPrincipal = Math.max(0, finalPayable - creditDownPayment);
   const creditDueDate = useMemo(() => {
-    const d = new Date();
-    d.setDate(d.getDate() + creditTermDays);
-    return d.toISOString().split('T')[0];
+    const todayParts = toMmtDateString().split('-').map(Number);
+    if (todayParts.length === 3 && !todayParts.some(Number.isNaN)) {
+      const d = new Date(Date.UTC(todayParts[0], todayParts[1] - 1, todayParts[2] + creditTermDays));
+      return d.toISOString().split('T')[0];
+    }
+    return toMmtDateString(new Date(Date.now() + creditTermDays * 86400000));
   }, [creditTermDays]);
 
   // Installment schedule generation
@@ -174,18 +177,24 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
     const perInstallment = Math.round(creditPrincipal / creditInstallmentCount);
     const plans: CreditInstallmentPlan[] = [];
     const intervalDays = creditInstallmentFrequency === 'weekly' ? 7 : creditInstallmentFrequency === 'biweekly' ? 14 : 30;
+    const todayParts = toMmtDateString().split('-').map(Number);
 
     let accumulated = 0;
     for (let i = 1; i <= creditInstallmentCount; i++) {
-      const d = new Date();
-      d.setDate(d.getDate() + (i * intervalDays));
+      let dueStr: string;
+      if (todayParts.length === 3 && !todayParts.some(Number.isNaN)) {
+        const d = new Date(Date.UTC(todayParts[0], todayParts[1] - 1, todayParts[2] + i * intervalDays));
+        dueStr = d.toISOString().split('T')[0];
+      } else {
+        dueStr = toMmtDateString(new Date(Date.now() + i * intervalDays * 86400000));
+      }
       const isLast = i === creditInstallmentCount;
       const amt = isLast ? (creditPrincipal - accumulated) : perInstallment;
       accumulated += amt;
 
       plans.push({
         installmentNumber: i,
-        dueDate: d.toISOString().split('T')[0],
+        dueDate: dueStr,
         amountDue: amt,
         amountPaid: 0,
         status: 'pending'

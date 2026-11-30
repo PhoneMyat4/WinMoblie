@@ -39,9 +39,11 @@ import {
   formatDate, 
   formatDateTime, 
   getExpenseCategoryInfo, 
-  getPaymentMethodInfo 
+  getPaymentMethodInfo,
+  toMmtDateString
 } from '../../utils/formatters';
 import { StorageService } from '../../utils/storage';
+import { AuditLogger } from '../../utils/auditLogger';
 import { calculateRunningCapital } from '../../utils/capitalUtils';
 import { checkUserPermission } from '../../utils/permissionUtils';
 import { drawExecutiveHeader, drawExecutiveFooter } from '../../utils/pdfLayoutStyles';
@@ -110,7 +112,7 @@ export const ExpensesManager: React.FC<ExpensesManagerProps> = ({
   const [paidTo, setPaidTo] = useState('');
   const [paymentRef, setPaymentRef] = useState('');
   const [notes, setNotes] = useState('');
-  const [expenseDate, setExpenseDate] = useState(new Date().toISOString().split('T')[0]);
+  const [expenseDate, setExpenseDate] = useState(() => toMmtDateString());
   const [transferNotice, setTransferNotice] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [expenseBanner, setExpenseBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
@@ -204,9 +206,9 @@ export const ExpensesManager: React.FC<ExpensesManagerProps> = ({
     }
   };
 
-  // Date and funding filtering logic
+  // Date and funding filtering logic (evaluated in Myanmar Standard Time)
   const now = new Date();
-  const todayStr = now.toISOString().split('T')[0];
+  const todayStr = toMmtDateString(now);
 
   const filteredExpenses = expenses.filter((e) => {
     const matchesSearch = 
@@ -217,8 +219,8 @@ export const ExpensesManager: React.FC<ExpensesManagerProps> = ({
 
     const matchesCategory = categoryFilter === 'all' || e.category === categoryFilter;
 
-    const isCashDrawerExp = e.fundingSource === 'cash_drawer' || (e.fundingSource !== 'revenue_cash' && e.deductFromCashDrawer);
-    const isRevenueCashExp = e.fundingSource === 'revenue_cash' || (!e.deductFromCashDrawer && e.paymentMethod !== 'cash');
+    const isCashDrawerExp = !e.isInventoryAssetLoss && (e.fundingSource === 'cash_drawer' || (e.fundingSource !== 'revenue_cash' && e.deductFromCashDrawer));
+    const isRevenueCashExp = !e.isInventoryAssetLoss && (e.fundingSource === 'revenue_cash' || (!e.deductFromCashDrawer && e.paymentMethod !== 'cash'));
 
     const matchesFunding = 
       fundingFilter === 'all' ||
@@ -226,29 +228,29 @@ export const ExpensesManager: React.FC<ExpensesManagerProps> = ({
       (fundingFilter === 'revenue_cash' && isRevenueCashExp);
 
     let matchesDate = true;
+    const expDateMmt = toMmtDateString(e.date);
     if (dateRangeFilter === 'today') {
-      matchesDate = e.date.startsWith(todayStr);
+      matchesDate = expDateMmt === todayStr;
     } else if (dateRangeFilter === 'week') {
       const expDate = new Date(e.date);
       const diffDays = (now.getTime() - expDate.getTime()) / (1000 * 3600 * 24);
       matchesDate = diffDays <= 7;
     } else if (dateRangeFilter === 'month') {
-      const expDate = new Date(e.date);
-      matchesDate = expDate.getMonth() === now.getMonth() && expDate.getFullYear() === now.getFullYear();
+      matchesDate = expDateMmt.slice(0, 7) === todayStr.slice(0, 7);
     }
 
     return matchesSearch && matchesCategory && matchesFunding && matchesDate;
   });
 
   const totalExpenseSum = filteredExpenses.reduce((acc, e) => acc + e.amount, 0);
-  const todayExpenseSum = expenses.filter(e => e.date.startsWith(todayStr)).reduce((acc, e) => acc + e.amount, 0);
+  const todayExpenseSum = expenses.filter(e => toMmtDateString(e.date) === todayStr).reduce((acc, e) => acc + e.amount, 0);
 
   const cashDrawerExpenseSum = filteredExpenses
-    .filter(e => e.fundingSource === 'cash_drawer' || (e.fundingSource !== 'revenue_cash' && e.deductFromCashDrawer))
+    .filter(e => !e.isInventoryAssetLoss && (e.fundingSource === 'cash_drawer' || (e.fundingSource !== 'revenue_cash' && e.deductFromCashDrawer)))
     .reduce((acc, e) => acc + e.amount, 0);
 
   const revenueCashExpenseSum = filteredExpenses
-    .filter(e => e.fundingSource === 'revenue_cash' || (!e.deductFromCashDrawer && e.paymentMethod !== 'cash'))
+    .filter(e => !e.isInventoryAssetLoss && (e.fundingSource === 'revenue_cash' || (!e.deductFromCashDrawer && e.paymentMethod !== 'cash')))
     .reduce((acc, e) => acc + e.amount, 0);
 
   // Category sum aggregation
@@ -294,10 +296,16 @@ export const ExpensesManager: React.FC<ExpensesManagerProps> = ({
     const activeLocName = StorageService.getLocations().find(l => l.id === activeLocId)?.name || 'Main Store';
     const voucherNum = `${settings.expensePrefix || 'EXP-'}${Date.now().toString().slice(-6)}`;
 
+    const mmtToday = toMmtDateString();
+    const resolvedIsoDate =
+      !expenseDate || expenseDate === mmtToday
+        ? new Date().toISOString()
+        : new Date(`${expenseDate}T12:00:00+06:30`).toISOString();
+
     const newExpense: ExpenseRecord = {
       id: `exp-${Date.now()}`,
       voucherNumber: voucherNum,
-      date: new Date(expenseDate).toISOString(),
+      date: resolvedIsoDate,
       title: title.trim(),
       category,
       amount: Math.round(amount),
@@ -315,6 +323,20 @@ export const ExpensesManager: React.FC<ExpensesManagerProps> = ({
     };
 
     onSaveExpense(newExpense);
+    AuditLogger.log({
+      actionType: 'EXPENSE_RECORDED',
+      category: 'expenses',
+      severity: 'info',
+      summary: `Recorded expense voucher #${voucherNum} (${newExpense.title}) for ${newExpense.amount.toLocaleString()} Ks via ${isCashDrawer ? 'Cash Drawer' : `Digital Pool (${revenueChannel.toUpperCase()})`}`,
+      details: {
+        targetId: newExpense.id,
+        targetName: newExpense.title,
+        amount: newExpense.amount,
+        paymentMethod: effectivePaymentMethod,
+        notes: newExpense.notes,
+      },
+      staffUser: currentStaffUser || null,
+    });
     setIsNewExpenseModalOpen(false);
     setFormError(null);
     setExpenseBanner({
@@ -330,6 +352,7 @@ export const ExpensesManager: React.FC<ExpensesManagerProps> = ({
     setPaidTo('');
     setPaymentRef('');
     setNotes('');
+    setExpenseDate(toMmtDateString());
   };
 
   const handleConfirmDeleteExpense = () => {
@@ -341,6 +364,18 @@ export const ExpensesManager: React.FC<ExpensesManagerProps> = ({
     }
     const target = pendingDeleteExpense;
     onDeleteExpense(target.id);
+    AuditLogger.log({
+      actionType: 'EXPENSE_DELETED',
+      category: 'expenses',
+      severity: 'warning',
+      summary: `Deleted expense voucher #${target.voucherNumber} (${target.title}) — ${target.amount.toLocaleString()} Ks`,
+      details: {
+        targetId: target.id,
+        targetName: target.title,
+        amount: target.amount,
+      },
+      staffUser: currentStaffUser || null,
+    });
     setPendingDeleteExpense(null);
     setExpenseBanner({
       type: 'success',
@@ -713,7 +748,12 @@ export const ExpensesManager: React.FC<ExpensesManagerProps> = ({
                       <td className="py-3 px-4">
                         <div className="space-y-1">
                           <div className="flex items-center gap-1.5 flex-wrap">
-                            {exp.fundingSource === 'revenue_cash' ? (
+                            {exp.isInventoryAssetLoss ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-rose-50 text-rose-700 border border-rose-200">
+                                <AlertTriangle className="w-2.5 h-2.5 text-rose-500" />
+                                <span>Inventory Asset Write-Off</span>
+                              </span>
+                            ) : exp.fundingSource === 'revenue_cash' ? (
                               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
                                 <Wallet className="w-2.5 h-2.5 text-indigo-500" />
                                 <span>Digital Pool</span>
@@ -735,7 +775,11 @@ export const ExpensesManager: React.FC<ExpensesManagerProps> = ({
 
                       <td className="py-3 px-4 text-slate-600">
                         <p className="font-semibold text-slate-900">{exp.recordedBy}</p>
-                        {exp.fundingSource === 'revenue_cash' ? (
+                        {exp.isInventoryAssetLoss ? (
+                          <span className="inline-block text-[9px] text-rose-700 font-bold bg-rose-50 px-1.5 py-0.5 rounded mt-0.5">
+                            Non-Cash Stock Loss
+                          </span>
+                        ) : exp.fundingSource === 'revenue_cash' ? (
                           <span className="inline-block text-[9px] text-indigo-600 font-bold bg-indigo-50 px-1.5 py-0.5 rounded mt-0.5">
                             - Digital Pool (Remaining Cash)
                           </span>

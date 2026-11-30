@@ -1651,7 +1651,11 @@ export type AuditActionType =
   | 'ROLE_PERMISSIONS_RESET'
   // POS Register & Transactions
   | 'SALE_CREATED'
+  | 'SALE_COMPLETED'
   | 'SALE_REFUNDED'
+  | 'SALE_DELETED'
+  | 'OFFLINE_SALE_CONFLICT_ACCEPTED'
+  | 'OFFLINE_SALE_CONFLICT_VOIDED'
   | 'CREDIT_SALE_CREATED'
   | 'CREDIT_SALE_UPDATED'
   | 'CREDIT_STATUS_CHANGED'
@@ -1667,13 +1671,21 @@ export type AuditActionType =
   | 'STOCK_ADJUSTED'
   | 'PRICE_CHANGED'
   | 'BULK_IMPORT'
+  | 'STOCK_AUDIT_SAVED'
   | 'STOCK_AUDIT_RECONCILED'
+  | 'STOCK_AUDIT_DELETED'
+  | 'STOCK_TRANSFER_REQUESTED'
+  | 'STOCK_TRANSFER_APPROVED'
+  | 'STOCK_TRANSFER_DISPATCHED'
+  | 'STOCK_TRANSFER_RECEIVED'
+  | 'STOCK_TRANSFER_REJECTED'
   | 'DAMAGE_QUARANTINED'
   | 'DAMAGE_RESOLVED'
   // Purchases
   | 'PURCHASE_CREATED'
   | 'PURCHASE_CONFIRMED'
   | 'PURCHASE_RECEIVED'
+  | 'PURCHASE_REVERTED'
   | 'PURCHASE_DELETED'
   // Cash Drawer & Operational Expenses
   | 'CASH_DRAWER_IN'
@@ -1685,9 +1697,12 @@ export type AuditActionType =
   // CRM & Directory
   | 'CUSTOMER_UPDATED'
   | 'CUSTOMER_DELETED'
+  | 'SUPPLIER_UPDATED'
   | 'SUPPLIER_DELETED'
   // System & Settings
   | 'SETTINGS_UPDATED'
+  | 'SETTINGS_CHANGED'
+  | 'DATA_ARCHIVED'
   | 'DATA_RESET'
   | 'BACKUP_EXPORTED'
   | 'BACKUP_RESTORED'
@@ -1710,6 +1725,7 @@ export interface AuditLogDetails {
   targetId?: string;
   targetName?: string;
   targetType?: string;
+  locationId?: string;
   amount?: number;
   currency?: string;
   previousValue?: string | number | boolean | Record<string, unknown>;

@@ -22,7 +22,7 @@ import {
 } from 'lucide-react';
 import { Sale, CashDrawerRecord, ExpenseRecord, ShopSettings, ShiftReconciliationRecord, DenominationCount } from '../../types';
 import { calculateShiftReconciliation } from '../../utils/serializedUtils';
-import { formatCurrency } from '../../utils/formatters';
+import { formatCurrency, toMmtDateString } from '../../utils/formatters';
 import { exportReportToPdf } from '../../utils/pdfExportUtils';
 import { exportToCsv } from '../../utils/reportUtils';
 
@@ -46,7 +46,7 @@ export const ShiftReconciliationReport: React.FC<ShiftReconciliationReportProps>
   onSaveShiftSettlement,
 }) => {
   const [shiftDate, setShiftDate] = useState<string>(() => {
-    return new Date().toISOString().slice(0, 10);
+    return toMmtDateString(new Date());
   });
 
   const [useDenominationCalculator, setUseDenominationCalculator] = useState<boolean>(true);

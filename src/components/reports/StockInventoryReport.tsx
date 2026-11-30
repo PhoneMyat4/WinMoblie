@@ -34,6 +34,7 @@ import { exportToCsv } from '../../utils/reportUtils';
 import { exportReportToPdf } from '../../utils/pdfExportUtils';
 import { formatCurrency, formatDateTime, getCategoryLabel, getConditionLabel } from '../../utils/formatters';
 import { canonicalCategory, isPhoneCategory } from '../../data/categoryTaxonomy';
+import { getProductTotalStockCostValuation } from '../../utils/capitalUtils';
 import { ColumnVisibilityFilter, ColumnDefinition } from '../common/ColumnVisibilityFilter';
 import { SortableHeader, useTableSort } from '../common/SortableHeader';
 
@@ -166,10 +167,9 @@ export const StockInventoryReport: React.FC<StockInventoryReportProps> = ({
 
     products.forEach((p) => {
       const positiveStock = Math.max(0, Number(p.stock) || 0);
-      const safeCost = Math.max(0, Number(p.costPrice) || 0);
       const safeRetail = Math.max(0, Number(p.sellingPrice) || 0);
       totalUnits += positiveStock;
-      totalCostValuation += safeCost * positiveStock;
+      totalCostValuation += getProductTotalStockCostValuation(p);
       totalRetailValuation += safeRetail * positiveStock;
       if (p.stock <= 0) {
         outOfStockCount++;
@@ -224,7 +224,8 @@ export const StockInventoryReport: React.FC<StockInventoryReportProps> = ({
         p.sku.toLowerCase().includes(q) ||
         p.barcode.toLowerCase().includes(q) ||
         (p.subCategory && p.subCategory.toLowerCase().includes(q)) ||
-        (p.imeiList && p.imeiList.some(imei => imei.includes(q)))
+        (p.imeiList && p.imeiList.some(imei => imei.toLowerCase().includes(q))) ||
+        (p.imeiPairs && p.imeiPairs.some(pair => pair.imei1.toLowerCase().includes(q) || (pair.imei2 && pair.imei2.toLowerCase().includes(q))))
       );
     });
   }, [products, categoryFilter, accessorySubCategoryFilter, brandFilter, healthFilter, searchQuery]);
@@ -239,7 +240,7 @@ export const StockInventoryReport: React.FC<StockInventoryReportProps> = ({
       stock_level: (a, b) => (a.stock || 0) - (b.stock || 0),
       cost_price: (a, b) => (a.costPrice || 0) - (b.costPrice || 0),
       selling_price: (a, b) => (a.sellingPrice || 0) - (b.sellingPrice || 0),
-      cost_valuation: (a, b) => ((a.stock || 0) * (a.costPrice || 0)) - ((b.stock || 0) * (b.costPrice || 0)),
+      cost_valuation: (a, b) => getProductTotalStockCostValuation(a) - getProductTotalStockCostValuation(b),
       retail_valuation: (a, b) => ((a.stock || 0) * (a.sellingPrice || 0)) - ((b.stock || 0) * (b.sellingPrice || 0)),
       imei_info: (a, b) => (a.imeiList?.length || 0) - (b.imeiList?.length || 0),
     });
@@ -274,9 +275,8 @@ export const StockInventoryReport: React.FC<StockInventoryReportProps> = ({
     let units = 0;
     filteredProducts.forEach(p => {
       const positiveStock = Math.max(0, Number(p.stock) || 0);
-      const safeCost = Math.max(0, Number(p.costPrice) || 0);
       const safeRetail = Math.max(0, Number(p.sellingPrice) || 0);
-      cost += safeCost * positiveStock;
+      cost += getProductTotalStockCostValuation(p);
       retail += safeRetail * positiveStock;
       units += positiveStock;
     });
@@ -298,9 +298,8 @@ export const StockInventoryReport: React.FC<StockInventoryReportProps> = ({
       const label = getCategoryLabel(p.category);
       const existing = map.get(label) || { cost: 0, retail: 0, units: 0 };
       const positiveStock = Math.max(0, Number(p.stock) || 0);
-      const safeCost = Math.max(0, Number(p.costPrice) || 0);
       const safeRetail = Math.max(0, Number(p.sellingPrice) || 0);
-      existing.cost += safeCost * positiveStock;
+      existing.cost += getProductTotalStockCostValuation(p);
       existing.retail += safeRetail * positiveStock;
       existing.units += positiveStock;
       map.set(label, existing);
@@ -371,11 +370,13 @@ export const StockInventoryReport: React.FC<StockInventoryReportProps> = ({
       if (visibleColumns.selling_price !== false) {
         row.push(p.sellingPrice);
       }
+      const itemCostVal = getProductTotalStockCostValuation(p);
+      const itemRetailVal = p.sellingPrice * Math.max(0, Number(p.stock) || 0);
       if (visibleColumns.cost_valuation !== false) {
-        row.push(p.costPrice * p.stock);
+        row.push(itemCostVal);
       }
       if (visibleColumns.retail_valuation !== false) {
-        row.push(p.sellingPrice * p.stock, (p.sellingPrice - p.costPrice) * p.stock);
+        row.push(itemRetailVal, itemRetailVal - itemCostVal);
       }
       if (visibleColumns.imei_info !== false) {
         row.push(
@@ -907,8 +908,8 @@ export const StockInventoryReport: React.FC<StockInventoryReportProps> = ({
                     </tr>
                   ) : (
                     sortedProducts.map((p) => {
-                      const costVal = p.costPrice * p.stock;
-                      const retailVal = p.sellingPrice * p.stock;
+                      const costVal = getProductTotalStockCostValuation(p);
+                      const retailVal = p.sellingPrice * Math.max(0, Number(p.stock) || 0);
                       const isOutOfStock = p.stock <= 0;
                       const isLowStock = p.minStockAlert > 0 && p.stock <= p.minStockAlert;
                       const hasImeis = p.imeiList && p.imeiList.length > 0;

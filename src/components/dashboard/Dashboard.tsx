@@ -30,7 +30,7 @@ import {
   ArrowRightLeft
 } from 'lucide-react';
 import { Product, Sale, PurchaseRecord, ExpenseRecord, CashDrawerRecord, ShopSettings, StaffUser, StaffRole, RolePermissions } from '../../types';
-import { formatCurrency, formatDateTime, getPaymentMethodInfo, formatSalePaymentBreakdown } from '../../utils/formatters';
+import { formatCurrency, formatDateTime, getPaymentMethodInfo, formatSalePaymentBreakdown, toMmtDateString } from '../../utils/formatters';
 import { getEffectiveUserPermissions } from '../../utils/permissionUtils';
 import { StorageService } from '../../utils/storage';
 import { calculateRunningCapital } from '../../utils/capitalUtils';
@@ -38,7 +38,13 @@ import { AppLink } from '../common/AppLink';
 import { CashPoolTransferModal } from '../financial/CashPoolTransferModal';
 import { useFinancialPrivacy, PrivacyToggleButton } from '../../utils/useFinancialPrivacy';
 import { useLanguage } from '../../context/LanguageContext';
-import { resolveSaleItemUnitCost } from '../../utils/reportUtils';
+import {
+  resolveSaleItemUnitCost,
+  isRevenueBearingSale,
+  getSaleNetRevenue,
+  getSaleItemActiveQuantity,
+  getSaleItemNetRevenue,
+} from '../../utils/reportUtils';
 
 interface DashboardProps {
   products: Product[];
@@ -72,18 +78,19 @@ export const Dashboard: React.FC<DashboardProps> = ({
   onViewInvoice,
 }) => {
   const { t, isBurmese } = useLanguage();
-  const todayStr = new Date().toISOString().split('T')[0];
+  const todayStr = toMmtDateString(new Date());
   const effectivePerms = getEffectiveUserPermissions(currentStaffUser, rolePermissions);
 
-  // Today's metrics
-  const todaySales = sales.filter(s => s.date.startsWith(todayStr) && s.status === 'completed');
-  const todayRevenue = todaySales.reduce((acc, s) => acc + s.grandTotal, 0);
+  // Today's metrics (evaluated in Myanmar Standard Time & accounting for partial refunds)
+  const todaySales = sales.filter(s => toMmtDateString(s.date) === todayStr && isRevenueBearingSale(s));
+  const todayRevenue = todaySales.reduce((acc, s) => acc + getSaleNetRevenue(s), 0);
   
-  // Gross profit calculation
+  // Gross profit calculation (using active unrefunded quantities)
   const productCostMap = new Map(products.map(p => [p.id, p.costPrice || 0]));
   const todayCost = todaySales.reduce((acc, s) => {
     const saleCost = s.items.reduce(
-      (itemAcc, item) => itemAcc + (resolveSaleItemUnitCost(item, productCostMap.get(item.productId) ?? 0) * item.quantity),
+      (itemAcc, item) =>
+        itemAcc + (resolveSaleItemUnitCost(item, productCostMap.get(item.productId) ?? 0) * getSaleItemActiveQuantity(item)),
       0
     );
     return acc + saleCost;
@@ -92,10 +99,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const profitMarginPercent = todayRevenue > 0 ? Math.round((todayGrossProfit / todayRevenue) * 100) : 0;
 
   // Today's expenses & purchases
-  const todayExpenses = expenses.filter(e => e.date.startsWith(todayStr));
+  const todayExpenses = expenses.filter(e => toMmtDateString(e.date) === todayStr);
   const todayExpensesTotal = todayExpenses.reduce((acc, e) => acc + e.amount, 0);
 
-  const todayPurchases = purchases.filter(p => p.date.startsWith(todayStr));
+  const todayPurchases = purchases.filter(p => p.status !== 'cancelled' && toMmtDateString(p.date) === todayStr);
   const todayPurchasesTotal = todayPurchases.reduce((acc, p) => acc + p.grandTotal, 0);
 
   const [isTransferModalOpen, setIsTransferModalOpen] = React.useState(false);
@@ -113,7 +120,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   }, [sales, transferRefreshCount]);
 
   // Live Running Business Capital (Stock at cost + Liquid Cash + Receivables)
-  const creditSales = React.useMemo(() => StorageService.getCreditSales(), []);
+  const creditSales = React.useMemo(() => StorageService.getCreditSales(), [sales, cashDrawer, transferRefreshCount]);
   const currentLiveDrawer = React.useMemo(() => StorageService.getCashDrawer(), [cashDrawer, transferRefreshCount]);
   const runningCapital = React.useMemo(() => {
     return calculateRunningCapital(products, currentLiveDrawer, creditSales, expenses, sales, undefined, purchases);
@@ -127,21 +134,51 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const totalStockCount = products.reduce((acc, p) => acc + p.stock, 0);
   const totalStockValuation = products.reduce((acc, p) => acc + (p.stock * p.costPrice), 0);
 
-  // Payment channel distribution (All-time or last 30 days)
+  // Payment channel distribution (All-time active & partially refunded net revenue, decomposing split sales)
   const paymentBreakdown: Record<string, { count: number; total: number }> = {};
-  sales.filter(s => s.status === 'completed').forEach(s => {
+  sales.filter(isRevenueBearingSale).forEach(s => {
+    const netRev = getSaleNetRevenue(s);
+    if (s.paymentMethod === 'split' && s.paymentDetails) {
+      const d = s.paymentDetails;
+      const parts: Array<[string, number]> = [
+        ['cash', d.cashAmount || 0],
+        ['kpay', d.kpayAmount || 0],
+        ['wave', d.waveAmount || 0],
+        ['kbz', d.kbzAmount || 0],
+        ['aya', d.ayaAmount || 0],
+        ['cb', d.cbAmount || 0],
+        ['yoma', d.yomaAmount || 0],
+        ['credit', d.creditAmount || 0],
+      ];
+      const splitTotal = parts.reduce((sum, [, amt]) => sum + amt, 0);
+      if (splitTotal > 0) {
+        const ratio = netRev / splitTotal;
+        parts.forEach(([channel, amt]) => {
+          if (amt > 0) {
+            if (!paymentBreakdown[channel]) {
+              paymentBreakdown[channel] = { count: 0, total: 0 };
+            }
+            paymentBreakdown[channel].count += 1;
+            paymentBreakdown[channel].total += Math.round(amt * ratio);
+          }
+        });
+        return;
+      }
+    }
     const m = s.paymentMethod;
     if (!paymentBreakdown[m]) {
       paymentBreakdown[m] = { count: 0, total: 0 };
     }
     paymentBreakdown[m].count += 1;
-    paymentBreakdown[m].total += s.grandTotal;
+    paymentBreakdown[m].total += netRev;
   });
 
-  // Top selling products
+  // Top selling products (excluding refunded quantities)
   const productSalesMap: Record<string, { product: Product; quantity: number; revenue: number }> = {};
-  sales.filter(s => s.status === 'completed').forEach(sale => {
+  sales.filter(isRevenueBearingSale).forEach(sale => {
     sale.items.forEach(item => {
+      const activeQty = getSaleItemActiveQuantity(item);
+      if (activeQty <= 0) return;
       if (!productSalesMap[item.productId]) {
         const prod = products.find(p => p.id === item.productId) || {
           id: item.productId,
@@ -151,8 +188,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
         } as Product;
         productSalesMap[item.productId] = { product: prod, quantity: 0, revenue: 0 };
       }
-      productSalesMap[item.productId].quantity += item.quantity;
-      productSalesMap[item.productId].revenue += item.finalPrice;
+      productSalesMap[item.productId].quantity += activeQty;
+      productSalesMap[item.productId].revenue += getSaleItemNetRevenue(item);
     });
   });
 
@@ -160,15 +197,14 @@ export const Dashboard: React.FC<DashboardProps> = ({
     .sort((a, b) => b.revenue - a.revenue)
     .slice(0, 5);
 
-  // Last 7 days revenue trend calculation
+  // Last 7 days revenue trend calculation (in Myanmar Standard Time)
   const last7Days: { dateStr: string; label: string; revenue: number; orders: number }[] = [];
   for (let i = 6; i >= 0; i--) {
-    const d = new Date();
-    d.setDate(d.getDate() - i);
-    const dateKey = d.toISOString().split('T')[0];
-    const dayName = i === 0 ? 'Today' : d.toLocaleDateString('en-US', { weekday: 'short' });
-    const daySales = sales.filter(s => s.date.startsWith(dateKey) && s.status === 'completed');
-    const dayRev = daySales.reduce((acc, s) => acc + s.grandTotal, 0);
+    const d = new Date(Date.now() - i * 24 * 60 * 60 * 1000);
+    const dateKey = toMmtDateString(d);
+    const dayName = i === 0 ? 'Today' : d.toLocaleDateString('en-US', { timeZone: 'Asia/Yangon', weekday: 'short' });
+    const daySales = sales.filter(s => toMmtDateString(s.date) === dateKey && isRevenueBearingSale(s));
+    const dayRev = daySales.reduce((acc, s) => acc + getSaleNetRevenue(s), 0);
     last7Days.push({
       dateStr: dateKey,
       label: dayName,
@@ -204,7 +240,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
             )}
           </div>
           <p className="text-xs text-slate-500 mt-0.5">
-            {isBurmese ? 'လော့ဂ်အင်ဝင်ထားသူ' : 'Logged in as'}: <strong className="text-slate-800">{settings.currentStaffName}</strong> ({settings.currentStaffRole}) • {isBurmese ? 'ယနေ့ရက်စွဲ' : 'Today'}: {new Date().toLocaleDateString(isBurmese ? 'my-MM' : 'en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' })}
+            {isBurmese ? 'လော့ဂ်အင်ဝင်ထားသူ' : 'Logged in as'}: <strong className="text-slate-800">{settings.currentStaffName}</strong> ({settings.currentStaffRole}) • {isBurmese ? 'ယနေ့ရက်စွဲ' : 'Today'}: {new Date().toLocaleDateString(isBurmese ? 'my-MM' : 'en-US', { timeZone: 'Asia/Yangon', weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' })}
           </p>
         </div>
 
@@ -593,11 +629,11 @@ export const Dashboard: React.FC<DashboardProps> = ({
               <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
             </div>
             <p className="text-2xl font-black text-emerald-400">
-              {formatAmount(cashDrawer.expectedInDrawer, settings.currencySymbol)}
+              {formatAmount(currentLiveDrawer.expectedInDrawer, settings.currencySymbol)}
             </p>
           </div>
           <div className="flex items-center justify-between text-[11px] text-slate-400 mt-2 pt-2 border-t border-slate-800">
-            <span>{isBurmese ? 'မတည်ငွေ:' : 'Float:'} {formatAmount(cashDrawer.openingBalance || cashDrawer.openingFloat, settings.currencySymbol)}</span>
+            <span>{isBurmese ? 'မတည်ငွေ:' : 'Float:'} {formatAmount(currentLiveDrawer.openingBalance || currentLiveDrawer.openingFloat, settings.currencySymbol)}</span>
             <AppLink 
               tab="cash_drawer"
               toTab={onNavigateTab}
@@ -692,7 +728,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
             ) : (
               Object.entries(paymentBreakdown).map(([method, data]) => {
                 const info = getPaymentMethodInfo(method as any);
-                const totalSalesAmount = sales.filter(s => s.status === 'completed').reduce((acc, s) => acc + s.grandTotal, 0) || 1;
+                const totalSalesAmount = sales.filter(isRevenueBearingSale).reduce((acc, s) => acc + getSaleNetRevenue(s), 0) || 1;
                 const percent = Math.round((data.total / totalSalesAmount) * 100);
 
                 return (
@@ -722,7 +758,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
             <span>{isBurmese ? 'စုစုပေါင်း ဝင်ငွေ:' : 'Total Inflow:'}</span>
             <span className="font-bold text-slate-900 font-mono">
               {formatAmount(
-                sales.filter(s => s.status === 'completed').reduce((a, s) => a + s.grandTotal, 0),
+                sales.filter(isRevenueBearingSale).reduce((a, s) => a + getSaleNetRevenue(s), 0),
                 settings.currencySymbol
               )}
             </span>

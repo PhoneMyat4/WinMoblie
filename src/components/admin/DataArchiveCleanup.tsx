@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { authenticatedFetch } from '../../utils/apiClient';
 import { StorageService } from '../../utils/storage';
+import { toMmtDateString } from '../../utils/formatters';
 import { Sale, ShopSettings } from '../../types';
 
 interface DataArchiveCleanupProps {
@@ -58,14 +59,14 @@ export const DataArchiveCleanup: React.FC<DataArchiveCleanupProps> = ({
   const defaultEndDate = () => {
     const d = new Date();
     d.setDate(d.getDate() - 90);
-    return d.toISOString().split('T')[0];
+    return toMmtDateString(d);
   };
 
   // Default start date: 2 years ago
   const defaultStartDate = () => {
     const d = new Date();
     d.setFullYear(d.getFullYear() - 2);
-    return d.toISOString().split('T')[0];
+    return toMmtDateString(d);
   };
 
   const [startDate, setStartDate] = useState<string>(defaultStartDate());
@@ -129,8 +130,8 @@ export const DataArchiveCleanup: React.FC<DataArchiveCleanupProps> = ({
     const start = new Date(today);
     start.setFullYear(today.getFullYear() - 3);
 
-    setStartDate(start.toISOString().split('T')[0]);
-    setEndDate(end.toISOString().split('T')[0]);
+    setStartDate(toMmtDateString(start));
+    setEndDate(toMmtDateString(end));
     setScanPreview(null);
     setScanMessage(null);
     setErrorMessage(null);
@@ -237,8 +238,8 @@ export const DataArchiveCleanup: React.FC<DataArchiveCleanupProps> = ({
       // Log in client audit logs
       try {
         StorageService.addAuditLog({
-          actionType: 'SETTINGS_CHANGED' as any,
-          category: 'system' as any,
+          actionType: 'DATA_ARCHIVED',
+          category: 'system',
           severity: 'warning',
           summary: `Archived ${data.archivedCount || data.count} sales records to Cloud Storage (${data.storagePath}) and cleaned up Firestore space.`,
           details: {

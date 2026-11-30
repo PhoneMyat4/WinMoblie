@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { StaffUser, ProductCategory, StaffRole, RolePermissions, ShopSettings } from '../../types';
+import { StaffUser, ProductCategory, StaffRole, RolePermissions, ShopSettings, ExpenseRecord, ExpenseFundingSource, PaymentMethod } from '../../types';
 import { 
   Settings, 
   Plus, 
@@ -19,8 +19,9 @@ import {
 } from 'lucide-react';
 import { getEffectiveUserPermissions } from '../../utils/permissionUtils';
 import { exportReportToPdf } from '../../utils/pdfExportUtils';
-import { formatCurrency } from '../../utils/formatters';
+import { formatCurrency, toMmtDateString } from '../../utils/formatters';
 import { AuditLogger } from '../../utils/auditLogger';
+import { StorageService } from '../../utils/storage';
 
 const PRODUCT_CATEGORIES: { id: ProductCategory; label: string }[] = [
   { id: 'brand_new_phones', label: 'Brand New Phones' },
@@ -57,6 +58,9 @@ interface PayrollRecord {
   isPaid: boolean;
   paidAt?: string;
   paidBy?: string;
+  linkedExpenseId?: string;
+  fundingSource?: ExpenseFundingSource;
+  paymentMethod?: PaymentMethod;
 }
 
 interface StaffPayrollDashboardProps {
@@ -72,15 +76,20 @@ type PendingPayrollAction =
   | { type: 'reopen_paid'; record: PayrollRecord }
   | null;
 
+const getCurrentMmtMonth = (): string => toMmtDateString(new Date()).slice(0, 7);
+
 const getNextAvailablePeriod = (existingPeriods: string[]): string => {
   const used = new Set(existingPeriods);
-  const base = new Date();
+  const currentMonthStr = getCurrentMmtMonth();
+  const [yrStr, moStr] = currentMonthStr.split('-');
+  const baseYear = Number(yrStr) || new Date().getFullYear();
+  const baseMonthIdx = (Number(moStr) || (new Date().getMonth() + 1)) - 1;
   for (let offset = 0; offset < 24; offset++) {
-    const candidate = new Date(base.getFullYear(), base.getMonth() - offset, 1);
+    const candidate = new Date(baseYear, baseMonthIdx - offset, 1);
     const period = `${candidate.getFullYear()}-${String(candidate.getMonth() + 1).padStart(2, '0')}`;
     if (!used.has(period)) return period;
   }
-  return new Date().toISOString().slice(0, 7);
+  return currentMonthStr;
 };
 
 export function StaffPayrollDashboard({ 
@@ -93,6 +102,9 @@ export function StaffPayrollDashboard({
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [payrollBanner, setPayrollBanner] = useState<{ type: 'error' | 'success'; message: string } | null>(null);
   const [pendingAction, setPendingAction] = useState<PendingPayrollAction>(null);
+  const [postExpenseOnPay, setPostExpenseOnPay] = useState<boolean>(true);
+  const [payoutFundingSource, setPayoutFundingSource] = useState<ExpenseFundingSource>('revenue_cash');
+  const [payoutMethod, setPayoutMethod] = useState<PaymentMethod>('cash');
   
   // Keep selectedStaffId valid whenever staffUsers list changes
   useEffect(() => {
@@ -109,7 +121,7 @@ export function StaffPayrollDashboard({
   const [allKpiSettings, setAllKpiSettings] = useState<MonthlyKpiSettings>({});
   
   // Local state for modal before saving
-  const [kpiModalMonth, setKpiModalMonth] = useState<string>(new Date().toISOString().slice(0, 7));
+  const [kpiModalMonth, setKpiModalMonth] = useState<string>(() => getCurrentMmtMonth());
   const [draftKpiSettings, setDraftKpiSettings] = useState<KpiSettings>({});
   
   // Array of payroll records with persistent storage (no mock/demo seeding)
@@ -150,16 +162,32 @@ export function StaffPayrollDashboard({
     }
   }, [payrollRecords]);
 
-  // Load KPI settings from localStorage on mount
+  // Load KPI settings from localStorage on mount & keep synced on backup/reset events
   useEffect(() => {
-    try {
-      const stored = localStorage.getItem('staff_monthly_kpi_settings');
-      if (stored) {
-        setAllKpiSettings(JSON.parse(stored));
+    const loadFromStorage = () => {
+      try {
+        const storedKpi = localStorage.getItem('staff_monthly_kpi_settings');
+        if (storedKpi) {
+          setAllKpiSettings(JSON.parse(storedKpi));
+        }
+        const storedPay = localStorage.getItem('staff_payroll_records');
+        if (storedPay) {
+          const parsed = JSON.parse(storedPay);
+          if (Array.isArray(parsed)) setPayrollRecords(parsed);
+        }
+      } catch (e) {
+        console.error(e);
       }
-    } catch (e) {
-      console.error(e);
-    }
+    };
+    loadFromStorage();
+    const onGlobalUpdate = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (detail?.key === 'ALL_IMPORTED' || detail?.key === 'ALL_RESET') {
+        loadFromStorage();
+      }
+    };
+    window.addEventListener('mobileshop_data_updated', onGlobalUpdate);
+    return () => window.removeEventListener('mobileshop_data_updated', onGlobalUpdate);
   }, []);
 
   const showBanner = (type: 'error' | 'success', message: string) => {
@@ -172,7 +200,7 @@ export function StaffPayrollDashboard({
   };
 
   const openModal = () => {
-    const defaultMonth = new Date().toISOString().slice(0, 7);
+    const defaultMonth = getCurrentMmtMonth();
     setKpiModalMonth(defaultMonth);
     setDraftKpiSettings(allKpiSettings[defaultMonth] || {});
     setIsModalOpen(true);
@@ -386,10 +414,51 @@ export function StaffPayrollDashboard({
     if (action.type === 'mark_paid') {
       const nowIso = new Date().toISOString();
       const actor = currentStaffUser?.name || settings?.currentStaffName || 'Owner';
+      let linkedExpenseId: string | undefined = undefined;
+      const effectiveMethod: PaymentMethod = payoutFundingSource === 'cash_drawer' ? 'cash' : payoutMethod;
+
+      if (postExpenseOnPay && action.netSalary > 0) {
+        const expId = `exp-payroll-${action.record.id}-${Date.now()}`;
+        const activeLocId = StorageService.getActiveLocationId();
+        const activeLocName = StorageService.getLocations().find(l => l.id === activeLocId)?.name || 'Main Store';
+        const voucherNo = `PAY-${action.record.period.replace('-', '')}-${String(Date.now()).slice(-4)}`;
+        const staffName = selectedStaff?.name || action.record.staffId;
+        const expenseRecord: ExpenseRecord = {
+          id: expId,
+          voucherNumber: voucherNo,
+          date: toMmtDateString(new Date()),
+          title: `Staff Salary (${action.record.period}): ${staffName}`,
+          category: 'staff_salary',
+          amount: Math.round(action.netSalary),
+          paymentMethod: effectiveMethod,
+          paidTo: staffName,
+          recordedBy: actor,
+          recordedById: currentStaffUser?.id,
+          deductFromCashDrawer: payoutFundingSource === 'cash_drawer',
+          fundingSource: payoutFundingSource,
+          revenueCashChannel: payoutFundingSource === 'revenue_cash' ? effectiveMethod : undefined,
+          locationId: activeLocId,
+          locationName: activeLocName,
+          notes: `Auto-posted from Staff Payroll (${action.record.period}). Basic: ${action.record.basicSalary.toLocaleString()}, Bonus: ${action.record.attendanceBonus.toLocaleString()}`,
+          isAutoGenerated: true,
+          sourceType: 'manual',
+        };
+        StorageService.saveExpense(expenseRecord, true);
+        linkedExpenseId = expId;
+      }
+
       setPayrollRecords(prev =>
         prev.map(r =>
           r.id === action.record.id
-            ? { ...r, isPaid: true, paidAt: nowIso, paidBy: actor }
+            ? {
+                ...r,
+                isPaid: true,
+                paidAt: nowIso,
+                paidBy: actor,
+                linkedExpenseId,
+                fundingSource: linkedExpenseId ? payoutFundingSource : undefined,
+                paymentMethod: linkedExpenseId ? effectiveMethod : undefined,
+              }
             : r
         )
       );
@@ -397,11 +466,16 @@ export function StaffPayrollDashboard({
         actionType: 'SETTINGS_UPDATED',
         category: 'staff_roles',
         severity: 'info',
-        summary: `Confirmed & locked paid payslip (${action.record.period}) for ${selectedStaff?.name || action.record.staffId} — Net: ${formatCurrency(action.netSalary, currencySymbol)}`,
+        summary: `Confirmed & locked paid payslip (${action.record.period}) for ${selectedStaff?.name || action.record.staffId} — Net: ${formatCurrency(action.netSalary, currencySymbol)}${linkedExpenseId ? ` (Posted to Expenses via ${payoutFundingSource === 'cash_drawer' ? 'Cash Drawer' : 'Revenue Cash'})` : ''}`,
         staffUser: currentStaffUser || null,
         details: { targetId: action.record.id, amount: action.netSalary },
       });
-      showBanner('success', `Payslip ${action.record.period} marked as Paid and locked.`);
+      showBanner(
+        'success',
+        linkedExpenseId
+          ? `Payslip ${action.record.period} marked Paid & posted to Operating Expenses (${payoutFundingSource === 'cash_drawer' ? 'Cash Drawer' : 'Revenue Cash'}).`
+          : `Payslip ${action.record.period} marked as Paid and locked.`
+      );
       return;
     }
 
@@ -410,10 +484,23 @@ export function StaffPayrollDashboard({
         showBanner('error', 'Only the Store Owner can unlock a Paid payslip back to Draft.');
         return;
       }
+      let reversedExpense = false;
+      if (action.record.linkedExpenseId) {
+        const delRes = StorageService.deleteExpense(action.record.linkedExpenseId, true);
+        reversedExpense = delRes.success;
+      }
       setPayrollRecords(prev =>
         prev.map(r =>
           r.id === action.record.id
-            ? { ...r, isPaid: false, paidAt: undefined, paidBy: undefined }
+            ? {
+                ...r,
+                isPaid: false,
+                paidAt: undefined,
+                paidBy: undefined,
+                linkedExpenseId: undefined,
+                fundingSource: undefined,
+                paymentMethod: undefined,
+              }
             : r
         )
       );
@@ -421,11 +508,16 @@ export function StaffPayrollDashboard({
         actionType: 'SETTINGS_UPDATED',
         category: 'staff_roles',
         severity: 'warning',
-        summary: `Owner unlocked paid payslip (${action.record.period}) back to Draft for ${selectedStaff?.name || action.record.staffId}`,
+        summary: `Owner unlocked paid payslip (${action.record.period}) back to Draft for ${selectedStaff?.name || action.record.staffId}${reversedExpense ? ' (Reversed linked expense voucher)' : ''}`,
         staffUser: currentStaffUser || null,
         details: { targetId: action.record.id },
       });
-      showBanner('success', `Reopened payslip ${action.record.period} to Draft.`);
+      showBanner(
+        'success',
+        reversedExpense
+          ? `Reopened payslip ${action.record.period} to Draft and reversed its linked Operating Expense voucher.`
+          : `Reopened payslip ${action.record.period} to Draft.`
+      );
     }
   };
 
@@ -886,10 +978,69 @@ export function StaffPayrollDashboard({
                     ? `This draft payslip for ${selectedStaff?.name || 'staff'} will be permanently removed.`
                     : pendingAction.type === 'mark_paid'
                       ? `Confirm net take-home payout of ${formatCurrency(pendingAction.netSalary, currencySymbol)} for ${selectedStaff?.name || 'staff'}. Once marked Paid, the payslip is locked against edits and deletion.`
-                      : `Owner override: Reopening this Paid payslip back to Draft will allow salary adjustments and will be recorded in the audit trail.`}
+                      : `Owner override: Reopening this Paid payslip back to Draft will allow salary adjustments${pendingAction.record.linkedExpenseId ? ' and reverse the linked Operating Expense voucher' : ''}.`}
                 </p>
               </div>
             </div>
+
+            {pendingAction.type === 'mark_paid' && pendingAction.netSalary > 0 && (
+              <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-2xl space-y-3 text-xs">
+                <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={postExpenseOnPay}
+                    onChange={(e) => setPostExpenseOnPay(e.target.checked)}
+                    className="mt-0.5 w-4 h-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 cursor-pointer"
+                  />
+                  <div>
+                    <span className="font-bold text-slate-900 block">
+                      Post to Operating Expenses &amp; P&amp;L (Staff Salary)
+                    </span>
+                    <span className="text-[11px] text-slate-500">
+                      Automatically logs a Staff Salary voucher so Monthly/Annual Net Profit and Running Capital stay accurate.
+                    </span>
+                  </div>
+                </label>
+
+                {postExpenseOnPay && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-slate-200">
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-700 mb-1">Funding Source</label>
+                      <select
+                        value={payoutFundingSource}
+                        onChange={(e) => {
+                          const src = e.target.value as ExpenseFundingSource;
+                          setPayoutFundingSource(src);
+                          if (src === 'cash_drawer') setPayoutMethod('cash');
+                        }}
+                        className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-slate-800"
+                      >
+                        <option value="revenue_cash">Revenue Cash / Bank Wallet</option>
+                        <option value="cash_drawer">Counter Cash Drawer</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-700 mb-1">Payment Channel</label>
+                      <select
+                        value={payoutFundingSource === 'cash_drawer' ? 'cash' : payoutMethod}
+                        disabled={payoutFundingSource === 'cash_drawer'}
+                        onChange={(e) => setPayoutMethod(e.target.value as PaymentMethod)}
+                        className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-slate-800 disabled:bg-slate-100 disabled:text-slate-500"
+                      >
+                        <option value="cash">Cash</option>
+                        <option value="kpay">KBZPay (KPay)</option>
+                        <option value="wave">Wave Money</option>
+                        <option value="kbz">KBZ Direct</option>
+                        <option value="aya">AYA Pay / Bank</option>
+                        <option value="cb">CB Pay</option>
+                        <option value="yoma">Yoma Bank</option>
+                      </select>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
               <button

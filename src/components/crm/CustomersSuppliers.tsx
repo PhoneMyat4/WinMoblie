@@ -28,7 +28,7 @@ import {
 import { Customer, Supplier, ShopSettings, Sale, PreOrder, StaffUser, StaffRole, RolePermissions } from '../../types';
 import { StorageService } from '../../utils/storage';
 import { checkUserPermission } from '../../utils/permissionUtils';
-import { formatCurrency, formatDate } from '../../utils/formatters';
+import { formatCurrency, formatDate, toMmtDateString } from '../../utils/formatters';
 import { openWhatsAppChat } from '../../utils/whatsapp';
 import { CustomerDetailsView } from './CustomerDetailsView';
 
@@ -130,8 +130,76 @@ export const CustomersSuppliers: React.FC<CustomersSuppliersProps> = ({
     return s.name.toLowerCase().includes(q) || s.phone.includes(q) || contact.toLowerCase().includes(q);
   });
 
-  const totalPayableToSuppliers = suppliers.reduce((sum, s) => sum + (s.balanceDue ?? s.balancePayable ?? 0), 0);
-  const totalCustomerLifetimeSpend = customers.reduce((sum, c) => sum + c.totalSpent, 0);
+  // Live Purchase Orders reconciliation for Suppliers Accounts Payable
+  const allPurchases = useMemo(() => StorageService.getPurchases(), [creditDataTick]);
+  const supplierApMap = useMemo(() => {
+    const map = new Map<string, { poCount: number; unpaidPoCount: number; livePayable: number }>();
+    suppliers.forEach(sup => {
+      const supId = sup.id.toLowerCase();
+      const supName = sup.name.trim().toLowerCase();
+      let poCount = 0;
+      let unpaidPoCount = 0;
+      let livePayable = 0;
+
+      allPurchases.forEach(po => {
+        if (po.status === 'cancelled') return;
+        const matches =
+          (po.supplierId && po.supplierId.toLowerCase() === supId) ||
+          (!po.supplierId && po.supplierName && po.supplierName.trim().toLowerCase() === supName);
+        if (!matches) return;
+        poCount++;
+        const due = Math.max(0, Math.round(Number(po.balanceDue ?? ((po.grandTotal || 0) - (po.amountPaid || 0))) || 0));
+        if (due > 0 && po.paymentStatus !== 'paid') {
+          unpaidPoCount++;
+          livePayable += due;
+        }
+      });
+
+      map.set(sup.id, { poCount, unpaidPoCount, livePayable });
+    });
+    return map;
+  }, [suppliers, allPurchases]);
+
+  // Live Customer Net Spend & Visits computed from Sales (matching CustomerDetailsView)
+  const customerSalesStatsMap = useMemo(() => {
+    const map = new Map<string, { liveSpent: number; liveVisits: number; matchedAny: boolean }>();
+    customers.forEach(cust => {
+      const custId = cust.id.toLowerCase();
+      const custPhone = normalizePhone(cust.phone);
+      const custName = cust.name.trim().toLowerCase();
+      let liveSpent = 0;
+      let liveVisits = 0;
+      let matchedAny = false;
+
+      sales.forEach(s => {
+        const matched = s.customerId
+          ? s.customerId.toLowerCase() === custId
+          : (custPhone && s.customerPhone && normalizePhone(s.customerPhone) === custPhone) ||
+            (s.customerName && custName && custName !== 'walk-in customer' && s.customerName.trim().toLowerCase() === custName);
+
+        if (!matched) return;
+        matchedAny = true;
+        if (s.status === 'voided' || s.status === 'refunded') return;
+        const netTotal = Math.max(0, Math.round((Number(s.grandTotal) || 0) - (Number(s.totalRefundedAmount) || 0)));
+        liveSpent += netTotal;
+        liveVisits += 1;
+      });
+
+      map.set(cust.id, { liveSpent, liveVisits, matchedAny });
+    });
+    return map;
+  }, [customers, sales]);
+
+  const totalPayableToSuppliers = suppliers.reduce((sum, s) => {
+    const ap = supplierApMap.get(s.id);
+    const liveBalance = ap && ap.poCount > 0 ? ap.livePayable : (s.balanceDue ?? s.balancePayable ?? 0);
+    return sum + liveBalance;
+  }, 0);
+
+  const totalCustomerLifetimeSpend = customers.reduce((sum, c) => {
+    const stats = customerSalesStatsMap.get(c.id);
+    return sum + (stats?.matchedAny ? stats.liveSpent : c.totalSpent);
+  }, 0);
 
   // Live Credit Balance mapping to customers
   const allCreditSales = useMemo(() => StorageService.getCreditSales(), [creditDataTick]);
@@ -252,7 +320,7 @@ export const CustomersSuppliers: React.FC<CustomersSuppliersProps> = ({
       loyaltyPoints: 0,
       totalSpent: 0,
       totalVisits: 0,
-      createdAt: new Date().toISOString().split('T')[0],
+      createdAt: toMmtDateString(new Date()),
     };
 
     onSaveCustomer(newCust);
@@ -579,6 +647,9 @@ export const CustomersSuppliers: React.FC<CustomersSuppliersProps> = ({
                     const custOrders = customerPreOrdersMap.get(cust.id) || [];
                     const hasActivePreOrder = custOrders.some(po => po.status === 'Pending' || po.status === 'Stock Arrived');
                     const liveDebt = customerCreditMap.get(cust.id) ?? cust.outstandingCreditBalance ?? 0;
+                    const salesStats = customerSalesStatsMap.get(cust.id);
+                    const displaySpent = salesStats?.matchedAny ? salesStats.liveSpent : cust.totalSpent;
+                    const displayVisits = salesStats?.matchedAny ? salesStats.liveVisits : cust.totalVisits;
 
                     return (
                       <tr key={cust.id} className="hover:bg-slate-50/80 transition-colors">
@@ -642,11 +713,11 @@ export const CustomersSuppliers: React.FC<CustomersSuppliersProps> = ({
                         </td>
 
                         <td className="py-3 px-4 text-right font-black text-slate-900">
-                          {formatCurrency(cust.totalSpent, settings.currencySymbol)}
+                          {formatCurrency(displaySpent, settings.currencySymbol)}
                         </td>
 
                         <td className="py-3 px-4 text-center font-semibold text-slate-600">
-                          {cust.totalVisits}
+                          {displayVisits}
                         </td>
 
                         <td className="py-3 px-4 text-center">
@@ -722,10 +793,28 @@ export const CustomersSuppliers: React.FC<CustomersSuppliersProps> = ({
                     </td>
                   </tr>
                 ) : (
-                  filteredSuppliers.map(sup => (
+                  filteredSuppliers.map(sup => {
+                    const apInfo = supplierApMap.get(sup.id);
+                    const displayBalance = apInfo && apInfo.poCount > 0
+                      ? apInfo.livePayable
+                      : (sup.balanceDue ?? sup.balancePayable ?? 0);
+
+                    return (
                     <tr key={sup.id} className="hover:bg-slate-50/80 transition-colors">
                       <td className="py-3 px-4">
                         <p className="font-bold text-slate-900">{sup.name}</p>
+                        {apInfo && apInfo.poCount > 0 && (
+                          <div className="flex items-center gap-1.5 mt-0.5">
+                            <span className="text-[10px] font-semibold text-slate-500">
+                              {apInfo.poCount} PO{apInfo.poCount > 1 ? 's' : ''}
+                            </span>
+                            {apInfo.unpaidPoCount > 0 && (
+                              <span className="px-1.5 py-0.2 rounded bg-rose-50 text-rose-700 border border-rose-200 text-[9px] font-bold">
+                                {apInfo.unpaidPoCount} Unpaid
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-4 font-medium text-slate-700">
                         {sup.contactPerson || sup.name}
@@ -738,7 +827,7 @@ export const CustomersSuppliers: React.FC<CustomersSuppliersProps> = ({
                         {sup.address || '—'}
                       </td>
                       <td className="py-3 px-4 text-right font-black text-rose-700">
-                        {formatCurrency(sup.balanceDue ?? sup.balancePayable ?? 0, settings.currencySymbol)}
+                        {formatCurrency(displayBalance, settings.currencySymbol)}
                       </td>
                       <td className="py-3 px-4 text-center">
                         <div className="flex items-center justify-center gap-1.5">
@@ -771,7 +860,8 @@ export const CustomersSuppliers: React.FC<CustomersSuppliersProps> = ({
                         </div>
                       </td>
                     </tr>
-                  ))
+                    );
+                  })
                 )}
               </tbody>
             </table>

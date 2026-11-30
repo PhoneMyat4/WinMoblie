@@ -12,6 +12,8 @@ import {
   ExpenseRecord
 } from '../types';
 import { canonicalCategory } from '../data/categoryTaxonomy';
+import { getProductTotalStockCostValuation } from './capitalUtils';
+import { toMmtDateString } from './formatters';
 import {
   resolveSaleItemUnitCost,
   isRevenueBearingSale,
@@ -358,7 +360,7 @@ export function calculateInventoryAging(
     }
 
     const diffDays = Math.max(0, Math.floor((now - receivedTime) / (1000 * 60 * 60 * 24)));
-    const totalCost = p.costPrice * p.stock;
+    const totalCost = getProductTotalStockCostValuation(p);
     const totalRev = p.sellingPrice * p.stock;
 
     let bucket: '0_30' | '31_60' | '61_90' | '90_plus' = '0_30';
@@ -643,13 +645,13 @@ export function calculateShiftReconciliation(
   actualCountedInput?: number,
   denominationsInput?: DenominationCount[]
 ): ShiftReconciliationRecord {
-  const targetDate = shiftDateStr.slice(0, 10);
+  const targetDate = toMmtDateString(shiftDateStr);
 
   // 1. Filter non-voided sales on that date for inflow tracking; net revenue sums completed + partially refunded
-  const daySales = sales.filter(s => s.date.slice(0, 10) === targetDate && s.status !== 'voided');
+  const daySales = sales.filter(s => toMmtDateString(s.date) === targetDate && s.status !== 'voided');
   const dayActiveSales = daySales.filter(s => isRevenueBearingSale(s));
   const dayRefunds = sales.filter(
-    s => (s.status === 'refunded' || s.status === 'partially_refunded') && s.refundedAt && s.refundedAt.slice(0, 10) === targetDate
+    s => (s.status === 'refunded' || s.status === 'partially_refunded') && s.refundedAt && toMmtDateString(s.refundedAt) === targetDate
   );
 
   let cashSalesTotal = 0;
@@ -713,6 +715,18 @@ export function calculateShiftReconciliation(
           digitalSales.kbz += details.kbzAmount;
           digitalSales.totalDigital += details.kbzAmount;
         }
+        if (details.ayaAmount) {
+          digitalSales.aya += details.ayaAmount;
+          digitalSales.totalDigital += details.ayaAmount;
+        }
+        if (details.cbAmount) {
+          digitalSales.cb += details.cbAmount;
+          digitalSales.totalDigital += details.cbAmount;
+        }
+        if (details.yomaAmount) {
+          digitalSales.yoma += details.yomaAmount;
+          digitalSales.totalDigital += details.yomaAmount;
+        }
       } else {
         digitalSales.split += s.amountPaid;
         digitalSales.totalDigital += s.amountPaid;
@@ -720,46 +734,73 @@ export function calculateShiftReconciliation(
     }
   });
 
-  // 2. Cash In / Cash Out from manual vouchers on that date (use explicit entryType === 'manual' with legacy prefix fallback)
+  // 2. Cash In / Cash Out from manual vouchers on that date (support both cashInManual/cashOutManual and unified transactions)
+  const isAutoSaleInReason = (reason: string, entryType?: string) =>
+    entryType ? entryType !== 'manual' : (
+      reason.startsWith('POS Invoice #') ||
+      reason.startsWith('Credit Down Payment #') ||
+      reason.startsWith('Credit Debt Collection #') ||
+      reason.startsWith('[Daily Sales Cash Deduction]')
+    );
+
+  const isAutoOutReason = (reason: string, entryType?: string) =>
+    entryType ? entryType !== 'manual' : (
+      reason.startsWith('[Daily Sales Cash Deduction]') ||
+      reason.startsWith('Purchase Order #') ||
+      reason.startsWith('PO #') ||
+      reason.startsWith('Refund Invoice #') ||
+      reason.startsWith('Cash Refund for Invoice #') ||
+      reason.startsWith('Refund Outflow')
+    );
+
   let manualCashInTotal = 0;
-  (cashDrawer.cashInManual || []).forEach(tx => {
-    const reason = tx.reason || '';
-    const isAutoSaleIn =
-      tx.entryType ? tx.entryType !== 'manual' : (
-        reason.startsWith('POS Invoice #') ||
-        reason.startsWith('Credit Down Payment #') ||
-        reason.startsWith('Credit Debt Collection #') ||
-        reason.startsWith('[Daily Sales Cash Deduction]')
-      );
-    if (tx.time && tx.time.slice(0, 10) === targetDate && !isAutoSaleIn) {
-      manualCashInTotal += Math.round(Number(tx.amount) || 0);
-    }
-  });
+  const cashInManualList = cashDrawer.cashInManual || [];
+  if (cashInManualList.length > 0) {
+    cashInManualList.forEach(tx => {
+      const reason = tx.reason || '';
+      if (tx.time && toMmtDateString(tx.time) === targetDate && !isAutoSaleInReason(reason, tx.entryType)) {
+        manualCashInTotal += Math.round(Number(tx.amount) || 0);
+      }
+    });
+  } else if (Array.isArray(cashDrawer.transactions)) {
+    cashDrawer.transactions.forEach(tx => {
+      if (tx.type !== 'cash_in') return;
+      const reason = tx.description || (tx as any).reason || '';
+      const txTime = tx.timestamp || '';
+      if ((!txTime || toMmtDateString(txTime) === targetDate) && !isAutoSaleInReason(reason, tx.entryType)) {
+        manualCashInTotal += Math.round(Number(tx.amount) || 0);
+      }
+    });
+  }
 
   let manualCashOutTotal = 0;
-  (cashDrawer.cashOutManual || []).forEach(tx => {
-    const reason = tx.reason || '';
-    const isAutoExpenseOrRefundOut =
-      tx.entryType ? tx.entryType !== 'manual' : (
-        reason.startsWith('[Daily Sales Cash Deduction]') ||
-        reason.startsWith('Purchase Order #') ||
-        reason.startsWith('PO #') ||
-        reason.startsWith('Refund Invoice #') ||
-        reason.startsWith('Cash Refund for Invoice #') ||
-        reason.startsWith('Refund Outflow')
-      );
-    if (tx.time && tx.time.slice(0, 10) === targetDate && !isAutoExpenseOrRefundOut) {
-      manualCashOutTotal += Math.round(Number(tx.amount) || 0);
-    }
-  });
+  const cashOutManualList = cashDrawer.cashOutManual || [];
+  if (cashOutManualList.length > 0) {
+    cashOutManualList.forEach(tx => {
+      const reason = tx.reason || '';
+      if (tx.time && toMmtDateString(tx.time) === targetDate && !isAutoOutReason(reason, tx.entryType)) {
+        manualCashOutTotal += Math.round(Number(tx.amount) || 0);
+      }
+    });
+  } else if (Array.isArray(cashDrawer.transactions)) {
+    cashDrawer.transactions.forEach(tx => {
+      if (tx.type !== 'cash_out') return;
+      const reason = tx.description || (tx as any).reason || '';
+      const txTime = tx.timestamp || '';
+      if ((!txTime || toMmtDateString(txTime) === targetDate) && !isAutoOutReason(reason, tx.entryType)) {
+        manualCashOutTotal += Math.round(Number(tx.amount) || 0);
+      }
+    });
+  }
 
-  // 3. Cash Expenses on that date (only from Cash Drawer, not Revenue Cash reserves)
+  // 3. Cash Expenses on that date (only from Cash Drawer, excluding non-cash inventory asset write-offs)
   let expensesCashTotal = 0;
   expenses.forEach(exp => {
+    if (exp.isInventoryAssetLoss) return;
     const isDrawerExpense = exp.fundingSource === 'cash_drawer' || 
       (exp.fundingSource !== 'revenue_cash' && (exp.paymentMethod === 'cash' || exp.deductFromCashDrawer));
 
-    if (exp.date && exp.date.slice(0, 10) === targetDate && isDrawerExpense) {
+    if (exp.date && toMmtDateString(exp.date) === targetDate && isDrawerExpense) {
       expensesCashTotal += Math.round(Number(exp.amount) || 0);
     }
   });

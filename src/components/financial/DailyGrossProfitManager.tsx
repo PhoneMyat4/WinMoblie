@@ -62,7 +62,8 @@ import {
   formatDate, 
   formatDateTime, 
   getCategoryLabel, 
-  getPaymentMethodInfo 
+  getPaymentMethodInfo,
+  toMmtDateString
 } from '../../utils/formatters';
 import {
   exportToCsv,
@@ -135,10 +136,10 @@ export const DailyGrossProfitManager: React.FC<DailyGrossProfitManagerProps> = (
     }
   }, [initialScope]);
 
-  // Selected date in YYYY-MM-DD
+  // Selected date in YYYY-MM-DD (MMT)
   const [selectedDate, setSelectedDate] = useState<string>(() => {
     if (initialDate) return initialDate;
-    return new Date().toISOString().slice(0, 10);
+    return toMmtDateString();
   });
 
   const [activeTab, setActiveTab] = useState<ProfitViewTab>('overview');
@@ -149,24 +150,24 @@ export const DailyGrossProfitManager: React.FC<DailyGrossProfitManagerProps> = (
   const [isPrintModalOpen, setIsPrintModalOpen] = useState(false);
   const [isPdfMenuOpen, setIsPdfMenuOpen] = useState(false);
 
-  // Quick Date Navigation
+  // Quick Date Navigation (pure calendar math on YYYY-MM-DD, timezone-safe)
   const handleShiftDate = (days: number) => {
-    const d = new Date(selectedDate);
-    d.setDate(d.getDate() + days);
-    setSelectedDate(d.toISOString().slice(0, 10));
+    const parts = selectedDate.split('-').map(Number);
+    if (parts.length === 3 && !parts.some(Number.isNaN)) {
+      const d = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2] + days));
+      setSelectedDate(d.toISOString().slice(0, 10));
+    }
   };
 
   const handleSetToday = () => {
-    setSelectedDate(new Date().toISOString().slice(0, 10));
+    setSelectedDate(toMmtDateString());
   };
 
   const handleSetYesterday = () => {
-    const d = new Date();
-    d.setDate(d.getDate() - 1);
-    setSelectedDate(d.toISOString().slice(0, 10));
+    setSelectedDate(toMmtDateString(new Date(Date.now() - 86400000)));
   };
 
-  const isToday = selectedDate === new Date().toISOString().slice(0, 10);
+  const isToday = selectedDate === toMmtDateString();
 
   // Formatted display date
   const displayFormattedDate = useMemo(() => {

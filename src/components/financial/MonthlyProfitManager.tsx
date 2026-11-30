@@ -68,7 +68,7 @@ import {
   AppTab,
   MonthlyCapitalSnapshot,
 } from '../../types';
-import { formatCurrency } from '../../utils/formatters';
+import { formatCurrency, toMmtDateString } from '../../utils/formatters';
 import { canonicalCategory, CANONICAL_CATEGORIES } from '../../data/categoryTaxonomy';
 import { StorageService } from '../../utils/storage';
 import { calculateRunningCapital, calculateCapitalMatchNetProfit } from '../../utils/capitalUtils';
@@ -242,10 +242,10 @@ export const MonthlyProfitManager: React.FC<MonthlyProfitManagerProps> = ({
     return map;
   }, [products]);
 
-  // Helper to calculate financials for any specific month
+  // Helper to calculate financials for any specific month (using Myanmar Standard Time)
   const calculateMonthFinancials = (monthYM: string) => {
-    const mSales = sales.filter(s => isRevenueBearingSale(s) && s.date && s.date.startsWith(monthYM));
-    const mExpenses = expenses.filter(e => e.date && e.date.startsWith(monthYM));
+    const mSales = sales.filter(s => isRevenueBearingSale(s) && s.date && toMmtDateString(s.date).startsWith(monthYM));
+    const mExpenses = expenses.filter(e => e.date && toMmtDateString(e.date).startsWith(monthYM));
 
     let grossRevenue = 0;
     let totalCogs = 0;
@@ -459,8 +459,8 @@ export const MonthlyProfitManager: React.FC<MonthlyProfitManagerProps> = ({
       cumulativeNetProfit: number;
     }[] = [];
 
-    const monthSales = sales.filter(s => isRevenueBearingSale(s) && s.date && s.date.startsWith(selectedMonth));
-    const monthExpenses = expenses.filter(e => e.date && e.date.startsWith(selectedMonth));
+    const monthSales = sales.filter(s => isRevenueBearingSale(s) && s.date && toMmtDateString(s.date).startsWith(selectedMonth));
+    const monthExpenses = expenses.filter(e => e.date && toMmtDateString(e.date).startsWith(selectedMonth));
 
     let runningCumulativeProfit = 0;
 
@@ -468,8 +468,8 @@ export const MonthlyProfitManager: React.FC<MonthlyProfitManagerProps> = ({
       const dayStr = String(d).padStart(2, '0');
       const fullDateStr = `${selectedMonth}-${dayStr}`;
 
-      const daySales = monthSales.filter(s => s.date.startsWith(fullDateStr));
-      const dayExpenses = monthExpenses.filter(e => e.date.startsWith(fullDateStr));
+      const daySales = monthSales.filter(s => toMmtDateString(s.date) === fullDateStr);
+      const dayExpenses = monthExpenses.filter(e => toMmtDateString(e.date) === fullDateStr);
 
       let dayRev = 0;
       let dayCogs = 0;
@@ -506,7 +506,7 @@ export const MonthlyProfitManager: React.FC<MonthlyProfitManagerProps> = ({
 
   // 3. Category Profitability Breakdown
   const categoryBreakdown = useMemo(() => {
-    const monthSales = sales.filter(s => isRevenueBearingSale(s) && s.date && s.date.startsWith(selectedMonth));
+    const monthSales = sales.filter(s => isRevenueBearingSale(s) && s.date && toMmtDateString(s.date).startsWith(selectedMonth));
     
     // Category aggregation accumulator
     const stats: Record<string, {
@@ -579,7 +579,7 @@ export const MonthlyProfitManager: React.FC<MonthlyProfitManagerProps> = ({
 
   // 4. Staff Performance & Commission Leaderboard
   const staffLeaderboard = useMemo(() => {
-    const monthSales = sales.filter(s => isRevenueBearingSale(s) && s.date && s.date.startsWith(selectedMonth));
+    const monthSales = sales.filter(s => isRevenueBearingSale(s) && s.date && toMmtDateString(s.date).startsWith(selectedMonth));
 
     // Map by cashier identifier
     const staffMap = new Map<string, {
@@ -729,14 +729,16 @@ export const MonthlyProfitManager: React.FC<MonthlyProfitManagerProps> = ({
       ])
     ];
 
-    const csvContent = 'data:text/csv;charset=utf-8,' + rows.map(e => e.join(',')).join('\n');
-    const encodedUri = encodeURI(csvContent);
+    const csvString = '\uFEFF' + rows.map(e => e.join(',')).join('\n');
+    const blob = new Blob([csvString], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
-    link.setAttribute('href', encodedUri);
+    link.setAttribute('href', url);
     link.setAttribute('download', `monthly_profit_${selectedMonth}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   // Helper for Category Icon

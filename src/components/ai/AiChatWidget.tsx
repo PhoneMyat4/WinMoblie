@@ -39,7 +39,7 @@ import {
 import ReactMarkdown from 'react-markdown';
 import { Product, Sale, ExpenseRecord, PurchaseRecord, CashDrawerRecord, StockAdjustment, ShopSettings, StaffUser, StaffRole, RolePermissions, FacebookAdPostRecord } from '../../types';
 import { StorageService } from '../../utils/storage';
-import { formatCurrency, getRoleBadgeClass } from '../../utils/formatters';
+import { formatCurrency, getRoleBadgeClass, toMmtDateString } from '../../utils/formatters';
 import { compressImageForOcr } from '../../utils/boxScannerService';
 import { authenticatedFetch } from '../../utils/apiClient';
 import confetti from 'canvas-confetti';
@@ -273,6 +273,8 @@ export const AiChatWidget: React.FC<AiChatWidgetProps> = ({
   const [isProcessingFiles, setIsProcessingFiles] = useState(false);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [previewModalImage, setPreviewModalImage] = useState<{ url: string; name: string } | null>(null);
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
+  const [showClearConfirmModal, setShowClearConfirmModal] = useState(false);
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -282,13 +284,14 @@ export const AiChatWidget: React.FC<AiChatWidgetProps> = ({
   // Process selected, dropped, or pasted files
   const processFiles = async (files: File[]) => {
     if (!files || files.length === 0) return;
+    setAttachmentError(null);
     setIsProcessingFiles(true);
     const newAttachments: ChatAttachment[] = [];
 
     for (const file of files) {
       try {
         if (file.size > 15 * 1024 * 1024) {
-          alert(`File "${file.name}" exceeds the 15MB size limit. Please choose a smaller file.`);
+          setAttachmentError(`File "${file.name}" exceeds the 15MB size limit. Please choose a smaller file.`);
           continue;
         }
 
@@ -466,7 +469,7 @@ export const AiChatWidget: React.FC<AiChatWidgetProps> = ({
           },
         });
       } else if (reportType === 'inventory_catalog') {
-        const todayStr = new Date().toISOString().slice(0, 10);
+        const todayStr = toMmtDateString();
         exportReportToPdf({
           title: 'INVENTORY CATALOG & VALUATION REPORT',
           subtitle: `Store Inventory as of ${todayStr}`,
@@ -689,16 +692,19 @@ export const AiChatWidget: React.FC<AiChatWidgetProps> = ({
   };
 
   const handleClearHistory = () => {
-    if (confirm('Clear assistant conversation history?')) {
-      setMessages([
-        {
-          id: 'msg_welcome_reset',
-          role: 'assistant',
-          content: `🧹 Conversation history cleared. How can I assist you with POS reports or inventory?`,
-          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        },
-      ]);
-    }
+    setShowClearConfirmModal(true);
+  };
+
+  const confirmClearHistory = () => {
+    setMessages([
+      {
+        id: 'msg_welcome_reset',
+        role: 'assistant',
+        content: `🧹 Conversation history cleared. How can I assist you with POS reports or inventory?`,
+        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      },
+    ]);
+    setShowClearConfirmModal(false);
   };
 
   if (!isOpen) return null;
@@ -971,6 +977,22 @@ export const AiChatWidget: React.FC<AiChatWidgetProps> = ({
         </div>
       ) : (
         <>
+          {attachmentError && (
+            <div className="bg-rose-50 border-b border-rose-200 px-4 py-2 flex items-center justify-between gap-2 text-xs text-rose-700">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                <span>{attachmentError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAttachmentError(null)}
+                className="p-0.5 rounded hover:bg-rose-100 text-rose-600"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {/* API Key Missing Fallback Banner */}
           {apiKeyWarning && (
             <div className="bg-amber-500/10 border-b border-amber-500/20 px-4 py-2.5 flex items-start gap-2.5 text-xs text-amber-900">
@@ -1722,6 +1744,34 @@ export const AiChatWidget: React.FC<AiChatWidgetProps> = ({
                 alt={previewModalImage.name}
                 className="max-h-[65vh] max-w-full object-contain rounded-lg shadow-md"
               />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Clear Chat History Confirmation Modal */}
+      {showClearConfirmModal && (
+        <div className="fixed inset-0 z-[110] bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-xs w-full p-5">
+            <h3 className="text-sm font-bold text-slate-900">Clear Conversation History?</h3>
+            <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+              This will remove your current Aura Copilot chat messages from view.
+            </p>
+            <div className="flex items-center justify-end gap-2 mt-4">
+              <button
+                type="button"
+                onClick={() => setShowClearConfirmModal(false)}
+                className="px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100 rounded-lg"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={confirmClearHistory}
+                className="px-3.5 py-1.5 text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white rounded-lg"
+              >
+                Clear History
+              </button>
             </div>
           </div>
         </div>

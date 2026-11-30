@@ -59,28 +59,44 @@ export const UserManualModal: React.FC<UserManualModalProps> = ({
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [isExportingPdf, setIsExportingPdf] = useState<boolean>(false);
   const [exportSuccess, setExportSuccess] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
 
   const activeMetadata = language === 'my' ? USER_MANUAL_BURMESE_METADATA : USER_MANUAL_METADATA;
   const currentSections = language === 'my' ? USER_MANUAL_BURMESE_SECTIONS : USER_MANUAL_SECTIONS;
 
   const handleExportPdf = () => {
+    setExportError(null);
     try {
       setIsExportingPdf(true);
       setTimeout(() => {
-        if (language === 'my') {
-          exportUserManualBurmesePdf({ settings, staffName: 'Authorized Staff' });
-          setExportSuccess('မြန်မာဘာသာ အသုံးပြုသူလမ်းညွှန် PDF ပြင်ဆင်ပြီးပါပြီ။ ပရင့်ထုတ်ရန် သို့မဟုတ် PDF အဖြစ်သိမ်းရန် အသင့်ဖြစ်ပါပြီ။');
-        } else {
-          exportUserManualPdf({ settings, staffName: 'Authorized Staff' });
-          setExportSuccess('Official Operations Manual PDF generated and downloaded successfully!');
+        try {
+          if (language === 'my') {
+            exportUserManualBurmesePdf({ settings, staffName: 'Authorized Staff' });
+            setExportSuccess('မြန်မာဘာသာ အသုံးပြုသူလမ်းညွှန် PDF ပြင်ဆင်ပြီးပါပြီ။ ပရင့်ထုတ်ရန် သို့မဟုတ် PDF အဖြစ်သိမ်းရန် အသင့်ဖြစ်ပါပြီ။');
+          } else {
+            exportUserManualPdf({ settings, staffName: 'Authorized Staff' });
+            setExportSuccess('Official Operations Manual PDF generated and downloaded successfully!');
+          }
+          setTimeout(() => setExportSuccess(null), 5000);
+        } catch (innerErr) {
+          console.error('Failed to export PDF manual:', innerErr);
+          setExportError(
+            language === 'my'
+              ? 'PDF ဖိုင်ထုတ်ယူရာတွင် အခက်အခဲရှိနေပါသည်။ ထပ်မံကြိုးစားကြည့်ပါ။'
+              : 'Unable to generate PDF. Please try again.'
+          );
+        } finally {
+          setIsExportingPdf(false);
         }
-        setIsExportingPdf(false);
-        setTimeout(() => setExportSuccess(null), 5000);
       }, 250);
     } catch (err) {
       console.error('Failed to export PDF manual:', err);
       setIsExportingPdf(false);
-      alert('Unable to generate PDF. Please try again.');
+      setExportError(
+        language === 'my'
+          ? 'PDF ဖိုင်ထုတ်ယူရာတွင် အခက်အခဲရှိနေပါသည်။ ထပ်မံကြိုးစားကြည့်ပါ။'
+          : 'Unable to generate PDF. Please try again.'
+      );
     }
   };
 
@@ -227,7 +243,7 @@ export const UserManualModal: React.FC<UserManualModalProps> = ({
           </div>
         </div>
 
-        {/* Success toast if PDF was downloaded */}
+        {/* Success / Error banners for PDF export */}
         {exportSuccess && (
           <div className="bg-emerald-50 border-b border-emerald-200 px-6 py-2.5 flex items-center justify-between text-emerald-800 text-xs font-medium shrink-0 animate-in slide-in-from-top-1">
             <div className="flex items-center gap-2">
@@ -235,6 +251,22 @@ export const UserManualModal: React.FC<UserManualModalProps> = ({
               <span>{exportSuccess}</span>
             </div>
             <span className="text-[11px] text-emerald-600 font-bold">အောင်မြင်ပါသည်</span>
+          </div>
+        )}
+        {exportError && (
+          <div className="bg-rose-50 border-b border-rose-200 px-6 py-2.5 flex items-center justify-between text-rose-800 text-xs font-medium shrink-0">
+            <div className="flex items-center gap-2">
+              <HelpCircle className="w-4 h-4 text-rose-600 shrink-0" />
+              <span>{exportError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setExportError(null)}
+              className="text-rose-500 hover:text-rose-700 cursor-pointer"
+              aria-label="Dismiss error"
+            >
+              <X className="w-4 h-4" />
+            </button>
           </div>
         )}
 

@@ -18,7 +18,7 @@ import {
   Layers
 } from 'lucide-react';
 import { Product, StaffUser, ShopSettings, StoreLocation, FocDistributionRecord, ExpenseRecord } from '../../types';
-import { formatCurrency, formatImei } from '../../utils/formatters';
+import { formatCurrency, formatImei, toMmtDateString } from '../../utils/formatters';
 import { isPhoneCategory } from '../../data/categoryTaxonomy';
 import { StorageService } from '../../utils/storage';
 import { AuditLogger } from '../../utils/auditLogger';
@@ -246,16 +246,20 @@ export const FocDistributionModal: React.FC<FocDistributionModalProps> = ({
       }
       if (updatedProd.imeiPairs) {
         updatedProd.imeiPairs = updatedProd.imeiPairs.filter(p => p.imei1 !== selectedImei && p.imei2 !== selectedImei);
+        const latestRemainingPair = [...updatedProd.imeiPairs]
+          .reverse()
+          .find(p => p.costPrice !== undefined && Number(p.costPrice) >= 0);
+        if (latestRemainingPair && latestRemainingPair.costPrice !== undefined) {
+          updatedProd.costPrice = Math.round(Number(latestRemainingPair.costPrice));
+        }
       }
     }
 
-    // Save updated product
-    StorageService.saveProduct(updatedProd, activeStaffName, true);
+    // Save updated product and branch stock locally; recordStockAdjustment below executes the single atomic Firestore transaction
+    StorageService.saveProduct(updatedProd, activeStaffName, false);
+    StorageService.updateBranchStock(selectedProduct.id, selectedLocationId, -quantity, 0, false);
 
-    // Also atomically decrement branch inventory
-    StorageService.updateBranchStock(selectedProduct.id, selectedLocationId, -quantity, 0, true);
-
-    // 3. Record Stock Movement Adjustment
+    // 3. Record Stock Movement Adjustment (triggers atomic Firestore transaction across products + branch_inventory + device_units + stockAdjustments)
     StorageService.recordStockAdjustment({
       id: `adj-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
       timestamp: new Date().toISOString(),
@@ -268,6 +272,8 @@ export const FocDistributionModal: React.FC<FocDistributionModalProps> = ({
       reason: 'foc_gift',
       reasonNotes: `[FOC_GIFT] Issued ${quantity} unit(s) to ${recipientName.trim()} (#${voucherNumber} | ${finalReason})`,
       adjustedBy: activeStaffName,
+      locationId: selectedLocationId,
+      locationName: locationObj?.name || 'Main Store',
       imeiList: selectedImei ? [selectedImei] : undefined,
     });
 
@@ -276,7 +282,7 @@ export const FocDistributionModal: React.FC<FocDistributionModalProps> = ({
       const expenseItem: ExpenseRecord = {
         id: `exp-foc-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
         voucherNumber: `${settings.expensePrefix || 'EXP-'}${Date.now().toString().slice(-6)}`,
-        date: new Date().toISOString().split('T')[0],
+        date: toMmtDateString(),
         category: 'Promotions & Marketing',
         title: `FOC Gift: ${selectedProduct.name} x${quantity} to ${recipientName.trim()}`,
         amount: totalCost,
@@ -284,6 +290,7 @@ export const FocDistributionModal: React.FC<FocDistributionModalProps> = ({
         paidTo: recipientName.trim(),
         recordedBy: activeStaffName,
         deductFromCashDrawer: false,
+        locationId: selectedLocationId,
         notes: `Standalone Gift Voucher #${voucherNumber} (${finalReason}). Item retail value: ${totalRetailValue.toLocaleString()} Ks.`,
       };
       StorageService.saveExpense(expenseItem);

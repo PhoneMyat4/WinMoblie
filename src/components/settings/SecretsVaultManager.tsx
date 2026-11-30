@@ -97,6 +97,8 @@ export const SecretsVaultManager: React.FC<SecretsVaultManagerProps> = ({
     description: '',
   });
   const [showNewSecretValue, setShowNewSecretValue] = useState<boolean>(false);
+  const [secretFormError, setSecretFormError] = useState<string | null>(null);
+  const [pendingDeleteSecret, setPendingDeleteSecret] = useState<{ id: string; name: string } | null>(null);
 
   // Fetch server env status on mount
   const fetchEnvStatus = async () => {
@@ -370,8 +372,9 @@ export const SecretsVaultManager: React.FC<SecretsVaultManagerProps> = ({
   // Custom Secrets Handlers
   const handleAddCustomSecret = (e: React.FormEvent) => {
     e.preventDefault();
+    setSecretFormError(null);
     if (!newSecret.name.trim() || !newSecret.key.trim() || !newSecret.value.trim()) {
-      alert('Please provide a Secret Name, Key, and Secret Value.');
+      setSecretFormError('Please provide a Secret Name, Key, and Secret Value.');
       return;
     }
 
@@ -398,16 +401,21 @@ export const SecretsVaultManager: React.FC<SecretsVaultManagerProps> = ({
       category: 'payment',
       description: '',
     });
+    setSecretFormError(null);
     setIsAddingCustomSecret(false);
   };
 
   const handleDeleteCustomSecret = (id: string, name: string) => {
-    if (confirm(`Are you sure you want to permanently delete secret "${name}"?`)) {
-      const currentList = secrets.customSecrets || [];
-      updateSecrets({
-        customSecrets: currentList.filter((item) => item.id !== id),
-      });
-    }
+    setPendingDeleteSecret({ id, name });
+  };
+
+  const confirmDeleteCustomSecret = () => {
+    if (!pendingDeleteSecret) return;
+    const currentList = secrets.customSecrets || [];
+    updateSecrets({
+      customSecrets: currentList.filter((item) => item.id !== pendingDeleteSecret.id),
+    });
+    setPendingDeleteSecret(null);
   };
 
   const customSecretsList = secrets.customSecrets || [];
@@ -1020,12 +1028,31 @@ export const SecretsVaultManager: React.FC<SecretsVaultManagerProps> = ({
                 </div>
                 <button
                   type="button"
-                  onClick={() => setIsAddingCustomSecret(false)}
+                  onClick={() => {
+                    setSecretFormError(null);
+                    setIsAddingCustomSecret(false);
+                  }}
                   className="text-slate-400 hover:text-slate-700 p-1 rounded-lg cursor-pointer"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
+
+              {secretFormError && (
+                <div className="flex items-center justify-between gap-2 px-3 py-2 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-700 font-medium">
+                  <div className="flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                    <span>{secretFormError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSecretFormError(null)}
+                    className="text-rose-400 hover:text-rose-600 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
                 <div>
@@ -1273,6 +1300,46 @@ export const SecretsVaultManager: React.FC<SecretsVaultManagerProps> = ({
         </div>
 
       </div>
+
+      {/* Delete Secret Confirmation Modal */}
+      {pendingDeleteSecret && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
+          <div
+            className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-md w-full p-5 space-y-4"
+            role="dialog"
+            aria-modal="true"
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-rose-100 text-rose-600 flex items-center justify-center shrink-0">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div className="space-y-1">
+                <h4 className="text-sm font-bold text-slate-900">Delete Custom Secret</h4>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  Are you sure you want to permanently delete secret{' '}
+                  <span className="font-bold text-slate-900">"{pendingDeleteSecret.name}"</span>? This action cannot be undone.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setPendingDeleteSecret(null)}
+                className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={confirmDeleteCustomSecret}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer"
+              >
+                Delete Secret
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

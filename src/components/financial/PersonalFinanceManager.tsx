@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { 
   Coins, 
   Plus, 
@@ -30,7 +30,8 @@ import {
   Info,
   Phone,
   Sparkles,
-  RefreshCw
+  RefreshCw,
+  X
 } from 'lucide-react';
 import { 
   PersonalTransaction, 
@@ -44,7 +45,7 @@ import {
   Sale,
   ExpenseRecord
 } from '../../types';
-import { formatCurrency, formatDate } from '../../utils/formatters';
+import { formatCurrency, formatDate, toMmtDateString } from '../../utils/formatters';
 import { StorageService } from '../../utils/storage';
 import { calculateRunningCapital } from '../../utils/capitalUtils';
 import { PERSONAL_CATEGORIES } from '../../data/initialPersonalFinance';
@@ -83,6 +84,18 @@ export const PersonalFinanceManager: React.FC<PersonalFinanceManagerProps> = ({
   const [savingsGoals, setSavingsGoals] = useState<PersonalSavingsGoal[]>(() => StorageService.getPersonalSavingsGoals());
   const [debts, setDebts] = useState<PersonalDebtIOU[]>(() => StorageService.getPersonalDebts());
 
+  // Subscribe to cross-tab / cloud sync storage updates
+  useEffect(() => {
+    const refreshPersonalState = () => {
+      setTransactions(StorageService.getPersonalTransactions());
+      setBudgets(StorageService.getPersonalBudgets());
+      setSavingsGoals(StorageService.getPersonalSavingsGoals());
+      setDebts(StorageService.getPersonalDebts());
+    };
+    window.addEventListener('mobileshop_data_updated', refreshPersonalState);
+    return () => window.removeEventListener('mobileshop_data_updated', refreshPersonalState);
+  }, []);
+
   // Compute live shop cash drawer & digital cash pool balances
   const liveCapital = useMemo(() => {
     const prods = StorageService.getProducts();
@@ -119,10 +132,21 @@ export const PersonalFinanceManager: React.FC<PersonalFinanceManagerProps> = ({
   // Quick Action Modal for Goal Contribution
   const [contributeGoal, setContributeGoal] = useState<PersonalSavingsGoal | null>(null);
   const [contributeAmount, setContributeAmount] = useState('');
+  const [contributeError, setContributeError] = useState<string | null>(null);
 
   // Quick Action Modal for Debt Payment
   const [repayDebt, setRepayDebt] = useState<PersonalDebtIOU | null>(null);
   const [repayAmount, setRepayAmount] = useState('');
+  const [repayError, setRepayError] = useState<string | null>(null);
+
+  // In-app Banner & Confirmation Dialog State
+  const [actionBanner, setActionBanner] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [confirmDialog, setConfirmDialog] = useState<{
+    title: string;
+    message: string;
+    confirmLabel: string;
+    onConfirm: () => void;
+  } | null>(null);
 
   // Total Personal Net Cashflow (all-time surplus)
   const totalPersonalNetFlow = useMemo(() => {
@@ -134,17 +158,17 @@ export const PersonalFinanceManager: React.FC<PersonalFinanceManagerProps> = ({
     return total;
   }, [transactions]);
 
-  // Current Month String (e.g., '2026-09')
+  // Current & Previous Month String in MMT (e.g., '2026-11')
   const currentMonthPrefix = useMemo(() => {
-    const d = new Date();
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    return toMmtDateString().slice(0, 7);
   }, []);
 
   const lastMonthPrefix = useMemo(() => {
-    const d = new Date();
-    d.setMonth(d.getMonth() - 1);
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-  }, []);
+    const [y, m] = currentMonthPrefix.split('-').map(Number);
+    const prevY = m === 1 ? y - 1 : y;
+    const prevM = m === 1 ? 12 : m - 1;
+    return `${prevY}-${String(prevM).padStart(2, '0')}`;
+  }, [currentMonthPrefix]);
 
   // Filtered transactions by selected date range, type, and search
   const filteredTransactions = useMemo(() => {
@@ -155,7 +179,7 @@ export const PersonalFinanceManager: React.FC<PersonalFinanceManagerProps> = ({
       } else if (dateFilter === 'last_month') {
         if (!t.date.startsWith(lastMonthPrefix)) return false;
       } else if (dateFilter === 'this_year') {
-        const year = new Date().getFullYear().toString();
+        const year = currentMonthPrefix.slice(0, 4);
         if (!t.date.startsWith(year)) return false;
       }
 
@@ -235,10 +259,20 @@ export const PersonalFinanceManager: React.FC<PersonalFinanceManagerProps> = ({
 
   // Handler: Delete transaction
   const handleDeleteTransaction = (id: string) => {
-    if (!window.confirm('Are you sure you want to delete this transaction?')) return;
-    StorageService.deletePersonalTransaction(id);
-    setTransactions(StorageService.getPersonalTransactions());
-    onRefreshStoreData?.();
+    const target = transactions.find(t => t.id === id);
+    setConfirmDialog({
+      title: 'Delete Transaction',
+      message: target
+        ? `Delete "${target.title}" (${formatCurrency(target.amount, settings.currencySymbol)})? Any synced store expense or cash drawer entry will also be reversed.`
+        : 'Are you sure you want to delete this transaction?',
+      confirmLabel: 'Delete Transaction',
+      onConfirm: () => {
+        StorageService.deletePersonalTransaction(id);
+        setTransactions(StorageService.getPersonalTransactions());
+        onRefreshStoreData?.();
+        setActionBanner({ type: 'success', message: 'Transaction deleted and linked records updated.' });
+      },
+    });
   };
 
   // Handler: Save savings goal
@@ -248,23 +282,46 @@ export const PersonalFinanceManager: React.FC<PersonalFinanceManagerProps> = ({
   };
 
   const handleDeleteGoal = (id: string) => {
-    if (!window.confirm('Delete this savings goal?')) return;
-    StorageService.deletePersonalSavingsGoal(id);
-    setSavingsGoals(StorageService.getPersonalSavingsGoals());
+    const target = savingsGoals.find(g => g.id === id);
+    setConfirmDialog({
+      title: 'Delete Savings Goal',
+      message: target
+        ? `Remove savings goal "${target.title}"? Existing personal transactions will remain in your ledger.`
+        : 'Delete this savings goal?',
+      confirmLabel: 'Delete Goal',
+      onConfirm: () => {
+        StorageService.deletePersonalSavingsGoal(id);
+        setSavingsGoals(StorageService.getPersonalSavingsGoals());
+        setActionBanner({ type: 'success', message: 'Savings goal removed.' });
+      },
+    });
   };
+
+  const getCurrentMmtTime = () =>
+    new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Yangon',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(new Date());
 
   // Handler: Contribute to savings goal
   const handleContributeGoalSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!contributeGoal) return;
-    const amount = parseFloat(contributeAmount.replace(/,/g, ''));
-    if (isNaN(amount) || amount <= 0) return;
+    setContributeError(null);
+    const amount = Math.round(parseFloat(contributeAmount.replace(/,/g, '')));
+    if (isNaN(amount) || amount <= 0) {
+      setContributeError('Please enter a valid deposit amount greater than 0.');
+      return;
+    }
 
+    const mmtDate = toMmtDateString();
     // Record personal expense
     const tx: PersonalTransaction = {
       id: `ptx-goal-${Date.now()}`,
-      date: new Date().toISOString().split('T')[0],
-      time: new Date().toTimeString().slice(0, 5),
+      date: mmtDate,
+      time: getCurrentMmtTime(),
       type: 'expense',
       amount,
       category: 'investments',
@@ -281,13 +338,18 @@ export const PersonalFinanceManager: React.FC<PersonalFinanceManagerProps> = ({
       isCompleted: (contributeGoal.currentAmount + amount) >= contributeGoal.targetAmount,
       contributions: [
         ...(contributeGoal.contributions || []),
-        { id: `c-${Date.now()}`, date: new Date().toISOString().split('T')[0], amount, notes: 'Direct contribution' }
+        { id: `c-${Date.now()}`, date: mmtDate, amount, notes: 'Direct contribution' }
       ]
     };
     StorageService.savePersonalSavingsGoal(updatedGoal);
     setSavingsGoals(StorageService.getPersonalSavingsGoals());
+    setActionBanner({
+      type: 'success',
+      message: `Deposited ${formatCurrency(amount, settings.currencySymbol)} into "${contributeGoal.title}".`,
+    });
     setContributeGoal(null);
     setContributeAmount('');
+    setContributeError(null);
   };
 
   // Handler: Save debt IOU
@@ -297,22 +359,43 @@ export const PersonalFinanceManager: React.FC<PersonalFinanceManagerProps> = ({
   };
 
   const handleDeleteDebt = (id: string) => {
-    if (!window.confirm('Delete this IOU record?')) return;
-    StorageService.deletePersonalDebt(id);
-    setDebts(StorageService.getPersonalDebts());
+    const target = debts.find(d => d.id === id);
+    setConfirmDialog({
+      title: 'Delete IOU Record',
+      message: target
+        ? `Delete IOU record for "${target.personName}"?`
+        : 'Delete this IOU record?',
+      confirmLabel: 'Delete IOU',
+      onConfirm: () => {
+        StorageService.deletePersonalDebt(id);
+        setDebts(StorageService.getPersonalDebts());
+        setActionBanner({ type: 'success', message: 'IOU record deleted.' });
+      },
+    });
   };
 
   // Handler: Repay debt
   const handleRepayDebtSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!repayDebt) return;
-    const amount = parseFloat(repayAmount.replace(/,/g, ''));
-    if (isNaN(amount) || amount <= 0) return;
+    setRepayError(null);
+    const amount = Math.round(parseFloat(repayAmount.replace(/,/g, '')));
+    if (isNaN(amount) || amount <= 0) {
+      setRepayError('Please enter a valid payment amount greater than 0.');
+      return;
+    }
+    if (amount > repayDebt.remainingAmount) {
+      setRepayError(
+        `Payment cannot exceed remaining balance (${formatCurrency(repayDebt.remainingAmount, settings.currencySymbol)}).`
+      );
+      return;
+    }
 
+    const mmtDate = toMmtDateString();
     const tx: PersonalTransaction = {
       id: `ptx-iou-${Date.now()}`,
-      date: new Date().toISOString().split('T')[0],
-      time: new Date().toTimeString().slice(0, 5),
+      date: mmtDate,
+      time: getCurrentMmtTime(),
       type: repayDebt.type === 'lent' ? 'income' : 'expense',
       amount,
       category: 'personal_debt_pay',
@@ -332,13 +415,18 @@ export const PersonalFinanceManager: React.FC<PersonalFinanceManagerProps> = ({
       status: newRemaining <= 0 ? 'settled' : 'active',
       payments: [
         ...(repayDebt.payments || []),
-        { id: `p-${Date.now()}`, date: new Date().toISOString().split('T')[0], amount }
+        { id: `p-${Date.now()}`, date: mmtDate, amount }
       ]
     };
     StorageService.savePersonalDebt(updatedDebt);
     setDebts(StorageService.getPersonalDebts());
+    setActionBanner({
+      type: 'success',
+      message: `Recorded ${formatCurrency(amount, settings.currencySymbol)} payment for ${repayDebt.personName}.`,
+    });
     setRepayDebt(null);
     setRepayAmount('');
+    setRepayError(null);
   };
 
   // Handler: Save budget
@@ -356,10 +444,17 @@ export const PersonalFinanceManager: React.FC<PersonalFinanceManagerProps> = ({
   };
 
   const handleDeleteBudget = (id: string) => {
-    if (!window.confirm('Remove this category budget?')) return;
-    const updated = budgets.filter(b => b.id !== id);
-    StorageService.savePersonalBudgets(updated);
-    setBudgets(updated);
+    setConfirmDialog({
+      title: 'Remove Category Budget',
+      message: 'Remove this monthly spending budget target?',
+      confirmLabel: 'Remove Budget',
+      onConfirm: () => {
+        const updated = budgets.filter(b => b.id !== id);
+        StorageService.savePersonalBudgets(updated);
+        setBudgets(updated);
+        setActionBanner({ type: 'success', message: 'Category budget removed.' });
+      },
+    });
   };
 
   // Export CSV of personal transactions
@@ -385,7 +480,7 @@ export const PersonalFinanceManager: React.FC<PersonalFinanceManagerProps> = ({
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.setAttribute('download', `Personal_Finance_Ledger_${new Date().toISOString().split('T')[0]}.csv`);
+    link.setAttribute('download', `Personal_Finance_Ledger_${toMmtDateString()}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -393,6 +488,31 @@ export const PersonalFinanceManager: React.FC<PersonalFinanceManagerProps> = ({
 
   return (
     <div className="p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto space-y-6">
+      {actionBanner && (
+        <div
+          className={`flex items-center justify-between gap-3 px-4 py-3 rounded-xl border text-xs font-semibold ${
+            actionBanner.type === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+              : 'bg-rose-50 border-rose-200 text-rose-800'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            {actionBanner.type === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+            ) : (
+              <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
+            )}
+            <span>{actionBanner.message}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionBanner(null)}
+            className="p-1 rounded-lg hover:bg-black/5 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
       
       {/* Top Banner Header */}
       <div className="bg-gradient-to-br from-slate-900 via-indigo-950 to-slate-900 rounded-2xl p-6 sm:p-8 text-white shadow-xl relative overflow-hidden border border-slate-800">
@@ -1571,6 +1691,12 @@ export const PersonalFinanceManager: React.FC<PersonalFinanceManagerProps> = ({
             </p>
 
             <form onSubmit={handleContributeGoalSubmit} className="mt-4 space-y-3">
+              {contributeError && (
+                <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-xl flex items-center gap-2 text-rose-700 text-xs font-medium">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{contributeError}</span>
+                </div>
+              )}
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Contribution Amount ({settings.currencySymbol}) *
@@ -1581,7 +1707,10 @@ export const PersonalFinanceManager: React.FC<PersonalFinanceManagerProps> = ({
                   step="any"
                   required
                   value={contributeAmount}
-                  onChange={(e) => setContributeAmount(e.target.value)}
+                  onChange={(e) => {
+                    setContributeAmount(e.target.value);
+                    if (contributeError) setContributeError(null);
+                  }}
                   placeholder="e.g., 200,000"
                   className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-800 focus:ring-2 focus:ring-emerald-500"
                 />
@@ -1590,7 +1719,10 @@ export const PersonalFinanceManager: React.FC<PersonalFinanceManagerProps> = ({
               <div className="flex items-center justify-end gap-2 pt-2">
                 <button
                   type="button"
-                  onClick={() => setContributeGoal(null)}
+                  onClick={() => {
+                    setContributeGoal(null);
+                    setContributeError(null);
+                  }}
                   className="px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-100 rounded-lg cursor-pointer"
                 >
                   Cancel
@@ -1619,6 +1751,12 @@ export const PersonalFinanceManager: React.FC<PersonalFinanceManagerProps> = ({
             </p>
 
             <form onSubmit={handleRepayDebtSubmit} className="mt-4 space-y-3">
+              {repayError && (
+                <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-xl flex items-center gap-2 text-rose-700 text-xs font-medium">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{repayError}</span>
+                </div>
+              )}
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Payment Amount ({settings.currencySymbol}) *
@@ -1630,15 +1768,24 @@ export const PersonalFinanceManager: React.FC<PersonalFinanceManagerProps> = ({
                   step="any"
                   required
                   value={repayAmount}
-                  onChange={(e) => setRepayAmount(e.target.value)}
+                  onChange={(e) => {
+                    setRepayAmount(e.target.value);
+                    if (repayError) setRepayError(null);
+                  }}
                   className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-800 focus:ring-2 focus:ring-amber-500"
                 />
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Remaining balance: {formatCurrency(repayDebt.remainingAmount, settings.currencySymbol)}
+                </p>
               </div>
 
               <div className="flex items-center justify-end gap-2 pt-2">
                 <button
                   type="button"
-                  onClick={() => setRepayDebt(null)}
+                  onClick={() => {
+                    setRepayDebt(null);
+                    setRepayError(null);
+                  }}
                   className="px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-100 rounded-lg cursor-pointer"
                 >
                   Cancel
@@ -1651,6 +1798,43 @@ export const PersonalFinanceManager: React.FC<PersonalFinanceManagerProps> = ({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* 7. In-App Delete Confirmation Modal */}
+      {confirmDialog && (
+        <div className="fixed inset-0 z-50 overflow-y-auto bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-sm w-full shadow-2xl border border-slate-200 p-5 animate-in fade-in zoom-in-95">
+            <div className="flex items-start gap-3">
+              <div className="p-2 bg-rose-100 text-rose-600 rounded-xl shrink-0">
+                <AlertCircle className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-slate-800">{confirmDialog.title}</h3>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">{confirmDialog.message}</p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 mt-5">
+              <button
+                type="button"
+                onClick={() => setConfirmDialog(null)}
+                className="px-3.5 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-xl cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const action = confirmDialog.onConfirm;
+                  setConfirmDialog(null);
+                  action();
+                }}
+                className="px-4 py-1.5 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded-xl shadow-sm cursor-pointer"
+              >
+                {confirmDialog.confirmLabel}
+              </button>
+            </div>
           </div>
         </div>
       )}

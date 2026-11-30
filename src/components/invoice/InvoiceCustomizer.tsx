@@ -96,6 +96,7 @@ export const InvoiceCustomizer: React.FC<InvoiceCustomizerProps> = ({
   }, [customization.sectionOrder]);
 
   const [isSavedToast, setIsSavedToast] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
   const [isDraggingQr, setIsDraggingQr] = useState(false);
   const [isDraggingLogo, setIsDraggingLogo] = useState(false);
   const [isLogoAdjusterOpen, setIsLogoAdjusterOpen] = useState(false);
@@ -171,15 +172,16 @@ export const InvoiceCustomizer: React.FC<InvoiceCustomizerProps> = ({
 
   // Helper to compress and convert image to lightweight Data URL via centralized imageCompression
   const processImageFile = async (file: File, callback: (dataUrl: string) => void) => {
+    setUploadError(null);
     if (!file.type.startsWith('image/')) {
-      alert('Please upload a valid image file (PNG, JPG, JPEG, WEBP).');
+      setUploadError('Please upload a valid image file (PNG, JPG, JPEG, WEBP).');
       return;
     }
     try {
       const compressed = await compressImageToBase64(file, { maxDimension: 600, quality: 0.85 });
       callback(compressed);
     } catch (err: any) {
-      alert(err?.message || 'Failed to compress image.');
+      setUploadError(err?.message || 'Failed to compress image.');
     }
   };
 
@@ -194,8 +196,9 @@ export const InvoiceCustomizer: React.FC<InvoiceCustomizerProps> = ({
   };
 
   const handleLogoUpload = async (file: File) => {
+    setUploadError(null);
     if (!file.type.startsWith('image/')) {
-      alert('Please upload a valid image file (PNG, JPG, JPEG, WEBP).');
+      setUploadError('Please upload a valid image file (PNG, JPG, JPEG, WEBP).');
       return;
     }
     try {
@@ -213,7 +216,7 @@ export const InvoiceCustomizer: React.FC<InvoiceCustomizerProps> = ({
       }));
       setIsLogoAdjusterOpen(true);
     } catch (err: any) {
-      alert(err?.message || 'Failed to process logo image.');
+      setUploadError(err?.message || 'Failed to process logo image.');
     }
   };
 
@@ -282,8 +285,9 @@ export const InvoiceCustomizer: React.FC<InvoiceCustomizerProps> = ({
   };
 
   const handleMultiQrUpload = (qrId: string, file: File) => {
+    setUploadError(null);
     if (!file.type.startsWith('image/')) {
-      alert('Please upload a valid image file (PNG, JPG, WEBP).');
+      setUploadError('Please upload a valid image file (PNG, JPG, WEBP).');
       return;
     }
     processImageFile(file, (dataUrl) => {
@@ -378,6 +382,14 @@ export const InvoiceCustomizer: React.FC<InvoiceCustomizerProps> = ({
       </div>
 
       {/* Main Split Grid: Editor (Left) & Live Preview (Right) */}
+      {uploadError && (
+        <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl flex items-center justify-between text-xs font-semibold text-rose-700">
+          <span>{uploadError}</span>
+          <button type="button" onClick={() => setUploadError(null)} className="px-2 py-0.5 rounded hover:bg-rose-100 cursor-pointer">
+            Dismiss
+          </button>
+        </div>
+      )}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         
         {/* Left Form: Customization Controls (7 cols) */}

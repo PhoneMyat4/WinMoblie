@@ -43,7 +43,7 @@ import {
   ProductHistoryEventType
 } from '../../types';
 import { getAllInventoryHistoryTimeline } from '../../utils/productHistoryUtils';
-import { formatCurrency, formatDateTime, formatDate, getCategoryLabel } from '../../utils/formatters';
+import { formatCurrency, formatDateTime, formatDate, getCategoryLabel, toMmtDateString } from '../../utils/formatters';
 import { exportToCsv } from '../../utils/reportUtils';
 import { StorageService } from '../../utils/storage';
 
@@ -125,31 +125,27 @@ export const WholeInventoryLogModal: React.FC<WholeInventoryLogModalProps> = ({
     return Array.from(set).sort();
   }, [products]);
 
-  // Quick Date Preset handler
+  // Quick Date Preset handler (MMT)
   const handleDatePreset = (preset: string) => {
     setDatePreset(preset);
-    const now = new Date();
-    const todayStr = now.toISOString().split('T')[0];
+    const todayStr = toMmtDateString();
 
     if (preset === 'today') {
       setStartDate(todayStr);
       setEndDate(todayStr);
     } else if (preset === 'yesterday') {
-      const yest = new Date(now.getTime() - 86400000);
-      const yestStr = yest.toISOString().split('T')[0];
+      const yestStr = toMmtDateString(new Date(Date.now() - 86400000));
       setStartDate(yestStr);
       setEndDate(yestStr);
     } else if (preset === 'last7') {
-      const past7 = new Date(now.getTime() - 7 * 86400000);
-      setStartDate(past7.toISOString().split('T')[0]);
+      setStartDate(toMmtDateString(new Date(Date.now() - 7 * 86400000)));
       setEndDate(todayStr);
     } else if (preset === 'thisMonth') {
-      const firstDay = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().split('T')[0];
+      const firstDay = `${todayStr.slice(0, 8)}01`;
       setStartDate(firstDay);
       setEndDate(todayStr);
     } else if (preset === 'last30') {
-      const past30 = new Date(now.getTime() - 30 * 86400000);
-      setStartDate(past30.toISOString().split('T')[0]);
+      setStartDate(toMmtDateString(new Date(Date.now() - 30 * 86400000)));
       setEndDate(todayStr);
     } else {
       setStartDate('');
@@ -328,7 +324,7 @@ export const WholeInventoryLogModal: React.FC<WholeInventoryLogModalProps> = ({
       ev.imeiAffected ? ev.imeiAffected.join('; ') : '-',
     ]);
 
-    exportToCsv(`Whole_Inventory_Audit_Log_${new Date().toISOString().split('T')[0]}`, headers, rows);
+    exportToCsv(`Whole_Inventory_Audit_Log_${toMmtDateString()}`, headers, rows);
   };
 
   const getEventBadge = (type: ProductHistoryEventType) => {

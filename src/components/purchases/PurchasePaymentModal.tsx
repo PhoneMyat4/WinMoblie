@@ -63,13 +63,12 @@ export const PurchasePaymentModal: React.FC<PurchasePaymentModalProps> = ({
 
   const isFollowUpSettlement =
     (purchase.status === 'confirmed' || purchase.status === 'received') &&
-    (purchase.amountPaid || 0) > 0 &&
     (purchase.balanceDue || 0) > 0;
   const previouslyPaid = isFollowUpSettlement ? Math.round(Number(purchase.amountPaid) || 0) : 0;
   const supplierPayableTotal = Math.round((purchase.subtotal || 0) + (purchase.otherCosts || 0));
   const remainingBalanceToSettle = isFollowUpSettlement
     ? Math.max(0, Math.round(Number(purchase.balanceDue) || (supplierPayableTotal - previouslyPaid)))
-    : (purchase.grandTotal || purchase.subtotal);
+    : supplierPayableTotal;
 
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>(purchase.paymentMethod || 'kbz');
   const [isFullyPaid, setIsFullyPaid] = useState<boolean>(
@@ -586,10 +585,8 @@ export const PurchasePaymentModal: React.FC<PurchasePaymentModalProps> = ({
                 type="button"
                 id="reject-to-draft-btn"
                 onClick={() => {
-                  if (confirm('Return this Purchase Order back to Draft status for revision?')) {
-                    onRevertToDraft(purchase.id);
-                    onClose();
-                  }
+                  onRevertToDraft(purchase.id);
+                  onClose();
                 }}
                 className="px-3.5 py-2 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 font-bold text-xs rounded-xl transition-colors cursor-pointer flex items-center space-x-1"
                 title="Send back to Draft status so cashier can edit lines or pricing"

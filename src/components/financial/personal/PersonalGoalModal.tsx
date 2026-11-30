@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { X, Check, Target, PiggyBank, Plus, AlertCircle } from 'lucide-react';
 import { PersonalSavingsGoal, PersonalWallet, ShopSettings } from '../../../types';
-import { formatCurrency } from '../../../utils/formatters';
+import { formatCurrency, toMmtDateString } from '../../../utils/formatters';
 
 interface PersonalGoalModalProps {
   isOpen: boolean;
@@ -55,7 +55,7 @@ export const PersonalGoalModal: React.FC<PersonalGoalModalProps> = ({
       notes: notes.trim() || undefined,
       createdAt: goal?.createdAt || new Date().toISOString(),
       contributions: goal?.contributions || [
-        { id: `c-${Date.now()}`, date: new Date().toISOString().split('T')[0], amount: current, notes: 'Initial balance' }
+        { id: `c-${Date.now()}`, date: toMmtDateString(), amount: current, notes: 'Initial balance' }
       ],
     };
 

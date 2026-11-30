@@ -32,7 +32,7 @@ import {
 } from 'lucide-react';
 import { PreOrder, Customer, Product, ShopSettings, PaymentMethod } from '../../types';
 import { StorageService } from '../../utils/storage';
-import { formatCurrency, formatDateTime } from '../../utils/formatters';
+import { formatCurrency, formatDateTime, toMmtDateString } from '../../utils/formatters';
 import { getColorDotHex } from '../../utils/variantUtils';
 import { isPhoneCategory } from '../../data/categoryTaxonomy';
 
@@ -120,11 +120,10 @@ export const PreOrderFormModal: React.FC<PreOrderFormModalProps> = ({
   const [accountName, setAccountName] = useState<string>('');
 
   // Dates & Notes
-  const [orderDate, setOrderDate] = useState<string>(new Date().toISOString().split('T')[0]);
+  const [orderDate, setOrderDate] = useState<string>(() => toMmtDateString());
   const [expectedArrivalDate, setExpectedArrivalDate] = useState<string>(() => {
-    const d = new Date();
-    d.setDate(d.getDate() + 5);
-    return d.toISOString().split('T')[0];
+    const d = new Date(Date.now() + 5 * 24 * 60 * 60 * 1000);
+    return toMmtDateString(d);
   });
   const [notes, setNotes] = useState<string>('');
   
@@ -156,7 +155,7 @@ export const PreOrderFormModal: React.FC<PreOrderFormModalProps> = ({
       setDepositPaymentMethod(existingPreOrder.depositPaymentMethod || 'cash');
       setTransactionRef(existingPreOrder.depositPaymentDetails?.transactionRef || '');
       setAccountName(existingPreOrder.depositPaymentDetails?.accountName || '');
-      setOrderDate(existingPreOrder.orderDate || new Date().toISOString().split('T')[0]);
+      setOrderDate(existingPreOrder.orderDate || toMmtDateString());
       setExpectedArrivalDate(existingPreOrder.expectedArrivalDate || '');
       setNotes(existingPreOrder.notes || '');
       setSavedOrderForVoucher(
@@ -182,10 +181,9 @@ export const PreOrderFormModal: React.FC<PreOrderFormModalProps> = ({
       setDepositPaymentMethod('kpay');
       setTransactionRef('');
       setAccountName('');
-      setOrderDate(new Date().toISOString().split('T')[0]);
-      const d = new Date();
-      d.setDate(d.getDate() + 5);
-      setExpectedArrivalDate(d.toISOString().split('T')[0]);
+      setOrderDate(toMmtDateString());
+      const d = new Date(Date.now() + 5 * 24 * 60 * 60 * 1000);
+      setExpectedArrivalDate(toMmtDateString(d));
       setNotes('');
       setSavedOrderForVoucher(null);
     }
@@ -332,8 +330,18 @@ export const PreOrderFormModal: React.FC<PreOrderFormModalProps> = ({
       setFormError(`Pre-paid deposit (${formatCurrency(safeDeposit, settings.currencySymbol)}) cannot exceed the Agreed Full Price (${formatCurrency(fullPrice, settings.currencySymbol)}).`);
       return;
     }
+    if (!existingPreOrder && depositPaymentMethod === 'cash' && safeDeposit > 0) {
+      const liveDrawer = StorageService.getCashDrawer();
+      if (liveDrawer.status === 'closed') {
+        setFormError(
+          'Cash drawer shift is currently closed. Please open a new shift in Cash Drawer Manager or select a digital deposit channel (KPay / WavePay / Bank).'
+        );
+        return;
+      }
+    }
 
-    const preOrderNumber = existingPreOrder?.preOrderNumber || `PRE-${new Date().getFullYear()}${String(new Date().getMonth() + 1).padStart(2, '0')}${String(new Date().getDate()).padStart(2, '0')}-${Math.floor(100 + Math.random() * 900)}`;
+    const mmtCompact = toMmtDateString().replace(/-/g, '');
+    const preOrderNumber = existingPreOrder?.preOrderNumber || `PRE-${mmtCompact}-${Math.floor(100 + Math.random() * 900)}`;
 
     const currentQty = Math.max(1, Number(quantity) || 1);
     const calculatedUnitPrice = unitPrice > 0 ? Number(unitPrice) : Math.round(Number(fullPrice) / currentQty);
@@ -381,7 +389,7 @@ export const PreOrderFormModal: React.FC<PreOrderFormModalProps> = ({
         loyaltyPoints: 10, // Initial welcome bonus
         totalSpent: 0,
         totalVisits: 1,
-        createdAt: new Date().toISOString().split('T')[0],
+        createdAt: toMmtDateString(),
         notes: `Registered via Pre-Order #${preOrderNumber} (${phoneModel.trim()})`,
       };
     }

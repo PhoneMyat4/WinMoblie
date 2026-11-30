@@ -948,6 +948,62 @@ export const StockCheckManager: React.FC<StockCheckManagerProps> = ({
     });
   };
 
+  // Quick Action: Sync Live Book Stock (refreshes bookStock & systemImeis from live inventory without losing counted progress)
+  const handleSyncLiveBookStock = () => {
+    if (!activeSession) return;
+    const auditLocId = activeSession.locationId || activeLocId;
+    let changedItemsCount = 0;
+
+    const updatedItems = activeSession.items.map(item => {
+      const liveProd = products.find(p => p.id === item.productId);
+      if (!liveProd) return item;
+
+      const branchInfo = getBranchSellableInfo(liveProd, auditLocId);
+      const newBookStock = branchInfo.sellableStock;
+      const newSystemImeis = branchInfo.sellableImeis;
+      const prevSystemKey = (item.systemImeis || []).slice().sort().join(',');
+      const nextSystemKey = newSystemImeis.slice().sort().join(',');
+
+      if (item.bookStock !== newBookStock || prevSystemKey !== nextSystemKey) {
+        changedItemsCount++;
+      }
+
+      const scanned = item.scannedImeis || [];
+      const isUncounted = item.status === 'uncounted' && item.countedStock === 0 && scanned.length === 0;
+      const variance = item.countedStock - newBookStock;
+      const varianceCost = variance * liveProd.costPrice;
+      const missingImeis = newSystemImeis.filter(im => !scanned.includes(im));
+      const extraImeis = scanned.filter(im => !newSystemImeis.includes(im));
+
+      let nextStatus: StockAuditItem['status'] = item.status;
+      if (!isUncounted) {
+        nextStatus = variance === 0 ? 'matched' : variance > 0 ? 'surplus' : 'shortage';
+      }
+
+      return {
+        ...item,
+        costPrice: liveProd.costPrice,
+        sellingPrice: liveProd.sellingPrice,
+        bookStock: newBookStock,
+        systemImeis: newSystemImeis,
+        variance,
+        varianceCost,
+        status: nextStatus,
+        missingImeis,
+        extraImeis,
+      };
+    });
+
+    recalculateAndSaveSession(updatedItems);
+    setActionBanner({
+      type: 'success',
+      message:
+        changedItemsCount > 0
+          ? `Synced live book stock across ${changedItemsCount} product(s) while preserving your physical count.`
+          : 'Book stock and branch IMEIs are already up to date with live inventory.',
+    });
+  };
+
   // Execute Final Reconciliation
   const handleExecuteReconciliation = () => {
     if (!activeSession) return;
@@ -1439,6 +1495,15 @@ export const StockCheckManager: React.FC<StockCheckManagerProps> = ({
                   >
                     <Camera className="w-4 h-4" />
                     <span>Camera / Optical Scanner</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSyncLiveBookStock}
+                    className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-indigo-300 text-xs font-bold border border-indigo-500/40 transition-colors cursor-pointer flex items-center gap-1.5"
+                    title="Refresh system book quantities & branch IMEIs from live inventory without losing counted progress"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Sync Book Stock</span>
                   </button>
                   <button
                     type="button"

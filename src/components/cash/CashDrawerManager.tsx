@@ -20,8 +20,9 @@ import {
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { CashDrawerRecord, ShopSettings, StaffUser, StaffRole, RolePermissions } from '../../types';
-import { formatCurrency, formatDateTime, formatDate } from '../../utils/formatters';
+import { formatCurrency, formatDateTime, formatDate, toMmtDateString } from '../../utils/formatters';
 import { StorageService } from '../../utils/storage';
+import { AuditLogger } from '../../utils/auditLogger';
 import { checkUserPermission } from '../../utils/permissionUtils';
 import { drawExecutiveHeader, drawExecutiveFooter } from '../../utils/pdfLayoutStyles';
 
@@ -114,18 +115,46 @@ export const CashDrawerManager: React.FC<CashDrawerManagerProps> = ({
   }, [cashDrawer]);
 
   const breakdown = useMemo(() => {
-    const creditCollections = (cashDrawer.cashInManual || [])
-      .filter(i => i.entryType === 'credit_repayment')
-      .reduce((s, i) => s + i.amount, 0);
-    const manualIn = (cashDrawer.cashInManual || [])
-      .filter(i => i.entryType !== 'credit_repayment')
-      .reduce((s, i) => s + i.amount, 0);
-    const refundOut = (cashDrawer.cashOutManual || [])
-      .filter(o => o.entryType === 'refund')
-      .reduce((s, o) => s + o.amount, 0);
-    const expenseAndManualOut = (cashDrawer.cashOutManual || [])
-      .filter(o => o.entryType !== 'refund')
-      .reduce((s, o) => s + o.amount, 0);
+    const hasManualArrays =
+      (cashDrawer.cashInManual && cashDrawer.cashInManual.length > 0) ||
+      (cashDrawer.cashOutManual && cashDrawer.cashOutManual.length > 0);
+
+    if (hasManualArrays) {
+      const creditCollections = (cashDrawer.cashInManual || [])
+        .filter(i => i.entryType === 'credit_repayment')
+        .reduce((s, i) => s + i.amount, 0);
+      const manualIn = (cashDrawer.cashInManual || [])
+        .filter(i => i.entryType !== 'credit_repayment')
+        .reduce((s, i) => s + i.amount, 0);
+      const refundOut = (cashDrawer.cashOutManual || [])
+        .filter(o => o.entryType === 'refund')
+        .reduce((s, o) => s + o.amount, 0);
+      const expenseAndManualOut = (cashDrawer.cashOutManual || [])
+        .filter(o => o.entryType !== 'refund')
+        .reduce((s, o) => s + o.amount, 0);
+
+      return {
+        posCashSales: cashDrawer.cashSales || 0,
+        creditCollections,
+        manualIn,
+        refundOut,
+        expenseAndManualOut,
+      };
+    }
+
+    const txs = cashDrawer.transactions || [];
+    const creditCollections = txs
+      .filter(tx => tx.type === 'credit_repayment' || (tx.type === 'in' && tx.entryType === 'credit_repayment'))
+      .reduce((s, tx) => s + (tx.amount || 0), 0);
+    const manualIn = txs
+      .filter(tx => tx.type === 'in' && tx.entryType !== 'credit_repayment' && tx.entryType !== 'sale')
+      .reduce((s, tx) => s + (tx.amount || 0), 0);
+    const refundOut = txs
+      .filter(tx => (tx.type === 'out' || tx.type === 'refund_cash') && (tx.entryType === 'refund' || tx.type === 'refund_cash'))
+      .reduce((s, tx) => s + (tx.amount || 0), 0);
+    const expenseAndManualOut = txs
+      .filter(tx => (tx.type === 'out' || tx.type === 'expense_cash') && tx.entryType !== 'refund')
+      .reduce((s, tx) => s + (tx.amount || 0), 0);
 
     return {
       posCashSales: cashDrawer.cashSales || 0,
@@ -139,14 +168,47 @@ export const CashDrawerManager: React.FC<CashDrawerManagerProps> = ({
   const exportShiftZReportPdf = (shift: CashDrawerRecord) => {
     const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
     const shiftOpening = shift.openingBalance ?? shift.openingFloat ?? 0;
-    const shiftInManual = (shift.cashInManual || []).reduce((s, i) => s + i.amount, 0);
-    const shiftOutManual = (shift.cashOutManual || []).reduce((s, o) => s + o.amount, 0);
+    const shiftTxs = (
+      Array.isArray(shift.transactions) && shift.transactions.length > 0
+        ? shift.transactions
+        : [
+            ...(shift.cashInManual || []).map((t, idx) => ({
+              id: `in-${idx}`,
+              timestamp: t.time,
+              type: 'in' as const,
+              entryType: t.entryType || ('manual' as const),
+              description: t.reason,
+              amount: t.amount,
+              cashierId: t.cashierId,
+            })),
+            ...(shift.cashOutManual || []).map((t, idx) => ({
+              id: `out-${idx}`,
+              timestamp: t.time,
+              type: 'out' as const,
+              entryType: t.entryType || ('manual' as const),
+              description: t.reason,
+              amount: t.amount,
+              cashierId: t.cashierId,
+            })),
+          ]
+    ).slice().sort(
+      (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
+    );
+    const shiftInManualFromTxs = shiftTxs
+      .filter(tx => tx.type === 'in' || tx.type === 'credit_repayment')
+      .reduce((s, tx) => s + (tx.amount || 0), 0);
+    const shiftOutManualFromTxs = shiftTxs
+      .filter(tx => tx.type === 'out' || tx.type === 'expense_cash' || tx.type === 'refund_cash')
+      .reduce((s, tx) => s + (tx.amount || 0), 0);
+    const shiftInManual = (shift.cashInManual && shift.cashInManual.length > 0)
+      ? shift.cashInManual.reduce((s, i) => s + i.amount, 0)
+      : shiftInManualFromTxs;
+    const shiftOutManual = (shift.cashOutManual && shift.cashOutManual.length > 0)
+      ? shift.cashOutManual.reduce((s, o) => s + o.amount, 0)
+      : shiftOutManualFromTxs;
     const shiftCashIn = shift.totalCashIn ?? ((shift.cashSales || 0) + shiftInManual);
     const shiftCashOut = shift.totalCashOut ?? shiftOutManual;
     const shiftExpected = shift.expectedInDrawer ?? (shiftOpening + shiftCashIn - shiftCashOut);
-    const shiftTxs = (shift.transactions || []).slice().sort(
-      (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
-    );
 
     drawExecutiveHeader(
       doc,
@@ -206,7 +268,7 @@ export const CashDrawerManager: React.FC<CashDrawerManagerProps> = ({
     });
 
     drawExecutiveFooter(doc, settings, `Shift Z-Report • #${shift.id}`);
-    doc.save(`cash_drawer_zreport_${shift.id}_${shift.date || formatDate(new Date().toISOString())}.pdf`);
+    doc.save(`cash_drawer_zreport_${shift.id}_${shift.date || toMmtDateString()}.pdf`);
   };
 
   const handleConfirmCloseShift = (e: React.FormEvent) => {
@@ -221,6 +283,20 @@ export const CashDrawerManager: React.FC<CashDrawerManagerProps> = ({
       setLocalBanner({ type: 'error', text: res.error || 'Failed to close shift.' });
       return;
     }
+    AuditLogger.log({
+      actionType: 'CASH_SHIFT_CLOSED',
+      category: 'cash_drawer',
+      severity: discrepancy === 0 ? 'info' : 'warning',
+      summary: `Closed cash drawer shift #${cashDrawer.id} — Expected: ${expectedInDrawer.toLocaleString()} Ks, Counted: ${actualCashCounted.toLocaleString()} Ks (Variance: ${discrepancy >= 0 ? `+${discrepancy.toLocaleString()}` : discrepancy.toLocaleString()} Ks)`,
+      details: {
+        targetId: String(cashDrawer.id),
+        previousValue: expectedInDrawer,
+        newValue: actualCashCounted,
+        amount: discrepancy,
+        notes: closingNotes || undefined,
+      },
+      staffUser: currentStaffUser || null,
+    });
     setIsClosingModalOpen(false);
     setClosingNotes('');
     setLocalBanner({ type: 'success', text: 'Cash drawer shift reconciled and closed. You can now open a new shift when ready.' });
@@ -234,6 +310,16 @@ export const CashDrawerManager: React.FC<CashDrawerManagerProps> = ({
       setLocalBanner({ type: 'error', text: res.error || 'Unable to open new shift.' });
       return;
     }
+    AuditLogger.log({
+      actionType: 'CASH_SHIFT_OPENED',
+      category: 'cash_drawer',
+      severity: 'info',
+      summary: `Opened new cash drawer shift with opening float of ${openingFloatInput.toLocaleString()} Ks`,
+      details: {
+        amount: openingFloatInput,
+      },
+      staffUser: currentStaffUser || null,
+    });
     setIsOpenShiftModalOpen(false);
     setLocalBanner({
       type: 'success',

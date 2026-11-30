@@ -41,11 +41,11 @@ import { Customer, Sale, SaleItem, ShopSettings, PaymentMethod, PreOrder, StaffU
 import { StorageService } from '../../utils/storage';
 import { checkUserPermission } from '../../utils/permissionUtils';
 import { AuditLogger } from '../../utils/auditLogger';
-import { formatCurrency, formatDateTime, formatDate, formatImei, formatDualImei, getCategoryLabel, getPaymentMethodInfo } from '../../utils/formatters';
+import { formatCurrency, formatDateTime, formatDate, formatImei, formatDualImei, getCategoryLabel, getPaymentMethodInfo, toMmtDateString } from '../../utils/formatters';
 import { exportToCsv } from '../../utils/reportUtils';
 import { exportReportToPdf } from '../../utils/pdfExportUtils';
 import { openWhatsAppChat } from '../../utils/whatsapp';
-import { isPhoneCategory } from '../../data/categoryTaxonomy';
+import { isPhoneCategory, canonicalCategory } from '../../data/categoryTaxonomy';
 
 interface CustomerDetailsViewProps {
   customer: Customer;
@@ -109,6 +109,7 @@ export const CustomerDetailsView: React.FC<CustomerDetailsViewProps> = ({
   const [editGuarantorPhone, setEditGuarantorPhone] = useState<string>(customer.guarantorPhone || '');
   const [editGuarantorNrc, setEditGuarantorNrc] = useState<string>(customer.guarantorNrc || '');
   const [editNotes, setEditNotes] = useState<string>(customer.notes || '');
+  const [editFormError, setEditFormError] = useState<string | null>(null);
 
   // Reset edit form when customer changes
   React.useEffect(() => {
@@ -217,17 +218,42 @@ export const CustomerDetailsView: React.FC<CustomerDetailsViewProps> = ({
           lastPurchaseDate = sale.date;
         }
 
-        // Payment count
+        // Payment channel breakdown (decompose split payments proportionally by net factor)
         const method = sale.paymentMethod || 'cash';
-        paymentCounts[method] = (paymentCounts[method] || 0) + netSaleTotal;
+        const netFactor = sale.grandTotal > 0 ? netSaleTotal / sale.grandTotal : 1;
+        if (method === 'split' && sale.paymentDetails) {
+          const sp = sale.paymentDetails;
+          const channels: Array<[string, number]> = [
+            ['cash', Number(sp.cashAmount) || 0],
+            ['kpay', Number(sp.kpayAmount) || 0],
+            ['wave', Number(sp.waveAmount) || 0],
+            ['kbz', Number(sp.kbzAmount) || 0],
+            ['aya', Number(sp.ayaAmount) || 0],
+            ['cb', Number(sp.cbAmount) || 0],
+            ['yoma', Number(sp.yomaAmount) || 0],
+            ['credit', Number(sp.creditAmount) || 0],
+          ];
+          const splitSum = channels.reduce((s, [, a]) => s + a, 0);
+          if (splitSum > 0) {
+            channels.forEach(([ch, amt]) => {
+              if (amt > 0) {
+                paymentCounts[ch] = (paymentCounts[ch] || 0) + Math.round(amt * netFactor);
+              }
+            });
+          } else {
+            paymentCounts[method] = (paymentCounts[method] || 0) + netSaleTotal;
+          }
+        } else {
+          paymentCounts[method] = (paymentCounts[method] || 0) + netSaleTotal;
+        }
 
-        // Categories (exclude refunded items if item-level refundedQty exists)
+        // Categories (canonicalized; exclude refunded items if item-level refundedQty exists)
         sale.items.forEach(item => {
           const refundedQty = item.refundedQuantity || 0;
           const activeQty = Math.max(0, (item.quantity || 1) - refundedQty);
           if (activeQty <= 0) return;
           totalUnits += activeQty;
-          const cat = item.category || 'accessories';
+          const cat = canonicalCategory(item.category || 'accessories_gadgets');
           if (!categoryTotals[cat]) {
             categoryTotals[cat] = { revenue: 0, units: 0 };
           }
@@ -302,20 +328,21 @@ export const CustomerDetailsView: React.FC<CustomerDetailsViewProps> = ({
             const daysMatch = item.warrantyPeriod.match(/(\d+)\s*day/i);
             const yearsMatch = item.warrantyPeriod.match(/(\d+)\s*year/i);
             
-            const saleD = new Date(sale.date);
-            if (monthsMatch) {
-              saleD.setMonth(saleD.getMonth() + parseInt(monthsMatch[1]));
-              warrantyExpiry = saleD.toISOString().slice(0, 10);
-            } else if (daysMatch) {
-              saleD.setDate(saleD.getDate() + parseInt(daysMatch[1]));
-              warrantyExpiry = saleD.toISOString().slice(0, 10);
-            } else if (yearsMatch) {
-              saleD.setFullYear(saleD.getFullYear() + parseInt(yearsMatch[1]));
-              warrantyExpiry = saleD.toISOString().slice(0, 10);
+            const saleMmtDate = toMmtDateString(sale.date);
+            const dateParts = saleMmtDate.split('-').map(Number);
+            if (dateParts.length === 3 && !dateParts.some(Number.isNaN)) {
+              const [y, m, d] = dateParts;
+              if (monthsMatch) {
+                warrantyExpiry = new Date(Date.UTC(y, m - 1 + parseInt(monthsMatch[1], 10), d)).toISOString().slice(0, 10);
+              } else if (daysMatch) {
+                warrantyExpiry = new Date(Date.UTC(y, m - 1, d + parseInt(daysMatch[1], 10))).toISOString().slice(0, 10);
+              } else if (yearsMatch) {
+                warrantyExpiry = new Date(Date.UTC(y + parseInt(yearsMatch[1], 10), m - 1, d)).toISOString().slice(0, 10);
+              }
             }
 
             if (warrantyExpiry) {
-              isWarrantyActive = new Date(warrantyExpiry) >= new Date();
+              isWarrantyActive = warrantyExpiry >= toMmtDateString();
             }
           }
 
@@ -431,7 +458,24 @@ export const CustomerDetailsView: React.FC<CustomerDetailsViewProps> = ({
 
   const handleSaveEditForm = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editName.trim() || !editPhone.trim()) return;
+    setEditFormError(null);
+    const trimmedName = editName.trim();
+    const trimmedPhone = editPhone.trim();
+    if (!trimmedName || !trimmedPhone) {
+      setEditFormError('Customer Full Name and Phone number are required.');
+      return;
+    }
+
+    const normPhone = trimmedPhone.replace(/\D/g, '');
+    if (normPhone) {
+      const duplicate = customers.find(
+        c => c.id !== customer.id && (c.phone || '').replace(/\D/g, '') === normPhone
+      );
+      if (duplicate) {
+        setEditFormError(`Another customer (${duplicate.name}) already uses phone "${trimmedPhone}".`);
+        return;
+      }
+    }
 
     const nextLoyalty = canManageCreditAndPoints ? Math.max(0, Math.round(Number(editLoyaltyPoints) || 0)) : customer.loyaltyPoints;
     const nextCreditLimit = canManageCreditAndPoints ? Math.max(0, Math.round(Number(editCreditLimit) || 0)) : customer.creditLimit;
@@ -439,8 +483,8 @@ export const CustomerDetailsView: React.FC<CustomerDetailsViewProps> = ({
 
     const updatedCustomer: Customer = {
       ...customer,
-      name: editName.trim(),
-      phone: editPhone.trim(),
+      name: trimmedName,
+      phone: trimmedPhone,
       email: editEmail.trim() || undefined,
       address: editAddress.trim() || undefined,
       nrcNumber: editNrc.trim() || undefined,
@@ -540,7 +584,10 @@ export const CustomerDetailsView: React.FC<CustomerDetailsViewProps> = ({
           {/* Edit Profile Button */}
           <button
             type="button"
-            onClick={() => setIsEditModalOpen(true)}
+            onClick={() => {
+              setEditFormError(null);
+              setIsEditModalOpen(true);
+            }}
             className="flex items-center gap-1.5 px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl transition-colors cursor-pointer"
           >
             <Edit3 className="w-3.5 h-3.5" />
@@ -900,6 +947,7 @@ export const CustomerDetailsView: React.FC<CustomerDetailsViewProps> = ({
                 <option value="cb">CB Pay</option>
                 <option value="yoma">Yoma Bank</option>
                 <option value="split">Split Payment</option>
+                <option value="credit">Credit Sale (အကြွေး)</option>
               </select>
 
               {/* Sort By */}
@@ -1468,6 +1516,12 @@ export const CustomerDetailsView: React.FC<CustomerDetailsViewProps> = ({
             </div>
 
             <form onSubmit={handleSaveEditForm} className="p-6 space-y-4 max-h-[80vh] overflow-y-auto">
+              {editFormError && (
+                <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-rose-800 text-xs font-bold flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                  <span>{editFormError}</span>
+                </div>
+              )}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">Full Name *</label>

@@ -1,7 +1,7 @@
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { ShopSettings } from '../types';
-import { formatDateTime } from './formatters';
+import { formatDateTime, toMmtDateString } from './formatters';
 
 export interface PdfSummaryMetric {
   label: string;
@@ -234,6 +234,6 @@ export function exportReportToPdf({
   }
 
   // Save / Download PDF file
-  const safeFilename = `${filename.replace(/[^a-zA-Z0-9_-]/g, '_')}_${new Date().toISOString().slice(0, 10)}.pdf`;
+  const safeFilename = `${filename.replace(/[^a-zA-Z0-9_-]/g, '_')}_${toMmtDateString()}.pdf`;
   doc.save(safeFilename);
 }

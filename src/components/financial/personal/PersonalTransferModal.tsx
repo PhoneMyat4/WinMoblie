@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { X, Check, ArrowRightLeft, AlertCircle } from 'lucide-react';
 import { PersonalWallet, PersonalTransaction, ShopSettings } from '../../../types';
-import { formatCurrency } from '../../../utils/formatters';
+import { formatCurrency, toMmtDateString } from '../../../utils/formatters';
 
 interface PersonalTransferModalProps {
   isOpen: boolean;
@@ -30,7 +30,7 @@ export const PersonalTransferModal: React.FC<PersonalTransferModalProps> = ({
   });
   const [amount, setAmount] = useState('');
   const [notes, setNotes] = useState('');
-  const [date, setDate] = useState(new Date().toISOString().split('T')[0]);
+  const [date, setDate] = useState(toMmtDateString());
   const [error, setError] = useState<string | null>(null);
 
   if (!isOpen) return null;

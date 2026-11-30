@@ -60,6 +60,7 @@ import { exportUserManualBurmesePdf } from '../../utils/userManualBurmesePdfExpo
 import { downloadUserManualMarkdownFile, USER_MANUAL_METADATA } from '../../data/userManualContent';
 import { USER_MANUAL_BURMESE_METADATA } from '../../data/userManualContentBurmese';
 import { UserManualModal } from './UserManualModal';
+import { toMmtDateString } from '../../utils/formatters';
 
 interface SettingsManagerProps {
   settings: ShopSettings;
@@ -83,6 +84,17 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({
   const [activeSection, setActiveSection] = useState<SettingsSection>('all');
   const [formData, setFormData] = useState<ShopSettings>({ ...settings });
   const [savedSuccess, setSavedSuccess] = useState<boolean>(false);
+  const [settingsBanner, setSettingsBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [isResetDemoModalOpen, setIsResetDemoModalOpen] = useState<boolean>(false);
+
+  const showSettingsBanner = (type: 'success' | 'error', text: string) => {
+    setSettingsBanner({ type, text });
+    if (type === 'success') {
+      setTimeout(() => {
+        setSettingsBanner(prev => (prev?.text === text ? null : prev));
+      }, 4500);
+    }
+  };
 
   // Fresh Database / Wipe Test Data State
   const [isClearFreshModalOpen, setIsClearFreshModalOpen] = useState<boolean>(false);
@@ -132,7 +144,7 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({
     } catch (err) {
       console.error('[SettingsManager] Failed to export manual PDF:', err);
       setIsExportingManualPdf(false);
-      alert('Failed to generate User Manual PDF. Please try again.');
+      showSettingsBanner('error', 'Failed to generate User Manual PDF. Please try again.');
     }
   };
 
@@ -148,7 +160,7 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({
     } catch (err) {
       console.error('[SettingsManager] Failed to export Burmese manual PDF:', err);
       setIsExportingBurmeseManualPdf(false);
-      alert('Failed to generate Burmese User Manual PDF. Please try again.');
+      showSettingsBanner('error', 'Failed to generate Burmese User Manual PDF. Please try again.');
     }
   };
 
@@ -360,7 +372,7 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({
 
   const processPosLogoFile = async (file: File) => {
     if (!file.type.startsWith('image/')) {
-      alert('Please upload a valid image file (PNG, JPG, JPEG, WEBP, or SVG).');
+      showSettingsBanner('error', 'Please upload a valid image file (PNG, JPG, JPEG, WEBP, or SVG).');
       return;
     }
 
@@ -380,7 +392,7 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({
 
       uploadPosLogoToFirebaseStorage(file, pngDataUri);
     } catch (err: any) {
-      alert(err?.message || 'Failed to process POS logo image.');
+      showSettingsBanner('error', err?.message || 'Failed to process POS logo image.');
     }
   };
 
@@ -472,7 +484,7 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({
 
   const processInvoiceLogoFile = async (file: File) => {
     if (!file.type.startsWith('image/')) {
-      alert('Please upload a valid image file (PNG, JPG, JPEG, WEBP, or SVG).');
+      showSettingsBanner('error', 'Please upload a valid image file (PNG, JPG, JPEG, WEBP, or SVG).');
       return;
     }
 
@@ -497,7 +509,7 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({
 
       uploadInvoiceLogoToFirebaseStorage(file, pngDataUri);
     } catch (err: any) {
-      alert(err?.message || 'Failed to process Invoice logo image.');
+      showSettingsBanner('error', err?.message || 'Failed to process Invoice logo image.');
     }
   };
 
@@ -533,7 +545,7 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({
 
   const handleSyncPosToInvoiceLogo = () => {
     if (!formData.logoUrl) {
-      alert('Please upload a POS App logo first or choose an invoice logo image.');
+      showSettingsBanner('error', 'Please upload a POS App logo first or choose an invoice logo image.');
       return;
     }
     const logoUrl = formData.logoUrl;
@@ -620,7 +632,7 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({
 
   const processAndApplyFavicon = async (file: File) => {
     if (!file.type.startsWith('image/') && !file.name.endsWith('.ico')) {
-      alert('Please upload a valid image file (ICO, PNG, SVG, WEBP, or JPG).');
+      showSettingsBanner('error', 'Please upload a valid image file (ICO, PNG, SVG, WEBP, or JPG).');
       return;
     }
 
@@ -634,7 +646,7 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({
       uploadFaviconToFirebaseStorage(file, dataUri);
     } catch (err) {
       console.error('Error processing favicon:', err);
-      alert('Could not process image for favicon. Please try another file.');
+      showSettingsBanner('error', 'Could not process image for favicon. Please try another file.');
     }
   };
 
@@ -670,7 +682,7 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({
 
   const handleUseLogoAsFavicon = () => {
     if (!formData.logoUrl) {
-      alert('Please upload a POS logo first or select a favicon file.');
+      showSettingsBanner('error', 'Please upload a POS logo first or select a favicon file.');
       return;
     }
     const logoUrl = formData.logoUrl;
@@ -722,7 +734,7 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `MobileShop_Backup_${new Date().toISOString().split('T')[0]}.json`;
+    a.download = `MobileShop_Backup_${toMmtDateString()}.json`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -737,13 +749,13 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({
         const json = event.target?.result as string;
         const success = StorageService.importData(json);
         if (success) {
-          alert('Backup restored successfully! The page will now refresh.');
-          window.location.reload();
+          showSettingsBanner('success', 'Backup restored successfully! Refreshing workspace...');
+          setTimeout(() => window.location.reload(), 1200);
         } else {
-          alert('Failed to parse backup file. Invalid format.');
+          showSettingsBanner('error', 'Failed to parse backup file. Invalid format.');
         }
       } catch (err) {
-        alert('Error reading backup file.');
+        showSettingsBanner('error', 'Error reading backup file.');
       }
     };
     reader.readAsText(file);
@@ -764,6 +776,32 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({
           </span>
         )}
       </div>
+
+      {settingsBanner && (
+        <div
+          className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 text-xs font-bold animate-in fade-in ${
+            settingsBanner.type === 'error'
+              ? 'bg-rose-50 border-rose-200 text-rose-900'
+              : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            {settingsBanner.type === 'error' ? (
+              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            )}
+            <span>{settingsBanner.text}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSettingsBanner(null)}
+            className="text-slate-400 hover:text-slate-700 font-bold px-1.5 cursor-pointer"
+          >
+            ✕
+          </button>
+        </div>
+      )}
 
       {/* Settings Section Quick Navigation */}
       <div className="flex items-center gap-2 overflow-x-auto pb-1 text-xs">
@@ -2309,11 +2347,7 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({
 
           <button
             type="button"
-            onClick={() => {
-              if (confirm('Are you sure you want to restore the default initial sample store data? This will load demo phones, cookware, and sample transactions.')) {
-                onResetData();
-              }
-            }}
+            onClick={() => setIsResetDemoModalOpen(true)}
             className="flex items-center justify-center gap-2 px-4 py-3 bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-xs rounded-xl transition-colors cursor-pointer"
           >
             <RotateCcw className="w-4 h-4 text-rose-600" />
@@ -2634,6 +2668,52 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({
                   </>
                 )}
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* In-App Reset Demo Data Confirmation Modal */}
+      {isResetDemoModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-xs p-4 animate-in fade-in duration-150">
+          <div className="bg-white w-full max-w-md rounded-2xl shadow-2xl border border-slate-200 overflow-hidden">
+            <div className="bg-rose-600 p-4 text-white flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <RotateCcw className="w-5 h-5" />
+                <h3 className="text-sm font-black">Reset to Demo Store Data?</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsResetDemoModalOpen(false)}
+                className="text-white/80 hover:text-white font-bold px-1 cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="p-5 space-y-4 text-xs text-slate-700">
+              <p className="leading-relaxed">
+                Are you sure you want to restore the default initial sample store data? This will load demo phones, cookware, and sample transactions and replace your current local state.
+              </p>
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setIsResetDemoModalOpen(false)}
+                  className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsResetDemoModalOpen(false);
+                    onResetData();
+                    showSettingsBanner('success', 'Default demo store data restored.');
+                  }}
+                  className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-xl shadow-xs cursor-pointer"
+                >
+                  Confirm Reset
+                </button>
+              </div>
             </div>
           </div>
         </div>

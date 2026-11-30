@@ -9,6 +9,7 @@ interface State {
   hasError: boolean;
   error: Error | null;
   errorInfo: ErrorInfo | null;
+  showResetConfirm: boolean;
 }
 
 export class ErrorBoundary extends Component<Props, State> {
@@ -16,10 +17,11 @@ export class ErrorBoundary extends Component<Props, State> {
     hasError: false,
     error: null,
     errorInfo: null,
+    showResetConfirm: false,
   };
 
   public static getDerivedStateFromError(error: Error): State {
-    return { hasError: true, error, errorInfo: null };
+    return { hasError: true, error, errorInfo: null, showResetConfirm: false };
   }
 
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
@@ -32,23 +34,21 @@ export class ErrorBoundary extends Component<Props, State> {
   };
 
   private handleResetCache = () => {
-    if (window.confirm('This will clear temporary local cache and reload with default data. Are you sure?')) {
-      try {
-        // Clear all mobileshop keys
-        const keysToRemove: string[] = [];
-        for (let i = 0; i < localStorage.length; i++) {
-          const key = localStorage.key(i);
-          if (key && key.startsWith('mobileshop_')) {
-            keysToRemove.push(key);
-          }
+    try {
+      // Clear all mobileshop keys
+      const keysToRemove: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key && key.startsWith('mobileshop_')) {
+          keysToRemove.push(key);
         }
-        keysToRemove.forEach(k => localStorage.removeItem(k));
-        sessionStorage.clear();
-      } catch {
-        // ignore
       }
-      window.location.href = window.location.pathname;
+      keysToRemove.forEach(k => localStorage.removeItem(k));
+      sessionStorage.clear();
+    } catch {
+      // ignore
     }
+    window.location.href = window.location.pathname;
   };
 
   private handleGoHome = () => {
@@ -98,14 +98,34 @@ export class ErrorBoundary extends Component<Props, State> {
                 <span>Return to Dashboard</span>
               </button>
 
-              <button
-                type="button"
-                onClick={this.handleResetCache}
-                className="inline-flex items-center gap-2 px-4 py-2.5 bg-red-950/40 hover:bg-red-900/60 text-red-300 font-medium rounded-xl border border-red-800/40 transition cursor-pointer text-xs"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>Reset Corrupted Cache</span>
-              </button>
+              {!this.state.showResetConfirm ? (
+                <button
+                  type="button"
+                  onClick={() => this.setState({ showResetConfirm: true })}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 bg-red-950/40 hover:bg-red-900/60 text-red-300 font-medium rounded-xl border border-red-800/40 transition cursor-pointer text-xs"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Reset Corrupted Cache</span>
+                </button>
+              ) : (
+                <div className="flex items-center gap-2 bg-red-950/60 border border-red-700/60 rounded-xl px-3 py-1.5">
+                  <span className="text-xs text-red-200">Clear local cache?</span>
+                  <button
+                    type="button"
+                    onClick={this.handleResetCache}
+                    className="px-2.5 py-1 bg-red-600 hover:bg-red-500 text-white text-xs font-bold rounded-lg cursor-pointer"
+                  >
+                    Confirm
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => this.setState({ showResetConfirm: false })}
+                    className="px-2 py-1 bg-slate-700 hover:bg-slate-600 text-slate-200 text-xs rounded-lg cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
             </div>
 
           </div>

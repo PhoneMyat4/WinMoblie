@@ -175,6 +175,7 @@ export const SocialMediaMarketing: React.FC<SocialMediaMarketingProps> = ({
   const [editPromptInput, setEditPromptInput] = useState('');
   const [isEditingImage, setIsEditingImage] = useState(false);
   const [editedImageResult, setEditedImageResult] = useState<string | null>(null);
+  const [isResetConfirmOpen, setIsResetConfirmOpen] = useState(false);
 
   // Auto-persist state changes to StorageService or clear if empty
   useEffect(() => {
@@ -193,6 +194,13 @@ export const SocialMediaMarketing: React.FC<SocialMediaMarketingProps> = ({
   }, [socialState]);
 
   // Reset all workflow inputs and remove saved draft
+  const executeResetWorkflow = useCallback(() => {
+    setSocialState({ ...DEFAULT_SOCIAL_STATE });
+    StorageService.clearSocialMarketingState();
+    setIsResetConfirmOpen(false);
+    showToast('info', 'Marketing pipeline reset. Ready for a new campaign!');
+  }, [showToast]);
+
   const handleResetWorkflow = useCallback((askConfirmation = true) => {
     const hasData = Boolean(
       socialState.selectedProductId || 
@@ -202,15 +210,12 @@ export const SocialMediaMarketing: React.FC<SocialMediaMarketingProps> = ({
     );
 
     if (askConfirmation && hasData && socialState.publishStatus !== 'published') {
-      if (!window.confirm('Start a new marketing post? This will clear the current product, photos, and draft caption.')) {
-        return;
-      }
+      setIsResetConfirmOpen(true);
+      return;
     }
 
-    setSocialState({ ...DEFAULT_SOCIAL_STATE });
-    StorageService.clearSocialMarketingState();
-    showToast('info', 'Marketing pipeline reset. Ready for a new campaign!');
-  }, [socialState, showToast]);
+    executeResetWorkflow();
+  }, [socialState, executeResetWorkflow]);
 
   // Whether an in-progress draft is currently active
   const hasActiveDraft = useMemo(() => {
@@ -2311,6 +2316,41 @@ export const SocialMediaMarketing: React.FC<SocialMediaMarketingProps> = ({
                   </button>
                 )}
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* In-App Reset Marketing Draft Confirmation Modal */}
+      {isResetConfirmOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-sm w-full p-5">
+            <div className="flex items-start gap-3">
+              <div className="p-2 rounded-xl bg-amber-100 text-amber-600 shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">Start New Marketing Post?</h3>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  This will clear the current selected product, media gallery items, and draft caption.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 mt-5">
+              <button
+                type="button"
+                onClick={() => setIsResetConfirmOpen(false)}
+                className="px-3.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100 rounded-lg cursor-pointer"
+              >
+                Keep Draft
+              </button>
+              <button
+                type="button"
+                onClick={executeResetWorkflow}
+                className="px-4 py-1.5 text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white rounded-lg shadow-xs cursor-pointer"
+              >
+                Reset Pipeline
+              </button>
             </div>
           </div>
         </div>

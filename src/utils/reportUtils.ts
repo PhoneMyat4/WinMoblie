@@ -1,5 +1,6 @@
 import { Sale, SaleItem, Product, Customer, ProductCategory, PaymentMethod } from '../types';
 import { canonicalCategory } from '../data/categoryTaxonomy';
+import { toMmtDateString } from './formatters';
 
 /**
  * Resolves the historical unit cost of a SaleItem without clobbering valid 0 Ks
@@ -162,8 +163,15 @@ export function getDateRangeBounds(
     }
     case 'custom': {
       if (customStartStr && customEndStr) {
-        const start = new Date(customStartStr);
-        const end = new Date(customEndStr);
+        const parseCalendarDate = (s: string) => {
+          const parts = s.trim().split('-').map(Number);
+          if (parts.length === 3 && !parts.some(isNaN)) {
+            return new Date(parts[0], parts[1] - 1, parts[2]);
+          }
+          return new Date(s);
+        };
+        const start = parseCalendarDate(customStartStr);
+        const end = parseCalendarDate(customEndStr);
         return {
           startDate: startOfDay(start),
           endDate: endOfDay(end),
@@ -322,7 +330,7 @@ export function exportToCsv(filename: string, headers: string[], rows: (string |
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.setAttribute('href', url);
-  link.setAttribute('download', `${filename}_${new Date().toISOString().slice(0, 10)}.csv`);
+  link.setAttribute('download', `${filename}_${toMmtDateString()}.csv`);
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);

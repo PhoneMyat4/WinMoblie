@@ -74,7 +74,8 @@ import {
   FocDistributionRecord
 } from '../types';
 import { findExactVariantMatch, normalizeVariantText } from '../utils/variantUtils';
-import { canonicalCategory } from '../data/categoryTaxonomy';
+import { canonicalCategory, isPhoneCategory } from '../data/categoryTaxonomy';
+import { toMmtDateString } from '../utils/formatters';
 
 export const PENDING_AUDIT_LOGS_KEY = 'pending_audit_logs';
 
@@ -1479,7 +1480,12 @@ export class FirestoreSyncService {
           });
 
           if (snap.empty) {
-            StorageService.saveAuditLogs([], false);
+            const pendingQueue = this.getPendingAuditLogs();
+            if (pendingQueue.length > 0) {
+              StorageService.saveAuditLogs(pendingQueue, false);
+            } else {
+              StorageService.saveAuditLogs([], false);
+            }
             this.updateStatus({ lastSyncedAt: new Date(), error: null });
             return;
           }
@@ -1496,9 +1502,22 @@ export class FirestoreSyncService {
             }
           });
 
-          // Note: Audit logs are append-only in Firestore (allow delete: if false); mock logs are filtered out in-memory above.
+          // Merge any unsynced local pending_audit_logs so offline logs are never wiped by remote snapshots
+          const pendingLocalLogs = this.getPendingAuditLogs();
+          const mergedMap = new Map<string, AuditLogEntry>();
+          remoteLogs.forEach(l => {
+            if (l?.id) mergedMap.set(l.id, l);
+          });
+          pendingLocalLogs.forEach(l => {
+            if (l?.id && !mergedMap.has(l.id) && !removedIds.has(l.id)) {
+              mergedMap.set(l.id, l);
+            }
+          });
+          const mergedLogs = Array.from(mergedMap.values()).sort(
+            (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+          );
 
-          StorageService.saveAuditLogs(remoteLogs, false);
+          StorageService.saveAuditLogs(mergedLogs, false);
           if (typeof window !== 'undefined') {
             window.dispatchEvent(new CustomEvent('mobileshop_data_updated', {
               detail: { key: 'AUDIT_LOGS', timestamp: Date.now() }
@@ -2182,11 +2201,18 @@ export class FirestoreSyncService {
             const updatedImeiPairs = liveProd.imeiPairs
               ? liveProd.imeiPairs.filter(p => !usedImeis.includes(p.imei1) && (!p.imei2 || !usedImei2s.includes(p.imei2)))
               : undefined;
+            const latestRemainingPair =
+              updatedImeiPairs && updatedImeiPairs.length > 0
+                ? [...updatedImeiPairs].reverse().find(p => p.costPrice !== undefined && Number(p.costPrice) >= 0)
+                : undefined;
 
             transaction.update(prodInfo.ref, sanitizeForFirestore({
               stock: newStock,
               imeiList: updatedImeiList || [],
               imeiPairs: updatedImeiPairs || [],
+              ...(latestRemainingPair?.costPrice !== undefined
+                ? { costPrice: Math.round(Number(latestRemainingPair.costPrice)) }
+                : {}),
               updatedAt: new Date().toISOString(),
               lastModifiedAt: new Date().toISOString(),
             }));
@@ -2364,12 +2390,12 @@ export class FirestoreSyncService {
           transaction.set(auditRef, sanitizeForFirestore({
             id: auditId,
             timestamp: new Date().toISOString(),
-            staffId: finalizedSale.soldBy || 'cashier',
+            staffId: finalizedSale.soldById || finalizedSale.soldBy || 'cashier',
             staffName: finalizedSale.soldBy || 'Cashier',
             staffRole: staffRole,
-            actionType: 'SALE_COMPLETED',
+            actionType: 'SALE_CREATED',
             category: 'sales',
-            severity: 'info',
+            severity: 'success',
             summary: `Completed Sale #${finalizedSale.invoiceNumber} for ${finalizedSale.customerName} (${Math.round(finalizedSale.grandTotal).toLocaleString()} Ks)`,
             details: {
               targetId: finalizedSale.id,
@@ -2378,6 +2404,7 @@ export class FirestoreSyncService {
               amount: Math.round(finalizedSale.grandTotal),
               paymentMethod: finalizedSale.paymentMethod,
             },
+            expireAt: new Date(Date.now() + 180 * 24 * 60 * 60 * 1000).toISOString(),
           }));
         });
 
@@ -3105,7 +3132,9 @@ export class FirestoreSyncService {
             invoiceNumber: liveSale.invoiceNumber,
             amount: effectiveRefundAmount,
             paymentMethod: params.refundMethod,
+            reason: params.reason,
           },
+          expireAt: new Date(Date.now() + 180 * 24 * 60 * 60 * 1000).toISOString(),
         }));
       });
 
@@ -3502,7 +3531,7 @@ export class FirestoreSyncService {
             timestamp: nowIso,
             staffId: transfer.requestedBy?.staffId || 'staff',
             staffName: transfer.requestedBy?.name || 'Authorized Staff',
-            staffRole: 'Inventory Manager',
+            staffRole: 'Inventory_Staff',
             actionType: 'STOCK_TRANSFER_REQUESTED',
             category: 'inventory',
             severity: 'info',
@@ -3512,6 +3541,7 @@ export class FirestoreSyncService {
               targetName: committedTransfer.transferNumber,
               quantityChange: committedTransfer.totalRequestedQty,
             },
+            expireAt: new Date(Date.now() + 180 * 24 * 60 * 60 * 1000).toISOString(),
             syncedAt: nowIso,
           })
         );
@@ -3604,7 +3634,7 @@ export class FirestoreSyncService {
             timestamp: nowIso,
             staffId: staff.staffId || 'staff',
             staffName: staff.name || 'Store Manager',
-            staffRole: 'Inventory Manager',
+            staffRole: 'Manager',
             actionType: 'STOCK_TRANSFER_APPROVED',
             category: 'inventory',
             severity: 'info',
@@ -3613,6 +3643,7 @@ export class FirestoreSyncService {
               targetId: updated.id,
               targetName: updated.transferNumber,
             },
+            expireAt: new Date(Date.now() + 180 * 24 * 60 * 60 * 1000).toISOString(),
             syncedAt: nowIso,
           })
         );
@@ -3947,7 +3978,7 @@ export class FirestoreSyncService {
             timestamp: nowIso,
             staffId: staff.staffId || 'staff',
             staffName: staff.name || 'Warehouse Dispatcher',
-            staffRole: 'Inventory Manager',
+            staffRole: 'Inventory_Staff',
             actionType: 'STOCK_TRANSFER_DISPATCHED',
             category: 'inventory',
             severity: 'info',
@@ -3957,6 +3988,7 @@ export class FirestoreSyncService {
               targetName: updatedTransfer.transferNumber,
               quantityChange: -totalDispatchedQty,
             },
+            expireAt: new Date(Date.now() + 180 * 24 * 60 * 60 * 1000).toISOString(),
             syncedAt: nowIso,
           })
         );
@@ -4197,6 +4229,9 @@ export class FirestoreSyncService {
 
           if (group.totalDiscrepancyQty > 0) {
             const discQty = group.totalDiscrepancyQty;
+            let specificTransitCostImpact = (Number(pData?.costPrice) || 0) * discQty;
+            let firstMissingImei2: string | undefined;
+
             if (pData) {
               const liveStock = Number(pData.stock) || 0;
               const deductStockQty = Math.min(liveStock, discQty);
@@ -4205,6 +4240,31 @@ export class FirestoreSyncService {
               const qImeiSet = new Set<string>(pData.quarantinedImeis || []);
               group.missingImeis.forEach(im => qImeiSet.add(im));
               const nextQuarantinedImeis = Array.from(qImeiSet);
+
+              if (Array.isArray(pData.imeiPairs) && pData.imeiPairs.length > 0 && missingSet.size > 0) {
+                const matchedMissingPairs = pData.imeiPairs.filter(pair => {
+                  const im1 = String(pair?.imei1 || '').trim();
+                  const im2 = pair?.imei2 ? String(pair.imei2).trim() : '';
+                  return missingSet.has(im1) || (Boolean(im2) && missingSet.has(im2));
+                });
+                if (matchedMissingPairs.length > 0) {
+                  firstMissingImei2 = matchedMissingPairs[0]?.imei2;
+                  const fallbackCost = Number(pData.costPrice) || 0;
+                  const pairsCost = matchedMissingPairs.slice(0, discQty).reduce((sum, pair) => {
+                    const c =
+                      pair.costPrice !== undefined &&
+                      pair.costPrice !== null &&
+                      Number.isFinite(Number(pair.costPrice)) &&
+                      Number(pair.costPrice) >= 0
+                        ? Number(pair.costPrice)
+                        : fallbackCost;
+                    return sum + c;
+                  }, 0);
+                  const remainingUnpaired = Math.max(0, discQty - matchedMissingPairs.length);
+                  specificTransitCostImpact = Math.round(pairsCost + remainingUnpaired * fallbackCost);
+                }
+              }
+
               const nextImeiPairs = Array.isArray(pData.imeiPairs)
                 ? pData.imeiPairs.map(pair => {
                     const im1 = String(pair?.imei1 || '').trim();
@@ -4225,11 +4285,34 @@ export class FirestoreSyncService {
                   })
                 : pData.imeiPairs;
 
+              let nextCostPrice = Number(pData.costPrice) || 0;
+              if (Array.isArray(nextImeiPairs) && nextImeiPairs.length > 0) {
+                const activeRemainingPairs = nextImeiPairs.filter(pair => {
+                  const im1 = String(pair?.imei1 || '').trim();
+                  if (!im1 || qImeiSet.has(im1)) return false;
+                  return (
+                    pair.status !== 'Quarantined' &&
+                    pair.status !== 'Pending RMA' &&
+                    pair.status !== 'Written-Off' &&
+                    pair.status !== 'Sold' &&
+                    pair.status !== 'RMA' &&
+                    pair.status !== 'Defective'
+                  );
+                });
+                const latestWithCost = [...activeRemainingPairs]
+                  .reverse()
+                  .find(pair => Number(pair.costPrice) > 0);
+                if (latestWithCost && Number(latestWithCost.costPrice) > 0) {
+                  nextCostPrice = Math.round(Number(latestWithCost.costPrice));
+                }
+              }
+
               const qPayload: Record<string, any> = {
                 quarantinedStock: nextQuarantinedStock,
                 imeiList: nextImeiList,
                 quarantinedImeis: nextQuarantinedImeis,
                 ...(nextImeiPairs !== undefined ? { imeiPairs: nextImeiPairs } : {}),
+                ...(nextCostPrice > 0 ? { costPrice: nextCostPrice } : {}),
                 updatedAt: nowIso,
                 syncedAt: nowIso,
               };
@@ -4258,7 +4341,8 @@ export class FirestoreSyncService {
               sku: pData?.sku || group.sku || 'SKU',
               barcode: pData?.barcode || 'BARCODE',
               serialOrImei: group.missingImeis[0],
-              costImpact: (pData?.costPrice || 0) * discQty,
+              ...(firstMissingImei2 ? { imei2: firstMissingImei2 } : {}),
+              costImpact: Math.round(specificTransitCostImpact),
               originalSellingPrice: (pData?.sellingPrice || 0) * discQty,
               quarantinedQuantity: discQty,
               locationId: liveTransfer.toLocationId,
@@ -4268,7 +4352,7 @@ export class FirestoreSyncService {
               phase: 'assessment',
               reportedAt: nowIso,
               reportedBy: staff.name,
-              damageReason: 'Customer return',
+              damageReason: 'Transit / Delivery damage',
               quarantineNotes: `Transit shrinkage: ${discQty} unit(s) missing on receipt for ${liveTransfer.transferNumber}. Note: ${discrepancyReason || 'Discrepancy reported on delivery arrival'}`,
             };
             committedDamageLogs.push(dmgLog);
@@ -4396,7 +4480,7 @@ export class FirestoreSyncService {
             timestamp: nowIso,
             staffId: staff.staffId || 'staff',
             staffName: staff.name || 'Branch Receiver',
-            staffRole: 'Inventory Manager',
+            staffRole: 'Inventory_Staff',
             actionType: 'STOCK_TRANSFER_RECEIVED',
             category: 'inventory',
             severity: committedDamageLogs.length > 0 ? 'warning' : 'success',
@@ -4408,6 +4492,7 @@ export class FirestoreSyncService {
               targetName: updatedTransfer.transferNumber,
               quantityChange: totalReceivedQty,
             },
+            expireAt: new Date(Date.now() + 180 * 24 * 60 * 60 * 1000).toISOString(),
             syncedAt: nowIso,
           })
         );
@@ -4573,7 +4658,7 @@ export class FirestoreSyncService {
             timestamp: nowIso,
             staffId: staff.staffId || 'staff',
             staffName: staff.name || 'Store Manager',
-            staffRole: 'Inventory Manager',
+            staffRole: 'Manager',
             actionType: 'STOCK_TRANSFER_REJECTED',
             category: 'inventory',
             severity: 'warning',
@@ -4583,6 +4668,7 @@ export class FirestoreSyncService {
               targetName: updatedTransfer.transferNumber,
               reason: updatedTransfer.rejectionReason,
             },
+            expireAt: new Date(Date.now() + 180 * 24 * 60 * 60 * 1000).toISOString(),
             syncedAt: nowIso,
           })
         );
@@ -4745,9 +4831,16 @@ export class FirestoreSyncService {
       }
     >();
 
+    const totalPoUnitsForLanded = workingPurchase.items.reduce(
+      (sum, it) => sum + Math.max(0, Number(it.quantity) || 0),
+      0
+    );
+    const deliveryPerUnit =
+      totalPoUnitsForLanded > 0 ? Math.round((Number(workingPurchase.deliveryCharges) || 0) / totalPoUnitsForLanded) : 0;
+
     for (let idx = 0; idx < workingPurchase.items.length; idx++) {
       const item = workingPurchase.items[idx];
-      item.landedUnitCost = item.unitCost;
+      item.landedUnitCost = Math.round((Number(item.unitCost) || 0) + deliveryPerUnit);
       const qty = Math.max(0, Number(item.quantity) || 0);
       if (qty <= 0) continue;
 
@@ -5054,9 +5147,19 @@ export class FirestoreSyncService {
                   ? 0
                   : Math.max(0, Number(item.unitCost) || 0);
 
+              const isSerializedGroup =
+                isPhoneCategory(liveProd.category) ||
+                group.incomingImeiPairs.length > 0 ||
+                (Array.isArray(liveProd.imeiPairs) && liveProd.imeiPairs.length > 0);
+
               if (itemQty > 0) {
-                if (runningStock > 0 && oldCost >= 0) {
-                  // Moving Weighted Average Cost (AVCO) across existing on-hand stock and newly received stock
+                if (isSerializedGroup) {
+                  // Serialized phones track exact unit cost per IMEI in imeiPairs; keep catalog costPrice at the latest received paid unit cost
+                  if (incomingUnitCost > 0 || runningStock === 0) {
+                    runningCost = Math.round(incomingUnitCost);
+                  }
+                } else if (runningStock > 0 && oldCost >= 0) {
+                  // Moving Weighted Average Cost (AVCO) for bulk non-IMEI items/accessories
                   runningCost = Math.round(
                     (runningStock * oldCost + itemQty * incomingUnitCost) / (runningStock + itemQty)
                   );
@@ -5187,8 +5290,14 @@ export class FirestoreSyncService {
                 item.isFoc && (item.focType === 'supplier_bonus' || item.focType === 'shop_funded_expensed' || item.unitCost === 0)
                   ? 0
                   : Math.max(0, Number(item.unitCost) || 0);
+              const isSerializedNewGroup =
+                isPhoneCategory(firstItem.category) || group.incomingImeiPairs.length > 0;
               if (itemQty > 0) {
-                if (runningStock > 0) {
+                if (isSerializedNewGroup) {
+                  if (incomingUnitCost > 0 || runningStock === 0) {
+                    runningCost = Math.round(incomingUnitCost);
+                  }
+                } else if (runningStock > 0) {
                   runningCost = Math.round(
                     (runningStock * runningCost + itemQty * incomingUnitCost) / (runningStock + itemQty)
                   );
@@ -5392,7 +5501,7 @@ export class FirestoreSyncService {
             timestamp: nowIso,
             staffId: workingPurchase.receivedBy || 'staff',
             staffName: workingPurchase.receivedBy || 'Authorized Staff',
-            staffRole: 'Inventory Manager',
+            staffRole: 'Inventory_Staff',
             actionType: 'PURCHASE_RECEIVED',
             category: 'purchases',
             severity: 'success',
@@ -5406,6 +5515,7 @@ export class FirestoreSyncService {
               quantityChange: totalUnits,
               locationId: receivingLocId,
             },
+            expireAt: new Date(Date.now() + 180 * 24 * 60 * 60 * 1000).toISOString(),
             syncedAt: nowIso,
           })
         );
@@ -5643,6 +5753,7 @@ export class FirestoreSyncService {
           decrementQty: number;
           nextImeiList: string[];
           nextImeiPairs: ImeiPair[];
+          nextCostPrice?: number;
           branchRef: any;
           nextBranch?: BranchInventory;
         }> = [];
@@ -5696,6 +5807,14 @@ export class FirestoreSyncService {
             const nextImeiPairs = liveImeiPairs.filter(
               pair => !group.imeis.has(String(pair?.imei1 || '').trim())
             );
+            const latestRemainingPair =
+              nextImeiPairs.length > 0
+                ? [...nextImeiPairs].reverse().find(p => p.costPrice !== undefined && Number(p.costPrice) >= 0)
+                : undefined;
+            const nextCostPrice =
+              latestRemainingPair?.costPrice !== undefined
+                ? Math.round(Number(latestRemainingPair.costPrice))
+                : liveProd.costPrice;
 
             let nextBranch: BranchInventory | undefined;
             if (read.branchSnap.exists()) {
@@ -5720,6 +5839,7 @@ export class FirestoreSyncService {
               decrementQty: group.totalQty,
               nextImeiList,
               nextImeiPairs,
+              nextCostPrice,
               branchRef: read.branchRef,
               nextBranch,
             });
@@ -5728,6 +5848,7 @@ export class FirestoreSyncService {
               product: {
                 ...liveProd,
                 stock: liveStock - group.totalQty,
+                costPrice: nextCostPrice,
                 imeiList: nextImeiList,
                 imeiPairs: nextImeiPairs,
                 updatedAt: nowIso,
@@ -5782,6 +5903,7 @@ export class FirestoreSyncService {
               ...sanitizeForFirestore({
                 imeiList: pr.nextImeiList,
                 imeiPairs: pr.nextImeiPairs,
+                ...(pr.nextCostPrice !== undefined ? { costPrice: pr.nextCostPrice } : {}),
                 updatedAt: nowIso,
                 syncedAt: nowIso,
               }),
@@ -5829,7 +5951,7 @@ export class FirestoreSyncService {
             timestamp: nowIso,
             staffId: staffName || 'staff',
             staffName: staffName || 'Authorized Staff',
-            staffRole: 'Inventory Manager',
+            staffRole: 'Inventory_Staff',
             actionType: 'PURCHASE_REVERTED',
             category: 'purchases',
             severity: 'warning',
@@ -5842,6 +5964,7 @@ export class FirestoreSyncService {
               quantityChange: shouldRollbackInventory ? -totalRolledQty : 0,
               newValue: targetStatus,
             },
+            expireAt: new Date(Date.now() + 180 * 24 * 60 * 60 * 1000).toISOString(),
             syncedAt: nowIso,
           })
         );
@@ -6534,10 +6657,17 @@ export class FirestoreSyncService {
                   p => !usedImeis.includes(p.imei1) && (!p.imei2 || !usedImei2s.includes(p.imei2))
                 )
               : undefined;
+            const latestRemainingPair =
+              nextImeiPairs && nextImeiPairs.length > 0
+                ? [...nextImeiPairs].reverse().find(p => p.costPrice !== undefined && Number(p.costPrice) >= 0)
+                : undefined;
 
             const updatedProd: Product = {
               ...liveProd,
               stock: newStock,
+              ...(latestRemainingPair?.costPrice !== undefined
+                ? { costPrice: Math.round(Number(latestRemainingPair.costPrice)) }
+                : {}),
               ...(nextImeis !== undefined ? { imeiList: nextImeis } : {}),
               ...(nextImeiPairs !== undefined ? { imeiPairs: nextImeiPairs } : {}),
               updatedAt: nowIso,
@@ -6548,6 +6678,9 @@ export class FirestoreSyncService {
               updatedProd,
               payload: sanitizeForFirestore({
                 stock: newStock,
+                ...(latestRemainingPair?.costPrice !== undefined
+                  ? { costPrice: Math.round(Number(latestRemainingPair.costPrice)) }
+                  : {}),
                 ...(nextImeis !== undefined ? { imeiList: nextImeis } : {}),
                 ...(nextImeiPairs !== undefined ? { imeiPairs: nextImeiPairs } : {}),
                 updatedAt: nowIso,
@@ -6599,7 +6732,7 @@ export class FirestoreSyncService {
             const principalCredit = Math.max(0, Math.round(Number(sale.grandTotal || 0)) - downPayment);
             const dueDate =
               sale.paymentDetails?.dueDate ||
-              new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+              toMmtDateString(new Date(Date.now() + 30 * 24 * 60 * 60 * 1000));
             resolvedCreditRecord = {
               id: creditId,
               creditNumber: sale.creditSaleNumber || `CRD-${locCode}-${yyyymmdd}-${sale.id.slice(-4).toUpperCase()}`,
@@ -8514,9 +8647,16 @@ export class FirestoreSyncService {
                 prodUpdate.imeiList = liveProd.imeiList.filter(im => !removedSet.has(String(im).trim()));
               }
               if (liveProd.imeiPairs) {
-                prodUpdate.imeiPairs = liveProd.imeiPairs.filter(
+                const filteredPairs = liveProd.imeiPairs.filter(
                   pair => !removedSet.has(String(pair.imei1).trim()) && (!pair.imei2 || !removedSet.has(String(pair.imei2).trim()))
                 );
+                prodUpdate.imeiPairs = filteredPairs;
+                const latestRemainingPair = [...filteredPairs]
+                  .reverse()
+                  .find(p => p.costPrice !== undefined && Number(p.costPrice) >= 0);
+                if (latestRemainingPair && latestRemainingPair.costPrice !== undefined) {
+                  prodUpdate.costPrice = Math.round(Number(latestRemainingPair.costPrice));
+                }
               }
             } else if (delta > 0 || adj.type === 'add' || adj.reason === 'restock') {
               const mergedList = Array.from(new Set([...(liveProd.imeiList || []).map(im => String(im).trim()), ...cleanedImeis]));
@@ -9048,10 +9188,18 @@ export class FirestoreSyncService {
       const activityDocRef = doc(db, 'activityLogs', entry.id);
       const auditDocRef = doc(db, 'auditLogs', entry.id);
 
-      await Promise.allSettled([
+      const results = await Promise.allSettled([
         setDoc(activityDocRef, sanitized),
         setDoc(auditDocRef, sanitized)
       ]);
+
+      const anyFailed = results.some(r => r.status === 'rejected');
+      if (anyFailed) {
+        const firstErr = results.find((r): r is PromiseRejectedResult => r.status === 'rejected')?.reason;
+        console.warn('[FirestoreSync] Push activity log rejected by Firestore, queueing in pending_audit_logs:', firstErr?.message || firstErr);
+        this.queuePendingAuditLog(entry);
+        return;
+      }
 
       this.updateStatus({ lastSyncedAt: new Date(), error: null });
     } catch (err: any) {
@@ -9326,7 +9474,7 @@ export class FirestoreSyncService {
       await this.batchWriteCollection('personalDebts', personalDebts, pd => pd.id);
       await this.batchWriteCollection('facebookPosts', facebookPosts, fp => fp.id);
       const auditLogs = StorageService.getAuditLogs();
-      await this.batchWriteCollection('auditLogs', auditLogs, al => al.id);
+      await this.syncAuditLogs(auditLogs);
 
       const locations = StorageService.getLocations();
       await this.syncLocations(locations);
@@ -9423,7 +9571,7 @@ export class FirestoreSyncService {
       try {
         const cleanDrawer: CashDrawerRecord = {
           id: `shift_${Date.now()}`,
-          date: new Date().toISOString().split('T')[0],
+          date: toMmtDateString(),
           openedAt: new Date().toISOString(),
           closedAt: new Date().toISOString(),
           openedBy: 'Administrator',

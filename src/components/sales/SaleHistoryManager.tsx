@@ -23,7 +23,7 @@ import {
   Gift
 } from 'lucide-react';
 import { Sale, PaymentMethod, ShopSettings, StaffUser, Product } from '../../types';
-import { formatCurrency, formatDate, formatDateTime, getPaymentMethodInfo, formatSalePaymentBreakdown } from '../../utils/formatters';
+import { formatCurrency, formatDate, formatDateTime, getPaymentMethodInfo, formatSalePaymentBreakdown, toMmtDateString } from '../../utils/formatters';
 import { RefundModal } from '../modals/RefundModal';
 import { StorageService } from '../../utils/storage';
 import { DailySaleReport } from '../reports/DailySaleReport';
@@ -91,7 +91,7 @@ export const SaleHistoryManager: React.FC<SaleHistoryManagerProps> = ({
   const [voidRefundRef, setVoidRefundRef] = useState('');
   const [isArchiveModalOpen, setIsArchiveModalOpen] = useState(false);
   const [selectedCustomDate, setSelectedCustomDate] = useState<string>(() => {
-    return new Date().toISOString().slice(0, 10);
+    return toMmtDateString(new Date());
   });
   const [searchQuery, setSearchQuery] = useState('');
   const [paymentFilter, setPaymentFilter] = useState<string>('all');
@@ -354,8 +354,8 @@ export const SaleHistoryManager: React.FC<SaleHistoryManagerProps> = ({
   };
 
   const now = new Date();
-  const todayStr = now.toISOString().split('T')[0];
-  const yesterday = new Date(Date.now() - 86400000).toISOString().split('T')[0];
+  const todayStr = toMmtDateString(now);
+  const yesterday = toMmtDateString(new Date(Date.now() - 86400000));
 
   const filteredSales = sales.filter((sale) => {
     const matchesSearch = 
@@ -364,7 +364,8 @@ export const SaleHistoryManager: React.FC<SaleHistoryManagerProps> = ({
       (sale.customerPhone && sale.customerPhone.includes(searchQuery)) ||
       sale.items.some(i => 
         i.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        (i.imei && i.imei.includes(searchQuery))
+        (i.imei && i.imei.includes(searchQuery)) ||
+        (i.imei2 && i.imei2.includes(searchQuery))
       );
 
     const matchesPayment = paymentFilter === 'all' || sale.paymentMethod === paymentFilter;
@@ -376,19 +377,19 @@ export const SaleHistoryManager: React.FC<SaleHistoryManagerProps> = ({
         : !sale.items.some(i => i.isFoc);
 
     let matchesDate = true;
+    const saleDateMmt = toMmtDateString(sale.date);
     if (dateFilter === 'today') {
-      matchesDate = sale.date.startsWith(todayStr);
+      matchesDate = saleDateMmt === todayStr;
     } else if (dateFilter === 'yesterday') {
-      matchesDate = sale.date.startsWith(yesterday);
+      matchesDate = saleDateMmt === yesterday;
     } else if (dateFilter === 'custom_date') {
-      matchesDate = sale.date.startsWith(selectedCustomDate);
+      matchesDate = saleDateMmt === selectedCustomDate;
     } else if (dateFilter === 'week') {
       const saleDate = new Date(sale.date);
       const diffDays = (now.getTime() - saleDate.getTime()) / (1000 * 3600 * 24);
       matchesDate = diffDays <= 7;
     } else if (dateFilter === 'month') {
-      const saleDate = new Date(sale.date);
-      matchesDate = saleDate.getMonth() === now.getMonth() && saleDate.getFullYear() === now.getFullYear();
+      matchesDate = saleDateMmt.slice(0, 7) === todayStr.slice(0, 7);
     }
 
     return matchesSearch && matchesPayment && matchesStatus && matchesDate && matchesFoc;
@@ -414,26 +415,49 @@ export const SaleHistoryManager: React.FC<SaleHistoryManagerProps> = ({
   }, [sales]);
 
   const handleExportCsv = () => {
-    const headers = ['Invoice No', 'Date', 'Customer Name', 'Phone', 'Payment Method', 'Items Count', 'Subtotal', 'Discount', 'Grand Total', 'Status', 'Sold By'];
-    const rows = filteredSales.map(s => [
-      s.invoiceNumber,
-      formatDateTime(s.date),
-      `"${s.customerName}"`,
-      s.customerPhone || '',
-      (s.paymentMethod || 'cash').toUpperCase(),
-      s.items.reduce((sum, i) => sum + i.quantity, 0),
-      s.subtotal,
-      s.discountTotal,
-      s.grandTotal,
-      (s.status || 'completed').toUpperCase(),
-      `"${s.soldBy}"`
-    ]);
+    const headers = [
+      'Invoice No',
+      'Date',
+      'Customer Name',
+      'Phone',
+      'Payment Method',
+      'Items Count',
+      'Subtotal',
+      'Discount',
+      'Grand Total',
+      'Refunded Amount',
+      'Net Revenue',
+      'Status',
+      'Sold By',
+    ];
+    const rows = filteredSales.map(s => {
+      const refundedAmt = Math.max(0, Number(s.totalRefundedAmount) || 0);
+      const netRev =
+        s.status === 'refunded' || s.status === 'voided'
+          ? 0
+          : Math.max(0, (Number(s.grandTotal) || 0) - refundedAmt);
+      return [
+        s.invoiceNumber,
+        `"${formatDateTime(s.date).replace(/"/g, '""')}"`,
+        `"${(s.customerName || '').replace(/"/g, '""')}"`,
+        s.customerPhone || '',
+        (s.paymentMethod || 'cash').toUpperCase(),
+        s.items.reduce((sum, i) => sum + i.quantity, 0),
+        s.subtotal,
+        s.discountTotal,
+        s.grandTotal,
+        refundedAmt,
+        netRev,
+        (s.status || 'completed').toUpperCase(),
+        `"${(s.soldBy || '').replace(/"/g, '""')}"`,
+      ];
+    });
 
-    const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
+    const csvContent = 'data:text/csv;charset=utf-8,\uFEFF' + [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
     const encodedUri = encodeURI(csvContent);
     const link = document.createElement('a');
     link.setAttribute('href', encodedUri);
-    link.setAttribute('download', `Sales_History_${new Date().toISOString().split('T')[0]}.csv`);
+    link.setAttribute('download', `Sales_History_${toMmtDateString()}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -731,6 +755,7 @@ export const SaleHistoryManager: React.FC<SaleHistoryManagerProps> = ({
                 <option value="cb">CB Bank</option>
                 <option value="yoma">Yoma Bank</option>
                 <option value="split">Split Multi-Payment</option>
+                <option value="credit">Credit Sale (အကြွေး)</option>
               </select>
 
               <select
@@ -997,7 +1022,7 @@ export const SaleHistoryManager: React.FC<SaleHistoryManagerProps> = ({
                               )}
                               {item.imei && (
                                 <span className="block text-[10px] text-blue-700 font-mono">
-                                  IMEI: {item.imei}
+                                  IMEI: {item.imei}{item.imei2 ? ` / ${item.imei2}` : ''}
                                 </span>
                               )}
                             </div>

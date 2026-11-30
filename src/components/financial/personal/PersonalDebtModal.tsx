@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { X, Check, HandCoins, AlertCircle, Phone, Calendar } from 'lucide-react';
 import { PersonalDebtIOU, ShopSettings } from '../../../types';
-import { formatCurrency } from '../../../utils/formatters';
+import { formatCurrency, toMmtDateString } from '../../../utils/formatters';
 
 interface PersonalDebtModalProps {
   isOpen: boolean;
@@ -58,7 +58,7 @@ export const PersonalDebtModal: React.FC<PersonalDebtModalProps> = ({
       notes: notes.trim() || undefined,
       createdAt: iou?.createdAt || new Date().toISOString(),
       payments: iou?.payments || (paid > 0 ? [
-        { id: `pay-${Date.now()}`, date: new Date().toISOString().split('T')[0], amount: paid, notes: 'Initial recorded repayment' }
+        { id: `pay-${Date.now()}`, date: toMmtDateString(), amount: paid, notes: 'Initial recorded repayment' }
       ] : []),
     };
 

@@ -67,8 +67,9 @@ import { SaleKpiReport } from './SaleKpiReport';
 import { DailySaleReport } from './DailySaleReport';
 import { AnnualProfitManager } from '../financial/AnnualProfitManager';
 import { MonthlyProfitManager } from '../financial/MonthlyProfitManager';
-import { formatCurrency, getCategoryLabel } from '../../utils/formatters';
+import { formatCurrency, getCategoryLabel, toMmtDateString } from '../../utils/formatters';
 import { canonicalCategory, CANONICAL_CATEGORIES } from '../../data/categoryTaxonomy';
+import { getProductTotalStockCostValuation } from '../../utils/capitalUtils';
 
 export type ReportSubTab = 
   | 'daily_sales'
@@ -292,7 +293,7 @@ export const ReportsManager: React.FC<ReportsManagerProps> = ({
   purchases = [],
   cashDrawer = {
     id: 'DRAWER-TODAY',
-    date: new Date().toISOString().slice(0, 10),
+    date: toMmtDateString(),
     openedAt: new Date().toISOString(),
     openedBy: 'Admin',
     openingFloat: 50000,
@@ -324,12 +325,10 @@ export const ReportsManager: React.FC<ReportsManagerProps> = ({
   const [timeframePreset, setTimeframePreset] = useState<TimeframePreset>('last_30_days');
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [customStartDate, setCustomStartDate] = useState<string>(() => {
-    const d = new Date();
-    d.setDate(d.getDate() - 30);
-    return d.toISOString().slice(0, 10);
+    return toMmtDateString(new Date(Date.now() - 30 * 86400000));
   });
   const [customEndDate, setCustomEndDate] = useState<string>(() => {
-    return new Date().toISOString().slice(0, 10);
+    return toMmtDateString();
   });
 
   // Handle clicking outside to close report dropdown
@@ -511,8 +510,7 @@ export const ReportsManager: React.FC<ReportsManagerProps> = ({
     let totalStockUnits = 0;
     categoryFilteredProducts.forEach(p => {
       const positiveStock = Math.max(0, Number(p.stock) || 0);
-      const safeCost = Math.max(0, Number(p.costPrice) || 0);
-      totalStockValuation += safeCost * positiveStock;
+      totalStockValuation += getProductTotalStockCostValuation(p);
       totalStockUnits += positiveStock;
     });
 
@@ -531,7 +529,7 @@ export const ReportsManager: React.FC<ReportsManagerProps> = ({
     const categoryLabel = selectedCategory === 'all' ? 'All Categories' : getCategoryLabel(selectedCategory);
     const headers = ['KPI Metric', 'Value', 'Scope / Notes'];
     const rows: (string | number)[][] = [
-      ['Report Period', dateRange.label, `${dateRange.startDate.toISOString().slice(0, 10)} to ${dateRange.endDate.toISOString().slice(0, 10)}`],
+      ['Report Period', dateRange.label, `${toMmtDateString(dateRange.startDate)} to ${toMmtDateString(dateRange.endDate)}`],
       ['Category Filter', categoryLabel, `${categoryFilteredProducts.length} catalog products`],
       ['Net Sales Revenue', formatCurrency(periodKpis.completedRevenue, settings.currencySymbol), `${periodKpis.completedInvoices} revenue-bearing invoices`],
       ['Net Units Sold', periodKpis.completedUnits, 'Excludes refunded/returned quantities'],
@@ -1141,6 +1139,8 @@ export const ReportsManager: React.FC<ReportsManagerProps> = ({
         {activeReportTab === 'inventory_aging' && (
           <InventoryAgingReport
             products={categoryFilteredProducts}
+            sales={sales}
+            purchases={purchases}
             settings={settings}
           />
         )}

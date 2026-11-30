@@ -51,6 +51,7 @@ import {
 import { formatCurrency, formatImei, getCategoryLabel, getConditionLabel } from '../../utils/formatters';
 import { getColorDotHex } from '../../utils/variantUtils';
 import { exportToCsv } from '../../utils/reportUtils';
+import { getProductTotalStockCostValuation } from '../../utils/capitalUtils';
 import { StorageService } from '../../utils/storage';
 import { AuditLogger } from '../../utils/auditLogger';
 import { NewProductModal } from '../modals/NewProductModal';
@@ -453,10 +454,10 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({
     };
   }, []);
 
-  // Financial Stock Valuation
+  // Financial Stock Valuation (Per-IMEI specific cost for serialized phones, unit cost for accessories)
   const safeProducts = useMemo(() => Array.isArray(products) ? products.filter(Boolean) : [], [products]);
   const totalUnits = safeProducts.reduce((s, p) => s + Math.max(0, Number(p.stock) || 0), 0);
-  const totalCostValuation = safeProducts.reduce((s, p) => s + (Math.max(0, Number(p.costPrice) || 0) * Math.max(0, Number(p.stock) || 0)), 0);
+  const totalCostValuation = safeProducts.reduce((s, p) => s + getProductTotalStockCostValuation(p), 0);
   const totalRetailValuation = safeProducts.reduce((s, p) => s + (Math.max(0, Number(p.sellingPrice) || 0) * Math.max(0, Number(p.stock) || 0)), 0);
   const projectedGrossProfit = totalRetailValuation - totalCostValuation;
   const lowStockItems = safeProducts.filter(p => {
@@ -754,7 +755,8 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({
         p.condition,
         p.description,
         p.isGiftItem ? 'foc gift free လက်ဆောင်' : '',
-        ...(p.imeiList || [])
+        ...(p.imeiList || []),
+        ...((p.imeiPairs || []).flatMap(pair => [pair?.imei1, pair?.imei2]).filter(Boolean) as string[]),
       ];
 
       const searchableText = searchableParts.filter(Boolean).join(' ').toLowerCase();
@@ -774,7 +776,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({
   }, [filteredProducts]);
 
   const filteredCostAmount = useMemo(() => {
-    return filteredProducts.reduce((sum, p) => sum + (Math.max(0, Number(p.costPrice) || 0) * Math.max(0, Number(p.stock) || 0)), 0);
+    return filteredProducts.reduce((sum, p) => sum + getProductTotalStockCostValuation(p), 0);
   }, [filteredProducts]);
 
   // Granular row selection state for user-selected items
@@ -794,7 +796,7 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({
   }, [selectedProducts]);
 
   const selectedCostAmount = useMemo(() => {
-    return selectedProducts.reduce((sum, p) => sum + (Math.max(0, Number(p.costPrice) || 0) * Math.max(0, Number(p.stock) || 0)), 0);
+    return selectedProducts.reduce((sum, p) => sum + getProductTotalStockCostValuation(p), 0);
   }, [selectedProducts]);
 
   // Interactive Column Sorting
@@ -1053,7 +1055,15 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({
       const minAlert = typeof p.minStockAlert === 'number' ? p.minStockAlert : 0;
       const isLow = minAlert > 0 ? p.stock <= minAlert : false;
       const status = p.stock <= 0 ? 'Out of Stock' : isLow ? 'Low Stock' : 'In Stock';
-      const imeis = p.imeiList && p.imeiList.length > 0 ? p.imeiList.join('; ') : '-';
+      const imeis =
+        p.imeiPairs && p.imeiPairs.length > 0
+          ? p.imeiPairs
+              .filter(pair => pair?.imei1 && pair.status !== 'Sold' && pair.status !== 'Written-Off')
+              .map(pair => (pair.imei2 ? `${pair.imei1}|${pair.imei2}` : pair.imei1))
+              .join('; ') || '-'
+          : p.imeiList && p.imeiList.length > 0
+            ? p.imeiList.join('; ')
+            : '-';
       const warranty = typeof p.warrantyMonths === 'number' ? p.warrantyMonths : (isPhone ? 12 : 6);
       const isFocVal = p.isGiftItem ? 'Yes' : 'No';
       const focTypeVal = p.isGiftItem ? (p.focType || 'supplier_bonus') : '-';
@@ -1223,10 +1233,11 @@ export const InventoryManager: React.FC<InventoryManagerProps> = ({
                   // Live match calculation
                   const q = val.toLowerCase().trim();
                   const matches = products.filter(p => 
-                    p.barcode.toLowerCase() === q ||
-                    p.sku.toLowerCase() === q ||
-                    p.name.toLowerCase().includes(q) ||
-                    (p.imeiList && p.imeiList.some(im => im.toLowerCase() === q))
+                    (p.barcode || '').toLowerCase() === q ||
+                    (p.sku || '').toLowerCase() === q ||
+                    (p.name || '').toLowerCase().includes(q) ||
+                    (p.imeiList && p.imeiList.some(im => (im || '').toLowerCase() === q)) ||
+                    (p.imeiPairs && p.imeiPairs.some(pair => (pair?.imei1 || '').toLowerCase() === q || (pair?.imei2 || '').toLowerCase() === q))
                   );
                   if (matches.length > 0 && (q.length >= 6 || /^\d+$/.test(q))) {
                     setScannedFeedback({

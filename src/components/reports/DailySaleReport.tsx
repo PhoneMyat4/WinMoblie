@@ -36,7 +36,7 @@ import {
   Cell
 } from 'recharts';
 import { Sale, ShopSettings, PaymentMethod } from '../../types';
-import { formatCurrency, formatDateTime, getPaymentMethodInfo, getCategoryLabel } from '../../utils/formatters';
+import { formatCurrency, formatDateTime, getPaymentMethodInfo, getCategoryLabel, toMmtDateString } from '../../utils/formatters';
 import { canonicalCategory } from '../../data/categoryTaxonomy';
 import { exportReportToPdf } from '../../utils/pdfExportUtils';
 import {
@@ -64,6 +64,7 @@ const PAYMENT_COLORS: Record<string, string> = {
   aya: '#EF4444',  // red
   cb: '#EC4899',   // pink
   yoma: '#8B5CF6', // purple
+  credit: '#F43F5E', // rose
   split: '#14B8A6',// teal
 };
 
@@ -76,31 +77,31 @@ export const DailySaleReport: React.FC<DailySaleReportProps> = ({
   onViewInvoice,
   hideHeaderCard = false,
 }) => {
-  // Selected single date (YYYY-MM-DD)
+  // Selected single date (YYYY-MM-DD in Myanmar Standard Time)
   const [selectedDate, setSelectedDate] = useState<string>(() => {
     if (initialDate) return initialDate;
-    return new Date().toISOString().slice(0, 10);
+    return toMmtDateString(new Date());
   });
 
   const [paymentFilter, setPaymentFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
 
-  // Quick Date Navigation
+  // Quick Date Navigation (pure calendar math on YYYY-MM-DD without UTC/local drift)
   const handleShiftDate = (days: number) => {
-    const d = new Date(selectedDate);
-    d.setDate(d.getDate() + days);
-    setSelectedDate(d.toISOString().slice(0, 10));
+    const parts = selectedDate.split('-').map(Number);
+    if (parts.length === 3 && !parts.some(isNaN)) {
+      const d = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2] + days));
+      setSelectedDate(d.toISOString().slice(0, 10));
+    }
   };
 
   const handleSetToday = () => {
-    setSelectedDate(new Date().toISOString().slice(0, 10));
+    setSelectedDate(toMmtDateString(new Date()));
   };
 
   const handleSetYesterday = () => {
-    const d = new Date();
-    d.setDate(d.getDate() - 1);
-    setSelectedDate(d.toISOString().slice(0, 10));
+    setSelectedDate(toMmtDateString(new Date(Date.now() - 86400000)));
   };
 
   // Human-readable formatted date title
@@ -121,11 +122,11 @@ export const DailySaleReport: React.FC<DailySaleReportProps> = ({
   }, [selectedDate]);
 
   // Is today?
-  const isToday = selectedDate === new Date().toISOString().slice(0, 10);
+  const isToday = selectedDate === toMmtDateString(new Date());
 
-  // Filter sales for the selected single day
+  // Filter sales for the selected single day in Myanmar Standard Time
   const dailySales = useMemo(() => {
-    return sales.filter((s) => s.date.startsWith(selectedDate));
+    return sales.filter((s) => toMmtDateString(s.date) === selectedDate);
   }, [sales, selectedDate]);
 
   // Apply sub-filters (payment, status, search)
@@ -138,7 +139,8 @@ export const DailySaleReport: React.FC<DailySaleReportProps> = ({
         (sale.customerPhone && sale.customerPhone.includes(searchQuery)) ||
         sale.items.some(i => 
           i.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-          (i.imei && i.imei.includes(searchQuery))
+          (i.imei && i.imei.includes(searchQuery)) ||
+          (i.imei2 && i.imei2.includes(searchQuery))
         );
 
       const matchesPayment = paymentFilter === 'all' || sale.paymentMethod === paymentFilter;
@@ -191,19 +193,44 @@ export const DailySaleReport: React.FC<DailySaleReportProps> = ({
 
     completedSales.forEach((sale) => {
       const saleNet = getSaleNetRevenue(sale);
-      // Payment method breakdown
-      paymentBreakdown[sale.paymentMethod] = (paymentBreakdown[sale.paymentMethod] || 0) + saleNet;
+      // Payment method breakdown (decompose split payments into underlying channels when paymentDetails is present)
+      if (sale.paymentMethod === 'split' && sale.paymentDetails) {
+        const pd = sale.paymentDetails;
+        const channelEntries: Array<[string, number]> = [
+          ['cash', Number(pd.cashAmount) || 0],
+          ['kpay', Number(pd.kpayAmount) || 0],
+          ['wave', Number(pd.waveAmount) || 0],
+          ['kbz', Number(pd.kbzAmount) || 0],
+          ['aya', Number(pd.ayaAmount) || 0],
+          ['cb', Number(pd.cbAmount) || 0],
+          ['yoma', Number(pd.yomaAmount) || 0],
+          ['credit', Number(pd.creditAmount) || 0],
+        ];
+        const sumChannels = channelEntries.reduce((acc, [, v]) => acc + v, 0);
+        if (sumChannels > 0) {
+          const scale = saleNet / sumChannels;
+          channelEntries.forEach(([ch, amt]) => {
+            if (amt > 0) {
+              paymentBreakdown[ch] = (paymentBreakdown[ch] || 0) + Math.round(amt * scale);
+            }
+          });
+        } else {
+          paymentBreakdown[sale.paymentMethod] = (paymentBreakdown[sale.paymentMethod] || 0) + saleNet;
+        }
+      } else {
+        paymentBreakdown[sale.paymentMethod] = (paymentBreakdown[sale.paymentMethod] || 0) + saleNet;
+      }
 
-      // Hourly breakdown
+      // Hourly breakdown in Myanmar Standard Time (UTC+06:30)
       try {
         const d = new Date(sale.date);
-        const hr = d.getHours();
-        if (hourlyDistribution[hr]) {
-          hourlyDistribution[hr].sales += saleNet;
-          hourlyDistribution[hr].count += 1;
+        const mmtHour = new Date(d.getTime() + 6.5 * 3600 * 1000).getUTCHours();
+        if (hourlyDistribution[mmtHour]) {
+          hourlyDistribution[mmtHour].sales += saleNet;
+          hourlyDistribution[mmtHour].count += 1;
         } else {
-          hourlyDistribution[hr] = { 
-            hour: `${hr > 12 ? hr - 12 : hr} ${hr >= 12 ? 'PM' : 'AM'}`, 
+          hourlyDistribution[mmtHour] = { 
+            hour: `${mmtHour > 12 ? mmtHour - 12 : (mmtHour === 0 ? 12 : mmtHour)} ${mmtHour >= 12 ? 'PM' : 'AM'}`, 
             sales: saleNet, 
             count: 1 
           };
@@ -318,31 +345,35 @@ export const DailySaleReport: React.FC<DailySaleReportProps> = ({
     });
   };
 
-  // Export CSV
+  // Export CSV with UTF-8 BOM and Net Revenue
   const handleExportCsv = () => {
-    const headers = ['Invoice No', 'Date & Time', 'Customer Name', 'Phone', 'Payment Method', 'Items Count', 'Subtotal', 'Discount', 'Grand Total', 'Status', 'Cashier'];
+    const headers = ['Invoice No', 'Date & Time', 'Customer Name', 'Phone', 'Payment Method', 'Items Count', 'Subtotal', 'Discount', 'Grand Total', 'Refunded Amount', 'Net Revenue', 'Status', 'Cashier'];
     const rows = filteredDailySales.map(s => [
       s.invoiceNumber,
       `"${formatDateTime(s.date)}"`,
-      `"${s.customerName}"`,
+      `"${(s.customerName || '').replace(/"/g, '""')}"`,
       s.customerPhone || '',
       (s.paymentMethod || 'cash').toUpperCase(),
       s.items.reduce((sum, i) => sum + i.quantity, 0),
       s.subtotal,
       s.discountTotal || 0,
       s.grandTotal,
+      s.status === 'refunded' ? s.grandTotal : (s.totalRefundedAmount || 0),
+      isRevenueBearingSale(s) ? getSaleNetRevenue(s) : 0,
       (s.status || 'completed').toUpperCase(),
-      `"${s.soldBy}"`
+      `"${(s.soldBy || '').replace(/"/g, '""')}"`
     ]);
 
-    const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
-    const encodedUri = encodeURI(csvContent);
+    const csvString = '\uFEFF' + [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
+    const blob = new Blob([csvString], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
-    link.setAttribute('href', encodedUri);
+    link.setAttribute('href', url);
     link.setAttribute('download', `Daily_Sales_${selectedDate}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   return (
@@ -677,6 +708,7 @@ export const DailySaleReport: React.FC<DailySaleReportProps> = ({
               <option value="aya">AYA Bank</option>
               <option value="cb">CB Bank</option>
               <option value="yoma">Yoma Bank</option>
+              <option value="credit">Credit Sale (အကြွေး)</option>
               <option value="split">Split Multi-Payment</option>
             </select>
 

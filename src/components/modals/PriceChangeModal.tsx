@@ -13,6 +13,7 @@ import {
   Coins
 } from 'lucide-react';
 import { Product, PriceChangeRecord, PriceChangeReason, StaffUser } from '../../types';
+import { toMmtDateString } from '../../utils/formatters';
 
 interface PriceChangeModalProps {
   product: Product;
@@ -94,7 +95,7 @@ export const PriceChangeModal: React.FC<PriceChangeModalProps> = ({
       reason,
       reasonNotes: reasonNotes.trim() || undefined,
       changedBy: performedBy,
-      effectiveDate: new Date().toISOString().split('T')[0],
+      effectiveDate: toMmtDateString(),
     };
 
     const updatedProduct: Product = {

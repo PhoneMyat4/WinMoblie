@@ -45,7 +45,8 @@ import {
   AppTab, 
   StaffUser 
 } from '../../types';
-import { formatCurrency as rawFormatCurrency, getCategoryLabel } from '../../utils/formatters';
+import { formatCurrency as rawFormatCurrency, getCategoryLabel, toMmtDateString } from '../../utils/formatters';
+import { canonicalCategory } from '../../data/categoryTaxonomy';
 import { useFinancialPrivacy, PrivacyToggleButton } from '../../utils/useFinancialPrivacy';
 import {
   resolveSaleItemUnitCost,
@@ -143,7 +144,7 @@ export const AnnualProfitManager: React.FC<AnnualProfitManagerProps> = ({
   // Prior year financial totals for YoY comparison
   const priorYear = selectedYear - 1;
   const priorYearSales = useMemo(() => {
-    return sales.filter((s) => s.date && s.date.startsWith(String(priorYear)));
+    return sales.filter((s) => s.date && toMmtDateString(s.date).startsWith(String(priorYear)));
   }, [sales, priorYear]);
 
   const priorYearFinancials = useMemo(() => {
@@ -167,8 +168,8 @@ export const AnnualProfitManager: React.FC<AnnualProfitManagerProps> = ({
   // Annual Financials Computation for the selectedYear
   const annualData = useMemo<AnnualFinancialData>(() => {
     const yearStr = String(selectedYear);
-    const yearSales = sales.filter((s) => s.date && s.date.startsWith(yearStr));
-    const yearExpenses = expenses.filter((e) => e.date && e.date.startsWith(yearStr));
+    const yearSales = sales.filter((s) => s.date && toMmtDateString(s.date).startsWith(yearStr));
+    const yearExpenses = expenses.filter((e) => e.date && toMmtDateString(e.date).startsWith(yearStr));
 
     const completedSales = yearSales.filter((s) => isRevenueBearingSale(s));
     const refundedSales = yearSales.filter((s) => s.status === 'refunded');
@@ -216,7 +217,8 @@ export const AnnualProfitManager: React.FC<AnnualProfitManagerProps> = ({
 
       let saleMonth = 0;
       try {
-        const m = parseInt(sale.date.slice(5, 7), 10) - 1;
+        const mmtDate = toMmtDateString(sale.date);
+        const m = parseInt(mmtDate.slice(5, 7), 10) - 1;
         if (m >= 0 && m <= 11) saleMonth = m;
       } catch {}
 
@@ -249,8 +251,8 @@ export const AnnualProfitManager: React.FC<AnnualProfitManagerProps> = ({
           accessoryUnitsSold += qty;
         }
 
-        // Category aggregator
-        const catKey = item.category || 'General Products';
+        // Category aggregator (normalized via canonicalCategory so legacy categories don't split department rows)
+        const catKey = canonicalCategory(item.category);
         const currentCat = categoryMap.get(catKey) || { revenue: 0, cogs: 0, profit: 0, units: 0 };
         currentCat.revenue += itemRevenue;
         currentCat.cogs += itemCogs;
@@ -262,7 +264,7 @@ export const AnnualProfitManager: React.FC<AnnualProfitManagerProps> = ({
         const prodKey = item.productId || item.name;
         const currentProd = productMap.get(prodKey) || {
           name: item.name,
-          category: item.category || 'General',
+          category: canonicalCategory(item.category),
           units: 0,
           revenue: 0,
           cogs: 0,
@@ -301,12 +303,15 @@ export const AnnualProfitManager: React.FC<AnnualProfitManagerProps> = ({
 
       let expMonth = 0;
       try {
-        const m = parseInt(exp.date.slice(5, 7), 10) - 1;
+        const mmtExpDate = toMmtDateString(exp.date);
+        const m = parseInt(mmtExpDate.slice(5, 7), 10) - 1;
         if (m >= 0 && m <= 11) expMonth = m;
       } catch {}
       monthlyStats[expMonth].operatingExpenses += amt;
 
-      const cat = exp.category || 'General Expenses';
+      const cat = exp.isInventoryAssetLoss
+        ? 'Inventory Asset Write-Off / Damaged Stock Loss'
+        : (exp.category || 'General Expenses');
       const curExp = expenseCategoryMap.get(cat) || { amount: 0, count: 0 };
       curExp.amount += amt;
       curExp.count += 1;

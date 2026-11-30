@@ -39,7 +39,8 @@ import {
 import { Product, ShopSettings, ProductCategory, DeviceCondition } from '../../types';
 import { exportToCsv } from '../../utils/reportUtils';
 import { exportReportToPdf } from '../../utils/pdfExportUtils';
-import { formatCurrency, getCategoryLabel, getConditionLabel } from '../../utils/formatters';
+import { formatCurrency, getCategoryLabel, getConditionLabel, toMmtDateString } from '../../utils/formatters';
+import { canonicalCategory } from '../../data/categoryTaxonomy';
 import { ColumnVisibilityFilter, ColumnDefinition } from '../common/ColumnVisibilityFilter';
 import { SortableHeader, SortDirection } from '../common/SortableHeader';
 
@@ -196,7 +197,7 @@ export const PriceListReport: React.FC<PriceListReportProps> = ({
       }
 
       // Category
-      if (categoryFilter !== 'all' && product.category !== categoryFilter) {
+      if (categoryFilter !== 'all' && canonicalCategory(product.category) !== canonicalCategory(categoryFilter)) {
         return false;
       }
 
@@ -369,7 +370,7 @@ export const PriceListReport: React.FC<PriceListReportProps> = ({
   const categoryPriceData = useMemo(() => {
     const map = new Map<string, { count: number; totalPrice: number; totalCost: number }>();
     filteredProducts.forEach((p) => {
-      const cat = p.category;
+      const cat = canonicalCategory(p.category);
       const cur = map.get(cat) || { count: 0, totalPrice: 0, totalCost: 0 };
       cur.count += 1;
       cur.totalPrice += p.sellingPrice;
@@ -497,7 +498,7 @@ export const PriceListReport: React.FC<PriceListReportProps> = ({
   const handleExportCsv = () => {
     const { headers, rows } = getExportData();
     const modeTag = priceMode === 'retail' ? 'Retail_Catalog' : priceMode === 'wholesale' ? 'Wholesale_Price_List' : 'Master_Price_List';
-    exportToCsv(`Product_Price_List_${modeTag}_${new Date().toISOString().slice(0, 10)}`, headers, rows);
+    exportToCsv(`Product_Price_List_${modeTag}_${toMmtDateString()}`, headers, rows);
   };
 
   const handleExportPdf = () => {
@@ -512,8 +513,8 @@ export const PriceListReport: React.FC<PriceListReportProps> = ({
     exportReportToPdf({
       title: modeTitle,
       subtitle: `Official catalog of items, pricing specifications, warranty terms, and availability`,
-      timeframeLabel: `Catalog Snapshot (${new Date().toLocaleDateString()})`,
-      filename: `Product_Price_List_${priceMode}_${new Date().toISOString().slice(0, 10)}`,
+      timeframeLabel: `Catalog Snapshot (${toMmtDateString()})`,
+      filename: `Product_Price_List_${priceMode}_${toMmtDateString()}`,
       headers,
       rows,
       settings,
@@ -864,12 +865,11 @@ export const PriceListReport: React.FC<PriceListReportProps> = ({
               className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:outline-hidden cursor-pointer"
             >
               <option value="all">All Categories</option>
-              <option value="new_phones">New Phones</option>
-              <option value="used_phones">Used Phones</option>
-              <option value="accessories">Accessories</option>
-              <option value="gadgets">Gadgets</option>
-              <option value="sim_topup">SIM & Top-up</option>
-              <option value="spare_parts">Spare Parts</option>
+              <option value="brand_new_phones">Brand New Phones</option>
+              <option value="pre_owned_phones">Pre-Owned Phones</option>
+              <option value="accessories_gadgets">Accessories & Gadgets</option>
+              <option value="cookware">Cookware</option>
+              <option value="sim_cards">SIM Cards & Top-up</option>
             </select>
           </div>
 

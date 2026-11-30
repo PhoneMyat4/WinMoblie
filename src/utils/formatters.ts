@@ -10,11 +10,46 @@ export function formatCurrency(amount: number, symbol: string = 'Ks'): string {
   return `${symbol}${formattedNumber}`;
 }
 
+/**
+ * Formats a Date object or ISO timestamp string into 'YYYY-MM-DD' in Myanmar Standard Time (MMT, UTC+6:30).
+ */
+export function toMmtDateString(input: Date | string = new Date()): string {
+  try {
+    if (typeof input === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(input.trim())) {
+      return input.trim();
+    }
+    const d = typeof input === 'string' ? new Date(input) : input;
+    if (isNaN(d.getTime())) {
+      return typeof input === 'string' ? input.split('T')[0] : '';
+    }
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Yangon',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(d);
+  } catch {
+    return typeof input === 'string' ? input.split('T')[0] : '';
+  }
+}
+
 export function formatDate(dateString: string): string {
   if (!dateString) return '-';
   try {
-    const d = new Date(dateString);
+    const trimmed = dateString.trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+      const [y, m, day] = trimmed.split('-').map(Number);
+      const localDate = new Date(y, m - 1, day);
+      return localDate.toLocaleDateString('en-US', {
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+      });
+    }
+    const d = new Date(trimmed);
+    if (isNaN(d.getTime())) return dateString;
     return d.toLocaleDateString('en-US', {
+      timeZone: 'Asia/Yangon',
       month: 'short',
       day: 'numeric',
       year: 'numeric',
@@ -28,7 +63,9 @@ export function formatDateTime(dateString: string): string {
   if (!dateString) return '-';
   try {
     const d = new Date(dateString);
+    if (isNaN(d.getTime())) return dateString;
     return d.toLocaleDateString('en-US', {
+      timeZone: 'Asia/Yangon',
       month: 'short',
       day: 'numeric',
       year: 'numeric',

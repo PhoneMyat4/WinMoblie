@@ -126,7 +126,8 @@ export const SalesLedgerReport: React.FC<SalesLedgerReportProps> = ({
       const matchRef = sale.paymentDetails?.transactionRef?.toLowerCase().includes(q);
       const matchItem = sale.items.some(item => 
         item.name.toLowerCase().includes(q) || 
-        (item.imei && item.imei.includes(q))
+        (item.imei && item.imei.includes(q)) ||
+        (item.imei2 && item.imei2.includes(q))
       );
 
       return matchInvoice || matchCustomer || matchRef || matchItem;
@@ -237,14 +238,41 @@ export const SalesLedgerReport: React.FC<SalesLedgerReportProps> = ({
     return Array.from(dateMap.values());
   }, [sales]);
 
-  // Payment methods breakdown
+  // Payment methods breakdown (decompose split payments into underlying channels when paymentDetails is present)
   const paymentBreakdown = useMemo(() => {
     const map = new Map<string, { count: number; total: number }>();
     sales.forEach((s) => {
       if (isRevenueBearingSale(s)) {
+        const saleNet = getSaleNetRevenue(s);
+        if (s.paymentMethod === 'split' && s.paymentDetails) {
+          const pd = s.paymentDetails;
+          const channelEntries: Array<[string, number]> = [
+            ['cash', Number(pd.cashAmount) || 0],
+            ['kpay', Number(pd.kpayAmount) || 0],
+            ['wave', Number(pd.waveAmount) || 0],
+            ['kbz', Number(pd.kbzAmount) || 0],
+            ['aya', Number(pd.ayaAmount) || 0],
+            ['cb', Number(pd.cbAmount) || 0],
+            ['yoma', Number(pd.yomaAmount) || 0],
+            ['credit', Number(pd.creditAmount) || 0],
+          ];
+          const sumChannels = channelEntries.reduce((acc, [, v]) => acc + v, 0);
+          if (sumChannels > 0) {
+            const scale = saleNet / sumChannels;
+            channelEntries.forEach(([ch, amt]) => {
+              if (amt > 0) {
+                const existing = map.get(ch) || { count: 0, total: 0 };
+                existing.count += 1;
+                existing.total += Math.round(amt * scale);
+                map.set(ch, existing);
+              }
+            });
+            return;
+          }
+        }
         const existing = map.get(s.paymentMethod) || { count: 0, total: 0 };
         existing.count += 1;
-        existing.total += getSaleNetRevenue(s);
+        existing.total += saleNet;
         map.set(s.paymentMethod, existing);
       }
     });
@@ -564,6 +592,7 @@ export const SalesLedgerReport: React.FC<SalesLedgerReportProps> = ({
             <option value="kbz">KBZ Bank / iBanking</option>
             <option value="aya">AYA Pay / Bank</option>
             <option value="cb">CB Pay / Bank</option>
+            <option value="credit">Credit Sale (အကြွေး)</option>
             <option value="split">Split Multi-Payment</option>
           </select>
 

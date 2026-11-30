@@ -138,6 +138,8 @@ export const ExpenseCategoryModal: React.FC<ExpenseCategoryModalProps> = ({
   // Deletion Reassignment Modal State
   const [categoryToDelete, setCategoryToDelete] = useState<ExpenseCategoryItem | null>(null);
   const [reassignTargetId, setReassignTargetId] = useState<string>('other_general');
+  const [modalNotice, setModalNotice] = useState<string | null>(null);
+  const [showResetConfirm, setShowResetConfirm] = useState<boolean>(false);
 
   if (!isOpen) return null;
 
@@ -167,9 +169,10 @@ export const ExpenseCategoryModal: React.FC<ExpenseCategoryModalProps> = ({
 
   const startEditCategory = (cat: ExpenseCategoryItem) => {
     if (isProtectedExpenseCategory(cat)) {
-      alert('The "Transport & Stock Delivery" category is a protected core system category and cannot be edited. It is automatically linked with Purchase Invoice delivery fees.');
+      setModalNotice('The "Transport & Stock Delivery" category is a protected core system category and cannot be edited. It is automatically linked with Purchase Invoice delivery fees.');
       return;
     }
+    setModalNotice(null);
     setEditingId(cat.id);
     setName(cat.name);
     setDescription(cat.description || '');
@@ -183,17 +186,18 @@ export const ExpenseCategoryModal: React.FC<ExpenseCategoryModalProps> = ({
     setEditingId(null);
     setName('');
     setDescription('');
+    setModalNotice(null);
   };
 
   const handleSaveForm = (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim()) {
-      alert('Please enter a category name.');
+      setModalNotice('Please enter a category name.');
       return;
     }
 
     if (editingId && isProtectedExpenseCategory(editingId)) {
-      alert('The "Transport & Stock Delivery" category is protected and cannot be edited.');
+      setModalNotice('The "Transport & Stock Delivery" category is protected and cannot be edited.');
       return;
     }
 
@@ -218,23 +222,22 @@ export const ExpenseCategoryModal: React.FC<ExpenseCategoryModalProps> = ({
     setEditingId(null);
     setName('');
     setDescription('');
+    setModalNotice(null);
   };
 
   const initiateDelete = (cat: ExpenseCategoryItem) => {
     if (isProtectedExpenseCategory(cat)) {
-      alert('The "Transport & Stock Delivery" category is a protected core system category and cannot be deleted.');
+      setModalNotice('The "Transport & Stock Delivery" category is a protected core system category and cannot be deleted.');
       return;
     }
+    setModalNotice(null);
     const stats = categoryStats[cat.id];
     if (stats && stats.count > 0) {
-      // Prompt for reassignment
       const defaultReplacement = categories.find(c => c.id !== cat.id && !isProtectedExpenseCategory(c))?.id || 'other_general';
       setReassignTargetId(defaultReplacement);
       setCategoryToDelete(cat);
     } else {
-      if (confirm(`Are you sure you want to delete the expense category "${cat.name}"?`)) {
-        onDeleteCategory(cat.id);
-      }
+      onDeleteCategory(cat.id);
     }
   };
 
@@ -270,7 +273,32 @@ export const ExpenseCategoryModal: React.FC<ExpenseCategoryModalProps> = ({
 
         {/* Content Area */}
         <div className="p-6 overflow-y-auto space-y-6 flex-1">
-          
+          {modalNotice && (
+            <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-center justify-between gap-2">
+              <span>{modalNotice}</span>
+              <button type="button" onClick={() => setModalNotice(null)} className="text-amber-700 hover:text-amber-900 font-bold">✕</button>
+            </div>
+          )}
+
+          {showResetConfirm && (
+            <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-900 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <span>Reset all expense categories to default presets? Custom categories will be restored to factory defaults.</span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button type="button" onClick={() => setShowResetConfirm(false)} className="px-2.5 py-1 bg-white border border-slate-200 rounded-lg font-semibold text-slate-700">Cancel</button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onResetCategories();
+                    setShowResetConfirm(false);
+                  }}
+                  className="px-2.5 py-1 bg-rose-600 text-white rounded-lg font-bold"
+                >
+                  Confirm Reset
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Top Actions & Search Bar */}
           {!isEditingMode && (
             <div className="flex flex-col sm:flex-row items-center justify-between gap-3">
@@ -296,11 +324,7 @@ export const ExpenseCategoryModal: React.FC<ExpenseCategoryModalProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    if (confirm('Reset all expense categories to default presets? Custom categories will be restored to original factory list.')) {
-                      onResetCategories();
-                    }
-                  }}
+                  onClick={() => setShowResetConfirm(true)}
                   className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold rounded-xl transition-colors flex items-center gap-1 cursor-pointer"
                   title="Reset to Defaults"
                 >

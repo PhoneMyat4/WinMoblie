@@ -12,6 +12,8 @@ import {
 } from '../types';
 import { StorageService } from './storage';
 import { firestoreSync } from '../services/firestoreSyncService';
+import { toMmtDateString } from './formatters';
+import { AuditLogger } from './auditLogger';
 
 export const VALID_DAMAGE_REASONS: DamageReason[] = [
   'Out-of-box failure',
@@ -354,6 +356,24 @@ export function quarantineItem(params: QuarantineParams): {
     })
     .catch(err => console.warn('[DamageManager] Atomic quarantine cloud sync error:', err));
 
+  AuditLogger.log({
+    actionType: 'DAMAGE_QUARANTINED',
+    category: 'inventory',
+    severity: 'warning',
+    summary: `Quarantined ${qtyToQuarantine} unit(s) of ${product.name}${newLog.serialOrImei ? ` [IMEI: ${newLog.serialOrImei}]` : ''} (${newLog.logNumber})`,
+    details: {
+      targetId: product.id,
+      targetName: product.name,
+      invoiceNumber: newLog.logNumber,
+      previousValue: previousStock,
+      newValue: newStock,
+      quantityChange: -qtyToQuarantine,
+      amount: totalCostImpact,
+      locationId: activeLocId,
+      notes: params.notes || undefined,
+    },
+  });
+
   return {
     success: true,
     log: newLog,
@@ -493,6 +513,22 @@ export function executeDispositionRma(params: DispositionRmaParams): {
       staffName: params.resolvedBy,
     })
     .catch(err => console.warn('[DamageManager] Atomic RMA dispatch cloud sync error:', err));
+
+  AuditLogger.log({
+    actionType: 'DAMAGE_RESOLVED',
+    category: 'inventory',
+    severity: 'info',
+    summary: `Dispatched ${log.logNumber} (${log.productName}) to Vendor RMA: ${log.rmaVendorName}`,
+    details: {
+      targetId: log.productId,
+      targetName: log.productName,
+      invoiceNumber: log.logNumber,
+      supplierName: log.rmaVendorName,
+      amount: log.costImpact,
+      locationId: locId,
+      notes: log.rmaTrackingNumber ? `Tracking: ${log.rmaTrackingNumber}` : log.rmaNotes || undefined,
+    },
+  });
 
   return { success: true, updatedLog: log, updatedProduct };
 }
@@ -748,6 +784,21 @@ export function resolvePendingRma(params: ResolvePendingRmaParams): {
     })
     .catch(err => console.warn('[DamageManager] Atomic RMA resolution cloud sync error:', err));
 
+  AuditLogger.log({
+    actionType: 'DAMAGE_RESOLVED',
+    category: 'inventory',
+    severity: params.outcome === 'warranty_rejected' ? 'warning' : 'success',
+    summary: `RMA Resolution (${params.outcome}) for ${log.logNumber}: ${log.productName}`,
+    details: {
+      targetId: log.productId,
+      targetName: log.productName,
+      invoiceNumber: log.logNumber,
+      amount: log.rmaCreditAmount ?? log.costImpact,
+      locationId: locId,
+      notes: log.rmaResolutionNotes,
+    },
+  });
+
   return { success: true, updatedLog: log, updatedProduct };
 }
 
@@ -786,7 +837,7 @@ export function executeDispositionWriteOff(params: DispositionWriteOffParams): {
   const financialLossExpense: ExpenseRecord = {
     id: `exp-scrap-${Date.now()}`,
     voucherNumber,
-    date: new Date().toISOString().split('T')[0],
+    date: toMmtDateString(),
     title: `Damaged Stock Write-Off (Scrap): ${log.productName} [${log.logNumber}]`,
     category: 'damage_loss',
     amount: log.costImpact,
@@ -865,6 +916,22 @@ export function executeDispositionWriteOff(params: DispositionWriteOffParams): {
       staffName: params.authorizedBy,
     })
     .catch(err => console.warn('[DamageManager] Atomic write-off cloud sync error:', err));
+
+  AuditLogger.log({
+    actionType: 'DAMAGE_RESOLVED',
+    category: 'inventory',
+    severity: 'danger',
+    summary: `Written-Off ${qty} unit(s) of ${log.productName} (${log.logNumber}) — Loss: ${log.costImpact.toLocaleString()} Ks`,
+    details: {
+      targetId: log.productId,
+      targetName: log.productName,
+      invoiceNumber: log.logNumber,
+      quantityChange: -qty,
+      amount: log.costImpact,
+      locationId: locId,
+      reason: log.scrapReason,
+    },
+  });
 
   return {
     success: true,
@@ -1147,6 +1214,21 @@ export function executeDispositionBStock(params: DispositionBStockParams): {
       staffName: params.resolvedBy,
     })
     .catch(err => console.warn('[DamageManager] Atomic B-Stock cloud sync error:', err));
+
+  AuditLogger.log({
+    actionType: 'DAMAGE_RESOLVED',
+    category: 'inventory',
+    severity: 'success',
+    summary: `Disposition B-Stock: ${qty} unit(s) of ${log.productName} (${log.logNumber}) reinstated at ${params.newDiscountedPrice.toLocaleString()} Ks${bStockProduct ? ` [New SKU: ${bStockProduct.sku}]` : ''}`,
+    details: {
+      targetId: log.productId,
+      targetName: log.productName,
+      invoiceNumber: log.logNumber,
+      quantityChange: qty,
+      amount: params.newDiscountedPrice,
+      locationId: locId,
+    },
+  });
 
   return { success: true, updatedLog: log, updatedProduct, bStockProduct };
 }

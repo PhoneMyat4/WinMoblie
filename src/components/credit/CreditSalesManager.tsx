@@ -45,7 +45,7 @@ import {
   RolePermissions, 
   PaymentMethod 
 } from '../../types';
-import { formatCurrency, formatDate, formatDateTime, formatImei, getPaymentMethodInfo } from '../../utils/formatters';
+import { formatCurrency, formatDate, formatDateTime, formatImei, getPaymentMethodInfo, toMmtDateString } from '../../utils/formatters';
 import { StorageService } from '../../utils/storage';
 import { getEffectiveUserPermissions } from '../../utils/permissionUtils';
 import { 
@@ -122,15 +122,14 @@ export const CreditSalesManager: React.FC<CreditSalesManagerProps> = ({
     return () => window.removeEventListener('mobileshop_data_updated', handleStorageUpdate);
   }, [refreshData]);
 
-  // Recalculate overdue statuses on mount / active check
+  // Recalculate overdue statuses on mount / active check (using Myanmar Standard Time date strings)
   const processedCreditSales = useMemo(() => {
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    const todayMmt = toMmtDateString();
 
     return creditSales.map((c) => {
       if (c.status === 'active' || c.status === 'partially_paid') {
-        const dueDate = new Date(c.dueDate);
-        if (dueDate < today && c.remainingBalance > 0) {
+        const dueMmt = toMmtDateString(c.dueDate);
+        if (dueMmt && dueMmt < todayMmt && c.remainingBalance > 0) {
           return { ...c, status: 'overdue' as CreditSaleStatus };
         }
       }
@@ -163,7 +162,9 @@ export const CreditSalesManager: React.FC<CreditSalesManagerProps> = ({
     const totalOutstanding = activeAndOverdue.reduce((sum, c) => sum + (c.remainingBalance || 0), 0);
     const overdueRecords = processedCreditSales.filter(c => c.status === 'overdue');
     const overdueAmount = overdueRecords.reduce((sum, c) => sum + (c.remainingBalance || 0), 0);
-    const totalCollected = processedCreditSales.reduce((sum, c) => sum + (c.totalPaid || 0), 0);
+    const totalCollected = processedCreditSales
+      .filter(c => c.status !== 'cancelled')
+      .reduce((sum, c) => sum + (c.totalPaid || 0), 0);
     const activeDebtorsCount = activeAndOverdue.filter(c => c.remainingBalance > 0).length;
 
     return {
@@ -1052,7 +1053,9 @@ export const CreditSalesManager: React.FC<CreditSalesManagerProps> = ({
                       {(selectedCreditForDetail.items || []).map((item, idx) => (
                         <tr key={idx}>
                           <td className="p-2.5 font-semibold text-slate-900">{item.name}</td>
-                          <td className="p-2.5 font-mono text-slate-600">{item.imei || 'Non-serialized'}</td>
+                          <td className="p-2.5 font-mono text-slate-600">
+                            {item.imei ? (item.imei2 ? `${item.imei} / ${item.imei2}` : item.imei) : 'Non-serialized'}
+                          </td>
                           <td className="p-2.5 text-center font-bold">{item.quantity}</td>
                           <td className="p-2.5 text-right font-mono font-bold text-slate-900">
                             {formatCurrency(item.finalPrice || (item.unitPrice * item.quantity), settings.currencySymbol)}
@@ -1063,6 +1066,74 @@ export const CreditSalesManager: React.FC<CreditSalesManagerProps> = ({
                   </table>
                 </div>
               </div>
+
+              {/* Installment Repayment Schedule Table */}
+              {selectedCreditForDetail.installments && selectedCreditForDetail.installments.length > 0 && (
+                <div>
+                  <h4 className="font-bold text-slate-900 uppercase text-[11px] tracking-wider mb-2 flex items-center justify-between">
+                    <span>Installment Schedule ({selectedCreditForDetail.installments.length} Installments)</span>
+                    <span className="text-[10px] font-mono text-slate-500 uppercase">
+                      Frequency: {selectedCreditForDetail.installmentFrequency || 'Monthly'}
+                    </span>
+                  </h4>
+                  <div className="border border-slate-200 rounded-xl overflow-hidden">
+                    <table className="w-full text-left text-xs">
+                      <thead>
+                        <tr className="bg-slate-100 text-slate-600 font-bold border-b border-slate-200">
+                          <th className="p-2.5">Inst #</th>
+                          <th className="p-2.5">Due Date</th>
+                          <th className="p-2.5 text-right">Amount Due</th>
+                          <th className="p-2.5 text-right">Paid</th>
+                          <th className="p-2.5 text-right">Remaining</th>
+                          <th className="p-2.5 text-center">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {selectedCreditForDetail.installments.map((inst) => {
+                          const paidAmt = inst.amountPaid || 0;
+                          const remAmt = Math.max(0, inst.amountDue - paidAmt);
+                          const isInstOverdue =
+                            remAmt > 0 &&
+                            inst.status !== 'paid' &&
+                            Boolean(inst.dueDate) &&
+                            toMmtDateString(inst.dueDate) < toMmtDateString();
+                          const displayStatus = inst.status === 'paid' ? 'paid' : isInstOverdue ? 'overdue' : inst.status;
+                          return (
+                            <tr key={inst.installmentNumber} className="hover:bg-slate-50/70">
+                              <td className="p-2.5 font-mono font-bold text-slate-900">#{inst.installmentNumber}</td>
+                              <td className="p-2.5 font-mono text-slate-700">{formatDate(inst.dueDate)}</td>
+                              <td className="p-2.5 text-right font-mono font-semibold text-slate-900">
+                                {formatCurrency(inst.amountDue, settings.currencySymbol)}
+                              </td>
+                              <td className="p-2.5 text-right font-mono font-bold text-emerald-700">
+                                {formatCurrency(paidAmt, settings.currencySymbol)}
+                              </td>
+                              <td className="p-2.5 text-right font-mono font-bold text-rose-600">
+                                {formatCurrency(remAmt, settings.currencySymbol)}
+                              </td>
+                              <td className="p-2.5 text-center">
+                                <span
+                                  className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                                    displayStatus === 'paid'
+                                      ? 'bg-emerald-100 text-emerald-800'
+                                      : displayStatus === 'overdue'
+                                      ? 'bg-rose-100 text-rose-800 border border-rose-200'
+                                      : displayStatus === 'partially_paid'
+                                      ? 'bg-blue-100 text-blue-800'
+                                      : 'bg-slate-100 text-slate-700'
+                                  }`}
+                                >
+                                  {displayStatus.replace(/_/g, ' ')}
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
 
               {/* Repayments History */}
               <div>

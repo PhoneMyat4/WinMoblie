@@ -1,7 +1,7 @@
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { ShopSettings } from '../types';
-import { formatDateTime } from './formatters';
+import { formatDateTime, toMmtDateString } from './formatters';
 
 export function exportGptCostComparisonPdf(settings?: Partial<ShopSettings>) {
   const doc = new jsPDF({
@@ -235,7 +235,7 @@ export function exportGptCostComparisonPdf(settings?: Partial<ShopSettings>) {
     );
   }
 
-  const filename = `GPT5_vs_GPT4_Cost_Estimate_${new Date().toISOString().slice(0, 10)}.pdf`;
+  const filename = `GPT5_vs_GPT4_Cost_Estimate_${toMmtDateString()}.pdf`;
   doc.save(filename);
   return filename;
 }
