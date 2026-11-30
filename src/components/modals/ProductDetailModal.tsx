@@ -43,6 +43,7 @@ import { ProductPhotoUploader } from '../common/ProductPhotoUploader';
 import { authenticatedFetch } from '../../utils/apiClient';
 import { isPhoneCategory } from '../../data/categoryTaxonomy';
 import { StorageService } from '../../utils/storage';
+import { GEMINI_TEXT_DEFAULT } from '../../config/aiModels';
 
 interface ProductDetailModalProps {
   product: Product;
@@ -68,7 +69,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
   const [tempPhotoUrl, setTempPhotoUrl] = useState<string | undefined>(product.imageUrl);
   const [isZoomOpen, setIsZoomOpen] = useState<boolean>(false);
 
-  // Google Search Grounding Market Price Benchmark State (gemini-3.5-flash with googleSearch tool)
+  // Google Search Grounding Market Price Benchmark State (Gemini with googleSearch tool)
   const [isLoadingMarketCheck, setIsLoadingMarketCheck] = useState<boolean>(false);
   const [marketCheckData, setMarketCheckData] = useState<any>(null);
   const [marketCheckError, setMarketCheckError] = useState<string | null>(null);
@@ -976,7 +977,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                         </span>
                       </div>
                       <span className="text-[10px] text-slate-400 font-mono">
-                        Model: {marketCheckData.modelUsed || 'gemini-3.8-flash'}
+                        Model: {marketCheckData.modelUsed || GEMINI_TEXT_DEFAULT}
                       </span>
                     </div>
 

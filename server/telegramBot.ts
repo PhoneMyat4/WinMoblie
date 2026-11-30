@@ -15,6 +15,7 @@ import {
 import {
   fetchPosDataContext,
   fetchGlobalSettings,
+  fetchOwnerSecretsVault,
   persistProductToFirestore,
   persistProductPriceUpdateToFirestore,
   updateSettingSecretInFirestore,
@@ -26,28 +27,24 @@ import {
 } from './posFirestoreService';
 import { executePostProductAdToFacebook } from './facebookPostService';
 import { generateServerReportPdf } from './reportPdfGenerator';
-import type { ShopSettings } from '../src/types';
+import type { ShopSettings, OwnerSecretsVault } from '../src/types';
+import {
+  TELEGRAM_AI_MODELS,
+  DEFAULT_TELEGRAM_MODEL,
+  OPENAI_CHAT_DEFAULT,
+  OPENAI_AUDIO_MODEL,
+  GEMINI_TEXT_DEFAULT,
+  GEMINI_AUDIO_TRANSCRIBE,
+  normalizeAiChatModel,
+  isGeminiModel,
+  type AiModelOption,
+} from '../src/config/aiModels';
 
 export const SERVER_INSTANCE_ID = `inst_${randomUUID().slice(0, 8)}`;
 
-export interface TelegramAiModelOption {
-  id: string;
-  name: string;
-  description: string;
-  badge?: string;
-}
+export type TelegramAiModelOption = AiModelOption;
 
-export const SUPPORTED_TELEGRAM_MODELS: TelegramAiModelOption[] = [
-  { id: 'gpt-5.6-luna', name: 'GPT-5.6 Luna', description: 'Fastest & most cost-efficient GPT-5.6 model with automatic live Google Search tool', badge: 'GPT-5.6 Flagship' },
-  { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash', description: 'Next-gen frontier reasoning & real-time Google Search Grounding for complex market analysis', badge: 'Next-Gen Search 🌐' },
-  { id: 'gpt-5.6-terra', name: 'GPT-5.6 Terra', description: 'Balanced GPT-5.6 speed and depth for POS inventory & sales execution', badge: 'GPT-5.6' },
-  { id: 'gpt-5.6-sol', name: 'GPT-5.6 Sol', description: 'Frontier intelligence flagship with comprehensive deep reasoning', badge: 'Frontier' },
-  { id: 'gpt-5.6', name: 'GPT-5.6 Frontier', description: 'Full GPT-5.6 frontier scale for deep business & store intelligence', badge: 'Frontier' },
-  { id: 'gpt-5', name: 'GPT-5 Flagship', description: 'OpenAI GPT-5 foundational model for complex reasoning', badge: 'GPT-5' },
-  { id: 'o3-mini', name: 'o3-mini', description: 'Specialized deep reasoning model for complex inventory & financial analysis', badge: 'Reasoning' },
-  { id: 'gpt-4o-mini', name: 'GPT-4o mini', description: 'High-speed legacy model, responsive & economical', badge: 'Fast' },
-  { id: 'gpt-4o', name: 'GPT-4o', description: 'Omni flagship with advanced visual understanding', badge: 'Omni' },
-];
+export const SUPPORTED_TELEGRAM_MODELS: TelegramAiModelOption[] = TELEGRAM_AI_MODELS;
 
 /**
  * Interactive Telegram Inline Keyboard for Quick Report Access
@@ -84,12 +81,17 @@ export const CALLBACK_PROMPT_MAP: Record<string, string> = {
 };
 
 /**
- * Retrieves the configured Telegram Bot Token from environment or settings.
+ * Retrieves the configured Telegram Bot Token from environment, Owner-only vault, or legacy settings fallback.
  */
-export function getTelegramBotToken(settings?: ShopSettings): string | null {
+export function getTelegramBotToken(settings?: ShopSettings, vault?: OwnerSecretsVault): string | null {
   const envToken = process.env.TELEGRAM_BOT_TOKEN;
   if (envToken && envToken.trim()) {
     return envToken.trim();
+  }
+
+  const vaultToken = vault?.telegramBotToken;
+  if (vaultToken && typeof vaultToken === 'string' && vaultToken.trim()) {
+    return vaultToken.trim();
   }
 
   const settingsToken = (settings as any)?.secrets?.telegramBotToken;
@@ -103,7 +105,7 @@ export function getTelegramBotToken(settings?: ShopSettings): string | null {
 /**
  * Retrieves the set of authorized Telegram Chat IDs and User IDs.
  */
-export function getAuthorizedTelegramIds(settings?: ShopSettings): Set<string> {
+export function getAuthorizedTelegramIds(settings?: ShopSettings, vault?: OwnerSecretsVault): Set<string> {
   const idSet = new Set<string>();
 
   const envChatIds = process.env.TELEGRAM_ALLOWED_CHAT_IDS;
@@ -118,6 +120,15 @@ export function getAuthorizedTelegramIds(settings?: ShopSettings): Set<string> {
   const envUserIds = process.env.TELEGRAM_ALLOWED_USER_IDS;
   if (envUserIds) {
     envUserIds
+      .split(',')
+      .map((id) => id.trim())
+      .filter(Boolean)
+      .forEach((id) => idSet.add(id));
+  }
+
+  const vaultChatId = vault?.telegramChatId;
+  if (vaultChatId && typeof vaultChatId === 'string') {
+    vaultChatId
       .split(',')
       .map((id) => id.trim())
       .filter(Boolean)
@@ -145,9 +156,10 @@ export function getAuthorizedTelegramIds(settings?: ShopSettings): Set<string> {
 export function isTelegramAuthorized(
   chatId: number | string,
   userId?: number | string,
-  settings?: ShopSettings
+  settings?: ShopSettings,
+  vault?: OwnerSecretsVault
 ): boolean {
-  const authorizedIds = getAuthorizedTelegramIds(settings);
+  const authorizedIds = getAuthorizedTelegramIds(settings, vault);
 
   // Security Fail-Closed: If no authorized IDs are configured, deny by default.
   // This prevents unauthenticated users from executing POS queries, altering stock, or changing prices.
@@ -439,8 +451,11 @@ export async function getTelegramWebhookInfo(
  */
 export async function handleSetupTelegramWebhook(req: Request, res: Response) {
   try {
-    const settings = await fetchGlobalSettings(true);
-    const token = getTelegramBotToken(settings);
+    const [settings, vault] = await Promise.all([
+      fetchGlobalSettings(true),
+      fetchOwnerSecretsVault(true),
+    ]);
+    const token = getTelegramBotToken(settings, vault);
 
     if (!token) {
       return res.status(400).json({
@@ -472,6 +487,7 @@ export async function handleSetupTelegramWebhook(req: Request, res: Response) {
 
     const secretToken =
       process.env.TELEGRAM_SECRET_TOKEN ||
+      vault?.telegramSecretToken ||
       (settings as any)?.secrets?.telegramSecretToken ||
       undefined;
 
@@ -496,7 +512,7 @@ export async function handleSetupTelegramWebhook(req: Request, res: Response) {
       webhookUrl: targetUrl,
       telegramResponse: setRes,
       currentWebhookInfo: infoRes.result || null,
-      authorizedChatIdsCount: getAuthorizedTelegramIds(settings).size,
+      authorizedChatIdsCount: getAuthorizedTelegramIds(settings, vault).size,
     });
   } catch (error: any) {
     console.error('[TelegramBot] Error in setup-telegram-webhook endpoint:', error);
@@ -512,8 +528,11 @@ export async function handleSetupTelegramWebhook(req: Request, res: Response) {
  */
 export async function handleTelegramWebhookInfo(req: Request, res: Response) {
   try {
-    const settings = await fetchGlobalSettings(true);
-    const token = getTelegramBotToken(settings);
+    const [settings, vault] = await Promise.all([
+      fetchGlobalSettings(true),
+      fetchOwnerSecretsVault(true),
+    ]);
+    const token = getTelegramBotToken(settings, vault);
 
     if (!token) {
       return res.status(400).json({
@@ -526,7 +545,7 @@ export async function handleTelegramWebhookInfo(req: Request, res: Response) {
     return res.json({
       success: true,
       data: info.result || null,
-      authorizedIds: Array.from(getAuthorizedTelegramIds(settings)),
+      authorizedIds: Array.from(getAuthorizedTelegramIds(settings, vault)),
     });
   } catch (error: any) {
     return res.status(500).json({
@@ -560,12 +579,14 @@ export async function handleTelegramWebhook(
       return res.status(200).json({ ok: true });
     }
 
-    // Read secret token from .env first (0 Firestore reads), falling back to TTL-cached settings/global
+    // Read secret token from .env first (0 Firestore reads), falling back to Owner-only private_secrets/vault
     const envSecret = (process.env.TELEGRAM_SECRET_TOKEN || '').trim();
-    const cachedSettings = envSecret ? undefined : await fetchGlobalSettings();
+    const cachedVault = envSecret ? undefined : await fetchOwnerSecretsVault();
+    const cachedSettings =
+      envSecret || cachedVault?.telegramSecretToken ? undefined : await fetchGlobalSettings();
     const secretToken =
       envSecret ||
-      String((cachedSettings as any)?.secrets?.telegramSecretToken || '').trim();
+      String(cachedVault?.telegramSecretToken || (cachedSettings as any)?.secrets?.telegramSecretToken || '').trim();
 
     if (secretToken) {
       const headerSecretRaw = req.headers['x-telegram-bot-api-secret-token'];
@@ -637,9 +658,13 @@ export async function startTelegramPolling(
 
     while (isPollingActive) {
       try {
-        // Read token from .env first (0 Firestore reads), falling back to TTL-cached settings/global (never full collections!)
+        // Read token from .env first (0 Firestore reads), falling back to Owner-only private_secrets/vault
         const envBotToken = getTelegramBotToken();
-        const botToken = envBotToken || getTelegramBotToken(await fetchGlobalSettings());
+        const vault = envBotToken ? undefined : await fetchOwnerSecretsVault();
+        const botToken =
+          envBotToken ||
+          getTelegramBotToken(undefined, vault) ||
+          getTelegramBotToken(await fetchGlobalSettings(), vault);
 
         if (!botToken) {
           await new Promise((resolve) => setTimeout(resolve, 15000));
@@ -789,8 +814,11 @@ export async function processTelegramUpdate(
       return;
     }
 
-    // 1. Load lightweight cached settings/global first (avoids scanning 4 full collections for unauthorized/duplicate/menu updates)
-    const settings = await fetchGlobalSettings();
+    // 1. Load lightweight cached settings/global + Owner-only secrets vault first
+    const [settings, vault] = await Promise.all([
+      fetchGlobalSettings(),
+      fetchOwnerSecretsVault(),
+    ]);
 
     // Atomic Distributed Deduplication Lock:
     // Ensures that if multiple server workers or redundant network updates deliver the same query,
@@ -808,7 +836,7 @@ export async function processTelegramUpdate(
       return;
     }
 
-    const botToken = getTelegramBotToken(settings);
+    const botToken = getTelegramBotToken(settings, vault);
     if (!botToken) {
       console.error('[TelegramBot] Incoming message received but TELEGRAM_BOT_TOKEN is not set.');
       return;
@@ -827,7 +855,7 @@ export async function processTelegramUpdate(
     }
 
     // 2. Security Check: Verify authorized Chat ID or User ID BEFORE reading POS collections
-    const authorized = isTelegramAuthorized(chatId, userId, settings);
+    const authorized = isTelegramAuthorized(chatId, userId, settings, vault);
     if (!authorized) {
       console.warn(
         `[TelegramBot] Unauthorized message attempt from Chat ID: ${chatId} (User: ${userId} - ${senderName})`
@@ -902,7 +930,7 @@ export async function processTelegramUpdate(
         const audioFile = await toFile(audioBuffer, 'voice.ogg', { type: 'audio/ogg' });
         const transcription = await openai.audio.transcriptions.create({
           file: audioFile,
-          model: 'whisper-1',
+          model: OPENAI_AUDIO_MODEL,
           prompt: 'Myanmar Burmese language, retail mobile store POS, sales, daily profit report, inventory, stock, price, iPhone, Samsung, Xiaomi, Redmi, Honor, IMEI numbers',
         });
 
@@ -915,7 +943,7 @@ export async function processTelegramUpdate(
             console.log('[TelegramBot] Whisper returned empty text, trying Gemini audio transcription fallback...');
             const genAI = getGenAI();
             const geminiResp = await genAI.models.generateContent({
-              model: 'gemini-flash-latest',
+              model: GEMINI_AUDIO_TRANSCRIBE,
               contents: [
                 {
                   role: 'user',
@@ -961,11 +989,12 @@ export async function processTelegramUpdate(
 
     // 4. Handle /start, /menu, and /help commands (zero POS collection reads)
     if (userText === '/start' || userText === '/menu' || userText === '/help') {
-      const activeModelId =
+      const activeModelId = normalizeAiChatModel(
         (settings as any)?.secrets?.telegramBotModel ||
-        (settings as any)?.telegramBotModel ||
-        process.env.TELEGRAM_AI_MODEL ||
-        'gpt-5.6-luna';
+          (settings as any)?.telegramBotModel ||
+          process.env.TELEGRAM_AI_MODEL,
+        DEFAULT_TELEGRAM_MODEL
+      );
 
       const shopName = settings?.shopName || 'Win Mobile';
       const welcomeMessage = `👋 *Welcome to ${shopName} POS Assistant, ${senderName}!*
@@ -1019,11 +1048,12 @@ _Your Telegram Chat ID: \`${chatId}\`_`;
       const parts = userText.split(/\s+/);
       const requestedModel = parts[1]?.toLowerCase()?.trim();
 
-      const currentModel =
+      const currentModel = normalizeAiChatModel(
         (settings as any)?.secrets?.telegramBotModel ||
-        (settings as any)?.telegramBotModel ||
-        process.env.TELEGRAM_AI_MODEL ||
-        'gpt-5.6-luna';
+          (settings as any)?.telegramBotModel ||
+          process.env.TELEGRAM_AI_MODEL,
+        DEFAULT_TELEGRAM_MODEL
+      );
 
       if (!requestedModel) {
         const modelList = SUPPORTED_TELEGRAM_MODELS.map((m) => {
@@ -1031,19 +1061,20 @@ _Your Telegram Chat ID: \`${chatId}\`_`;
           return `• \`${m.id}\` - *${m.name}* [${m.badge || 'AI'}]${isActive ? ' ⭐️ *(CURRENT)*' : ''}\n  _${m.description}_`;
         }).join('\n\n');
 
-        const reply = `🤖 *Telegram AI Bot Model Selection*\n\nCurrently active model: \`${currentModel}\`\n\n*Available Models:*\n${modelList}\n\n*To switch model:*\nSend \`/model <model_id>\`\n_Example:_ \`/model gpt-5.6-luna\` or \`/model o3-mini\``;
+        const reply = `🤖 *Telegram AI Bot Model Selection*\n\nCurrently active model: \`${currentModel}\`\n\n*Available Models:*\n${modelList}\n\n*To switch model:*\nSend \`/model <model_id>\`\n_Example:_ \`/model ${DEFAULT_TELEGRAM_MODEL}\` or \`/model o3-mini\``;
 
         await sendTelegramMessage(botToken, chatId, reply, messageId, REPORT_INLINE_KEYBOARD);
         return;
       }
 
+      const normalizedRequest = normalizeAiChatModel(requestedModel, DEFAULT_TELEGRAM_MODEL);
       const matchedModel = SUPPORTED_TELEGRAM_MODELS.find(
-        (m) => m.id.toLowerCase() === requestedModel || m.name.toLowerCase() === requestedModel
+        (m) => m.id.toLowerCase() === normalizedRequest.toLowerCase() || m.name.toLowerCase() === requestedModel
       );
 
-      const targetModelId = matchedModel ? matchedModel.id : requestedModel;
-      const targetModelName = matchedModel ? matchedModel.name : requestedModel;
-      const targetModelDesc = matchedModel ? matchedModel.description : 'Custom OpenAI Model';
+      const targetModelId = matchedModel ? matchedModel.id : normalizedRequest;
+      const targetModelName = matchedModel ? matchedModel.name : normalizedRequest;
+      const targetModelDesc = matchedModel ? matchedModel.description : 'Verified AI Model';
 
       await updateSettingSecretInFirestore('telegramBotModel', targetModelId);
 
@@ -1143,17 +1174,14 @@ _Your Telegram Chat ID: \`${chatId}\`_`;
       return;
     }
 
-    // 6. Determine active model from settings or env
+    // 6. Determine active model from settings or env (with legacy alias normalization)
     const rawSelectedModel =
       (context.settings as any)?.secrets?.telegramBotModel ||
       (context.settings as any)?.telegramBotModel ||
       process.env.TELEGRAM_AI_MODEL ||
-      'gpt-5.6-luna';
+      DEFAULT_TELEGRAM_MODEL;
 
-    const activeModel =
-      typeof rawSelectedModel === 'string' && /^[a-zA-Z0-9_.-]+$/.test(rawSelectedModel)
-        ? rawSelectedModel
-        : 'gpt-5.6-luna';
+    const activeModel = normalizeAiChatModel(rawSelectedModel, DEFAULT_TELEGRAM_MODEL);
 
     let finalReply = '';
     let pdfDeliveredDirectly = false;
@@ -1186,11 +1214,11 @@ _Your Telegram Chat ID: \`${chatId}\`_`;
     // NATIVE GEMINI REAL-TIME GOOGLE SEARCH GROUNDING IN TELEGRAM BOT
     // (Used for external queries, tech specs, or when POS tools are not needed)
     // =========================================================================
-    if (!isPosOperation && activeModel.toLowerCase().includes('gemini')) {
+    if (!isPosOperation && isGeminiModel(activeModel)) {
       try {
         console.log(`[TelegramBot] Executing direct Gemini model: ${activeModel} with Live Google Search Grounding...`);
         const ai = getGenAI();
-        const geminiTargetModel = 'gemini-3.8-flash';
+        const geminiTargetModel = isGeminiModel(activeModel) ? activeModel : GEMINI_TEXT_DEFAULT;
 
         // Prepare live store context
         let storeContextText = `\n\n[STORE REAL-TIME INVENTORY & OPERATIONAL CONTEXT]\n`;
@@ -1252,7 +1280,7 @@ TELEGRAM BOT SPECIFIC MANDATES & STRICT SAFEGUARDS:
     }
 
     // =========================================================================
-    // OPENAI TOOLS EXECUTION (FOR GPT-5.6, O3-MINI, GPT-4O, OR FALLBACK)
+    // OPENAI TOOLS EXECUTION (FOR GPT-4O-MINI, GPT-4O, O3-MINI, OR FALLBACK)
     // =========================================================================
     if (!finalReply) {
       const formattedMessages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [
@@ -1293,7 +1321,7 @@ TELEGRAM BOT SPECIFIC MANDATES & STRICT SAFEGUARDS:
 
       // Initial tool calling pass with OpenAI
       const aiResponse = await executeOpenAiChatCompletionWithTools(openai, {
-        model: activeModel.toLowerCase().includes('gemini') ? 'gpt-5.6-luna' : activeModel,
+        model: isGeminiModel(activeModel) ? OPENAI_CHAT_DEFAULT : activeModel,
         messages: formattedMessages,
         tools: openAiAssistantTools,
         tool_choice: 'auto',
@@ -1437,7 +1465,7 @@ TELEGRAM BOT SPECIFIC MANDATES & STRICT SAFEGUARDS:
           ];
 
           const secondResponse = await executeOpenAiChatCompletionWithTools(openai, {
-            model: activeModel.toLowerCase().includes('gemini') ? 'gpt-5.6-luna' : activeModel,
+            model: isGeminiModel(activeModel) ? OPENAI_CHAT_DEFAULT : activeModel,
             messages: followUpMessages,
             tools: openAiAssistantTools,
             temperature: 0.3,

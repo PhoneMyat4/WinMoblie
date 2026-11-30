@@ -145,7 +145,14 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             serverVerified = true;
             StorageService.saveStaffUser(resolvedStaff, false);
           }
-        } catch (resolveErr) {
+        } catch (resolveErr: any) {
+          if (resolveErr?.isRateLimited) {
+            setErrorMsg(resolveErr.message || 'Too many login attempts. Please wait before trying again.');
+            triggerShake();
+            setPassword('');
+            setIsSubmitting(false);
+            return;
+          }
           console.warn('Server staff resolution failed:', resolveErr);
         }
       }
@@ -175,17 +182,31 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     // 5. If local check fails, fetch the latest document directly from Firestore or server
     if (!isValidPassword && matchedUser.id) {
       try {
-        const freshUser = FirebaseAuthService.hasFirebaseSession()
-          ? await FirestoreSyncService.getInstance().getFreshStaffUser(matchedUser.id)
-          : await FirebaseAuthService.resolveStaffFromServer(cleanUsername, cleanPassword);
-        if (freshUser) {
-          const freshVerify = await FirebaseAuthService.verifyStaffCredential(freshUser, cleanPassword);
-          if (freshVerify.valid) {
+        if (FirebaseAuthService.hasFirebaseSession()) {
+          const freshUser = await FirestoreSyncService.getInstance().getFreshStaffUser(matchedUser.id);
+          if (freshUser) {
+            const freshVerify = await FirebaseAuthService.verifyStaffCredential(freshUser, cleanPassword);
+            if (freshVerify.valid) {
+              isValidPassword = true;
+              effectiveUser = { ...matchedUser, ...freshUser };
+            }
+          }
+        } else {
+          const resolvedFresh = await FirebaseAuthService.resolveStaffFromServer(cleanUsername, cleanPassword);
+          if (resolvedFresh) {
             isValidPassword = true;
-            effectiveUser = { ...matchedUser, ...freshUser };
+            serverVerified = true;
+            effectiveUser = { ...matchedUser, ...resolvedFresh };
           }
         }
-      } catch (freshErr) {
+      } catch (freshErr: any) {
+        if (freshErr?.isRateLimited) {
+          setErrorMsg(freshErr.message || 'Too many login attempts. Please wait before trying again.');
+          triggerShake();
+          setPassword('');
+          setIsSubmitting(false);
+          return;
+        }
         console.warn('Fresh Firestore credential verification warning:', freshErr);
       }
     }
@@ -229,7 +250,14 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     FirebaseAuthService.clearLoginLockout(cleanUsername);
 
     // Upgrade legacy credential to salted PBKDF2 and strip plaintext pin/password
-    if (!effectiveUser.credentialHash?.startsWith('pbkdf2_') || !effectiveUser.credentialSalt || effectiveUser.pin || effectiveUser.password) {
+    // (Skip when verified via /api/auth/resolve-staff because server handles upgrades & intentionally strips hash/salt from response)
+    if (
+      !serverVerified &&
+      (!effectiveUser.credentialHash?.startsWith('pbkdf2_') ||
+        !effectiveUser.credentialSalt ||
+        effectiveUser.pin ||
+        effectiveUser.password)
+    ) {
       const pbkdf2 = await FirebaseAuthService.derivePbkdf2Hash(cleanPassword, effectiveUser.credentialSalt, effectiveUser.credentialIterations);
       effectiveUser = {
         ...effectiveUser,

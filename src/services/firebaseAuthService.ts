@@ -288,10 +288,33 @@ export class FirebaseAuthService {
         if (data?.success && data?.staffUser?.id) {
           return data.staffUser as StaffUser;
         }
+      } else if (response.status === 429) {
+        const data = await response.json().catch(() => ({}));
+        const retryAfterSeconds = Number(data?.retryAfterSeconds) || Math.ceil(LOCKOUT_DURATION_MS / 1000);
+        if (typeof localStorage !== 'undefined') {
+          try {
+            localStorage.setItem(
+              `${LOCKOUT_STORAGE_KEY}_${cleanIdentifier}`,
+              JSON.stringify({
+                attempts: LOCKOUT_MAX_ATTEMPTS,
+                lockedUntil: Date.now() + retryAfterSeconds * 1000,
+              })
+            );
+          } catch {}
+        }
+        const lockErr: any = new Error(
+          data?.error || `Too many login attempts. Please wait ${retryAfterSeconds} seconds.`
+        );
+        lockErr.isRateLimited = true;
+        lockErr.retryAfterSeconds = retryAfterSeconds;
+        throw lockErr;
       } else if (response.status === 401) {
         return null;
       }
-    } catch {
+    } catch (err: any) {
+      if (err?.isRateLimited) {
+        throw err;
+      }
       // Backend endpoint unreachable (e.g., static hosting environment); fall through to direct Firebase Auth lookup
     }
 

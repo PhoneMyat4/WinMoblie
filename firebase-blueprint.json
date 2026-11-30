@@ -51,9 +51,27 @@
         "paymentMethod": { "type": "string" },
         "cashierId": { "type": "string" },
         "cashierName": { "type": "string" },
+        "archived": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "invoiceNumber", "totalAmount", "createdAt"]
+    },
+    "salesArchive": {
+      "title": "Sales Archive Receipt",
+      "description": "Compact archive verification pointer referencing CSV backup in Firebase Cloud Storage",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "invoiceNumber": { "type": "string" },
+        "date": { "type": "string" },
+        "grandTotal": { "type": "number" },
+        "status": { "type": "string" },
+        "archived": { "type": "boolean" },
+        "archivedAt": { "type": "string", "format": "date-time" },
+        "archiveStoragePath": { "type": "string", "maxLength": 500 },
+        "purgedFromSales": { "type": "boolean" }
+      },
+      "required": ["id", "archived", "archiveStoragePath"]
     },
     "purchase": {
       "title": "Purchase Record",
@@ -69,7 +87,7 @@
     },
     "settings": {
       "title": "Shop Settings",
-      "description": "Global store and terminal configuration",
+      "description": "Global store and terminal configuration (non-secret settings only)",
       "type": "object",
       "properties": {
         "shopName": { "type": "string" },
@@ -77,6 +95,24 @@
         "taxRate": { "type": "number" },
         "logoUrl": { "type": "string" },
         "updatedAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "privateSecretsVault": {
+      "title": "Owner Private Secrets Vault",
+      "description": "Owner-only store integration credentials (Facebook Page Access Token, Telegram Bot Token, Webhook secrets, custom API secrets). Never readable by Cashiers or Managers.",
+      "type": "object",
+      "properties": {
+        "fbPageId": { "type": "string", "maxLength": 128 },
+        "fbPageAccessToken": { "type": "string", "maxLength": 2000 },
+        "telegramBotToken": { "type": "string", "maxLength": 512 },
+        "telegramChatId": { "type": "string", "maxLength": 512 },
+        "telegramSecretToken": { "type": "string", "maxLength": 512 },
+        "customWebhookUrl": { "type": "string", "maxLength": 1000 },
+        "customWebhookSecret": { "type": "string", "maxLength": 512 },
+        "customSecrets": { "type": "array" },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "migratedFromGlobalSettingsAt": { "type": "string", "maxLength": 64 }
       }
     },
     "customer": {
@@ -211,6 +247,10 @@
       "entity": "sale",
       "description": "POS sales invoices and order transactions"
     },
+    "/sales_archive/{saleId}": {
+      "entity": "salesArchive",
+      "description": "Compact archive verification receipts referencing Cloud Storage CSV backups after sales document purge"
+    },
     "/purchases/{purchaseId}": {
       "entity": "purchase",
       "description": "Supplier restock purchases"
@@ -228,7 +268,11 @@
     },
     "/settings/global": {
       "entity": "settings",
-      "description": "Global shop configuration document"
+      "description": "Global shop configuration document (non-secret store settings only)"
+    },
+    "/private_secrets/{docId}": {
+      "entity": "privateSecretsVault",
+      "description": "Strictly Owner-only integration secrets vault (/private_secrets/vault)"
     },
     "/announcements/{announcementId}": {
       "description": "Store notice board announcements"

@@ -2,6 +2,13 @@ import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { ShopSettings } from '../types';
 import { formatDateTime, toMmtDateString } from './formatters';
+import {
+  OPENAI_CHAT_DEFAULT,
+  OPENAI_CHAT_FLAGSHIP,
+  OPENAI_REASONING_MODEL,
+  GEMINI_TEXT_DEFAULT,
+  GEMINI_TEXT_LITE,
+} from '../config/aiModels';
 
 export function exportGptCostComparisonPdf(settings?: Partial<ShopSettings>) {
   const doc = new jsPDF({
@@ -48,7 +55,7 @@ export function exportGptCostComparisonPdf(settings?: Partial<ShopSettings>) {
   doc.setTextColor(15, 23, 42);
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(16);
-  doc.text('GPT-5 / GPT-5.6 vs GPT-4 Cost & Performance Estimate', 14, currentY);
+  doc.text('OpenAI & Gemini Production Model Cost Estimate', 14, currentY);
 
   doc.setFontSize(9);
   doc.setTextColor(79, 70, 229);
@@ -58,16 +65,16 @@ export function exportGptCostComparisonPdf(settings?: Partial<ShopSettings>) {
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(9);
   doc.setTextColor(100, 116, 139);
-  doc.text('Official cost projection, token pricing breakdown, and store monthly budget comparison.', 14, currentY);
+  doc.text('Verified production model token pricing breakdown and store monthly budget comparison.', 14, currentY);
 
   currentY += 8;
 
   // Executive Metric Highlight Cards
   const metrics = [
-    { label: 'RECOMMENDED MODEL', value: 'GPT-5.6 Luna', sub: 'Hyper-fast & low cost' },
-    { label: 'EST. MONTHLY OPEX', value: '$0.22 - $0.35', sub: 'For ~2,000 monthly calls' },
-    { label: 'COST VS GPT-4o-MINI', value: '0.8x - 1.0x', sub: 'Cheaper or on par' },
-    { label: 'REASONING TIER', value: 'o3-mini / Terra', sub: 'For deep audits' },
+    { label: 'RECOMMENDED MODEL', value: OPENAI_CHAT_DEFAULT, sub: 'Fast & low-cost default' },
+    { label: 'EST. MONTHLY OPEX', value: '$0.25 - $0.40', sub: 'For ~2,000 monthly calls' },
+    { label: 'LIVE SEARCH ENGINE', value: GEMINI_TEXT_DEFAULT, sub: 'Google Search grounding' },
+    { label: 'REASONING TIER', value: `${OPENAI_REASONING_MODEL} / ${OPENAI_CHAT_FLAGSHIP}`, sub: 'For deep audits' },
   ];
 
   const cols = 4;
@@ -88,7 +95,7 @@ export function exportGptCostComparisonPdf(settings?: Partial<ShopSettings>) {
     doc.text(m.label, x + 2.5, y + 4.5);
 
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(9);
+    doc.setFontSize(8.5);
     doc.setTextColor(15, 23, 42);
     doc.text(m.value, x + 2.5, y + 9.5);
 
@@ -104,20 +111,18 @@ export function exportGptCostComparisonPdf(settings?: Partial<ShopSettings>) {
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(11);
   doc.setTextColor(15, 23, 42);
-  doc.text('1. Official Per-Token Pricing Comparison (Per 1 Million Tokens)', 14, currentY);
+  doc.text('1. Verified Model Per-Token Pricing Comparison (Per 1 Million Tokens)', 14, currentY);
   currentY += 3;
 
   autoTable(doc, {
     startY: currentY,
     head: [['Model Family', 'Model Identifier', 'Input / 1M Tokens', 'Output / 1M Tokens', 'Ratio vs. Baseline']],
     body: [
-      ['GPT-5.6 High-Speed', 'gpt-5.6-luna (Recommended)', '$0.10 - $0.15', '$0.40 - $0.60', '0.8x - 1.0x (Cheapest)'],
-      ['GPT-4 High-Speed', 'gpt-4o-mini', '$0.15', '$0.60', '1.0x (Baseline)'],
-      ['GPT-5.6 Balanced', 'gpt-5.6-terra', '$0.80 - $1.20', '$3.00 - $4.50', '~5x - 8x'],
-      ['Deep Reasoning (O-Series)', 'o3-mini', '$1.10', '$4.40', '~7x'],
-      ['GPT-5.6 Frontier', 'gpt-5.6-sol / gpt-5.6', '$2.50 - $3.50', '$10.00 - $14.00', '~16x - 23x'],
-      ['GPT-4 Flagship Omni', 'gpt-4o', '$2.50', '$10.00', '~16x'],
-      ['GPT-5 Foundational', 'gpt-5', '$3.00 - $5.00', '$12.00 - $18.00', '~20x - 30x'],
+      ['OpenAI High-Speed', `${OPENAI_CHAT_DEFAULT} (Recommended)`, '$0.15', '$0.60', '1.0x (Baseline)'],
+      ['Gemini Standard', GEMINI_TEXT_DEFAULT, '$0.10 - $0.15', '$0.40 - $0.60', '0.7x - 1.0x (Search)'],
+      ['Gemini Ultra-Lite', GEMINI_TEXT_LITE, '$0.075', '$0.30', '0.5x (Lowest)'],
+      ['Deep Reasoning (O-Series)', OPENAI_REASONING_MODEL, '$1.10', '$4.40', '~7.3x'],
+      ['OpenAI Flagship Omni', OPENAI_CHAT_FLAGSHIP, '$2.50', '$10.00', '~16.7x'],
     ],
     theme: 'grid',
     headStyles: {
@@ -164,12 +169,11 @@ export function exportGptCostComparisonPdf(settings?: Partial<ShopSettings>) {
     startY: currentY,
     head: [['Model Identifier', 'Est. Monthly Cost', 'Operational Role & Best Use Case']],
     body: [
-      ['gpt-5.6-luna (Top Pick)', '~$0.22 - $0.35 / mo', 'Default POS tool actions, instant Telegram alerts, stock checks, customer sales.'],
-      ['gpt-4o-mini (Legacy)', '~$0.34 / mo', 'Legacy fast engine; similar cost to Luna with previous-gen intelligence.'],
-      ['gpt-5.6-terra', '~$1.75 - $2.60 / mo', 'Balanced workhorse for complex customer queries & supplier purchase recommendations.'],
-      ['o3-mini', '~$2.48 / mo', 'Auditing daily financial profit statements, multi-step ledger reconciliations.'],
-      ['gpt-5.6-sol / gpt-5.6', '~$5.60 - $8.00 / mo', 'Annual profit forecasting, multi-factor business strategy, executive review.'],
-      ['gpt-5 Flagship', '~$6.75 - $10.50 / mo', 'Comprehensive foundational multi-step reasoning & marketing strategy.'],
+      [`${OPENAI_CHAT_DEFAULT} (Top Pick)`, '~$0.34 / mo', 'Default POS tool actions, instant Telegram alerts, stock checks, customer sales & ad copy.'],
+      [GEMINI_TEXT_DEFAULT, '~$0.23 - $0.34 / mo', 'Real-time Google Search grounding for live Myanmar phone prices & packaging box OCR.'],
+      [GEMINI_TEXT_LITE, '~$0.17 / mo', 'High-throughput lightweight lookups and fast operational summaries.'],
+      [OPENAI_REASONING_MODEL, '~$2.48 / mo', 'Auditing daily financial profit statements, multi-step ledger reconciliations.'],
+      [OPENAI_CHAT_FLAGSHIP, '~$5.63 / mo', 'Complex vision analysis, annual profit forecasting & premium marketing campaigns.'],
     ],
     theme: 'grid',
     headStyles: {
@@ -215,10 +219,10 @@ export function exportGptCostComparisonPdf(settings?: Partial<ShopSettings>) {
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(7.5);
   doc.setTextColor(30, 41, 59);
-  doc.text('1. Default Standard: Keep gpt-5.6-luna selected as the active model for daily POS Copilot and Telegram bot.', 18, currentY + 12);
-  doc.text('   At less than $0.35/month, it provides modern GPT-5.6 accuracy with virtually negligible cost.', 18, currentY + 16);
-  doc.text('2. Dynamic Switcher: Use the in-chat model switcher or Telegram /model command to temporarily invoke', 18, currentY + 21);
-  doc.text('   gpt-5.6-terra, o3-mini, or gpt-5.6 whenever doing complex annual auditing or ad campaigns.', 18, currentY + 25);
+  doc.text(`1. Default Standard: Keep ${OPENAI_CHAT_DEFAULT} selected as the active model for daily POS Copilot and Telegram bot.`, 18, currentY + 12);
+  doc.text('   At roughly $0.34/month, it delivers fast tool calling and ad copywriting at minimal cost.', 18, currentY + 16);
+  doc.text(`2. Dynamic Switcher: Switch to ${GEMINI_TEXT_DEFAULT} for live Google Search grounding, or`, 18, currentY + 21);
+  doc.text(`   ${OPENAI_REASONING_MODEL} / ${OPENAI_CHAT_FLAGSHIP} whenever performing annual audits or complex vision tasks.`, 18, currentY + 25);
 
   // Footer
   const totalPages = (doc as any).internal.getNumberOfPages();
@@ -235,7 +239,7 @@ export function exportGptCostComparisonPdf(settings?: Partial<ShopSettings>) {
     );
   }
 
-  const filename = `GPT5_vs_GPT4_Cost_Estimate_${toMmtDateString()}.pdf`;
+  const filename = `AI_Model_Cost_Estimate_${toMmtDateString()}.pdf`;
   doc.save(filename);
   return filename;
 }

@@ -670,6 +670,10 @@ export default function App() {
   };
 
   const handleRefundSale = async (saleId: string, reason: string, staffName: string) => {
+    const activeRole = currentActiveUser?.role || settings.currentStaffRole;
+    if (activeRole !== 'Owner' && activeRole !== 'Manager') {
+      return { success: false, error: 'Manager or Owner approval is required to process refunds.' };
+    }
     const sale = StorageService.getSales().find(s => s.id === saleId);
     if (sale) {
       const getRawLineNet = (item: any) => {
@@ -751,6 +755,10 @@ export default function App() {
     staffName: string;
     notes?: string;
   }): Promise<{ success: boolean; error?: string }> => {
+    const activeRole = currentActiveUser?.role || settings.currentStaffRole;
+    if (activeRole !== 'Owner' && activeRole !== 'Manager') {
+      return { success: false, error: 'Manager or Owner approval is required to process refunds.' };
+    }
     const res = await firestoreSync.executeAtomicRefundTransaction(params);
     if (!res.success) {
       return { success: false, error: res.error || 'Refund failed due to a cloud validation conflict.' };
@@ -767,6 +775,10 @@ export default function App() {
   };
 
   const handleDeleteSale = (saleId: string, options?: { restockItems?: boolean }) => {
+    const activeRole = currentActiveUser?.role || settings.currentStaffRole;
+    if (activeRole !== 'Owner' && activeRole !== 'Manager') {
+      return { success: false, deletedIds: [], blockedInvoices: [], error: 'Only a Manager or Owner can delete sale records.' };
+    }
     const existingSale = StorageService.getSales().find(s => s.id === saleId);
     const result = StorageService.deleteSale(saleId, {
       restockItems: options?.restockItems,
@@ -794,6 +806,10 @@ export default function App() {
   };
 
   const handleDeleteSales = (saleIds: string[], options?: { restockItems?: boolean }) => {
+    const activeRole = currentActiveUser?.role || settings.currentStaffRole;
+    if (activeRole !== 'Owner' && activeRole !== 'Manager') {
+      return { success: false, deletedIds: [], blockedInvoices: [], error: 'Only a Manager or Owner can delete sale records.' };
+    }
     const result = StorageService.deleteSales(saleIds, {
       restockItems: options?.restockItems,
       staffName: currentActiveUser?.name || 'Owner',

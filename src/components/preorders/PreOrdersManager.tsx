@@ -74,6 +74,9 @@ export const PreOrdersManager: React.FC<PreOrdersManagerProps> = ({
   const [deleteBlockReason, setDeleteBlockReason] = useState<{ preOrderNumber: string; reason: string } | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
+  const isManagerOrOwner =
+    settings.currentStaffRole === 'Owner' || settings.currentStaffRole === 'Manager';
+
   const showToast = (msg: string) => {
     setToastMessage(msg);
     setTimeout(() => setToastMessage(null), 3500);
@@ -268,6 +271,13 @@ export const PreOrdersManager: React.FC<PreOrdersManagerProps> = ({
   };
 
   const handleRequestDeleteOrder = (order: PreOrder) => {
+    if (!isManagerOrOwner) {
+      setDeleteBlockReason({
+        preOrderNumber: order.preOrderNumber,
+        reason: 'Only a Manager or Owner can delete pre-order records.',
+      });
+      return;
+    }
     const check = StorageService.canDeletePreOrder(order);
     if (!check.allowed) {
       setDeleteBlockReason({
@@ -280,7 +290,7 @@ export const PreOrdersManager: React.FC<PreOrdersManagerProps> = ({
   };
 
   const handleConfirmDeleteOrder = () => {
-    if (!orderToDelete) return;
+    if (!orderToDelete || !isManagerOrOwner) return;
     const num = orderToDelete.preOrderNumber;
     const res = StorageService.deletePreOrder(orderToDelete.id);
     if (!res.deleted) {
@@ -737,16 +747,18 @@ export const PreOrdersManager: React.FC<PreOrdersManagerProps> = ({
                     </button>
                   )}
 
-                  {/* Delete record (Odoo @api.ondelete protected) */}
-                  <button
-                    type="button"
-                    id={`delete-preorder-btn-${order.id}`}
-                    onClick={() => handleRequestDeleteOrder(order)}
-                    title="Delete Record"
-                    className="p-2 bg-slate-100 hover:bg-rose-50 text-slate-400 hover:text-rose-600 rounded-xl transition-colors cursor-pointer"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
+                  {/* Delete record (Manager/Owner + Odoo @api.ondelete protected) */}
+                  {isManagerOrOwner && (
+                    <button
+                      type="button"
+                      id={`delete-preorder-btn-${order.id}`}
+                      onClick={() => handleRequestDeleteOrder(order)}
+                      title="Delete Record"
+                      className="p-2 bg-slate-100 hover:bg-rose-50 text-slate-400 hover:text-rose-600 rounded-xl transition-colors cursor-pointer"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  )}
                 </div>
 
               </div>

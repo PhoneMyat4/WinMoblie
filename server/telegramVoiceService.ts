@@ -1,4 +1,9 @@
 import OpenAI from 'openai';
+import {
+  GEMINI_AUDIO_TRANSCRIBE,
+  GEMINI_TEXT_DEFAULT,
+  OPENAI_AUDIO_MODEL,
+} from '../src/config/aiModels';
 
 /**
  * Downloads a file (e.g. voice note .oga/.ogg) from Telegram API
@@ -42,7 +47,7 @@ export async function downloadTelegramFile(
 }
 
 /**
- * Transcribes audio using Gemini Multimodal Audio (gemini-flash-latest).
+ * Transcribes audio using Gemini Multimodal Audio (gemini-3.5-transcribe with gemini-4-hydrogen fallback).
  * Gemini provides exceptional accuracy for Myanmar (Burmese) spoken language
  * as well as mixed Burmese + English phone model names and numbers.
  */
@@ -52,27 +57,36 @@ export async function transcribeVoiceWithGemini(
   mimeType: string = 'audio/ogg'
 ): Promise<string> {
   const genAI = getGenAI();
-  const response = await genAI.models.generateContent({
-    model: 'gemini-flash-latest',
-    contents: [
-      {
-        role: 'user',
-        parts: [
-          {
-            inlineData: {
-              mimeType: mimeType || 'audio/ogg',
-              data: audioBuffer.toString('base64'),
-            },
+  const contents = [
+    {
+      role: 'user',
+      parts: [
+        {
+          inlineData: {
+            mimeType: mimeType || 'audio/ogg',
+            data: audioBuffer.toString('base64'),
           },
-          {
-            text: 'You are an accurate speech-to-text transcriber for a retail mobile shop and POS system in Myanmar. Transcribe the spoken audio message verbatim. The user may speak Myanmar language (Burmese), English, or mixed (Burmese speech with English device model names like "iPhone 15", "Redmi 9a", "Z-Report", "Price", "Stock"). Return ONLY the exact transcribed text as plain text. Do not add quotes, brackets, commentary, or translation.',
-          },
-        ],
-      },
-    ],
-  });
+        },
+        {
+          text: 'You are an accurate speech-to-text transcriber for a retail mobile shop and POS system in Myanmar. Transcribe the spoken audio message verbatim. The user may speak Myanmar language (Burmese), English, or mixed (Burmese speech with English device model names like "iPhone 15", "Redmi 9a", "Z-Report", "Price", "Stock"). Return ONLY the exact transcribed text as plain text. Do not add quotes, brackets, commentary, or translation.',
+        },
+      ],
+    },
+  ];
 
-  return (response.text || '').trim();
+  try {
+    const response = await genAI.models.generateContent({
+      model: GEMINI_AUDIO_TRANSCRIBE,
+      contents,
+    });
+    return (response.text || '').trim();
+  } catch {
+    const fallbackResponse = await genAI.models.generateContent({
+      model: GEMINI_TEXT_DEFAULT,
+      contents,
+    });
+    return (fallbackResponse.text || '').trim();
+  }
 }
 
 /**
@@ -87,7 +101,7 @@ export async function transcribeVoiceWithWhisper(
   const file = new File([audioBuffer], filename, { type: 'audio/ogg' });
   const transcription = await openai.audio.transcriptions.create({
     file,
-    model: 'whisper-1',
+    model: OPENAI_AUDIO_MODEL,
   });
 
   return (transcription.text || '').trim();

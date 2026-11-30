@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import { collection, getDocs, doc, getDoc, setDoc, runTransaction, query, where, type QueryConstraint } from 'firebase/firestore';
+import { collection, getDocs, doc, getDoc, setDoc, writeBatch, runTransaction, query, where, type QueryConstraint } from 'firebase/firestore';
 import {
   signInWithEmailAndPassword,
 } from 'firebase/auth';
@@ -11,8 +11,10 @@ import type {
   ExpenseRecord,
   PurchaseRecord,
   ShopSettings,
+  OwnerSecretsVault,
   CashDrawerRecord,
 } from '../src/types';
+import { SENSITIVE_SECRET_KEYS, sanitizeOwnerSecretsVault } from '../src/utils/secretSanitizer';
 
 let lastFirestoreAuthError: string | null = null;
 
@@ -74,6 +76,45 @@ let cachedGlobalSettingsFetchedAt = 0;
 export function invalidateGlobalSettingsCache() {
   cachedGlobalSettings = undefined;
   cachedGlobalSettingsFetchedAt = 0;
+}
+
+// Lightweight TTL cache for Owner-only private_secrets/vault (never exposed to Cashier/Staff browsers)
+let cachedOwnerSecrets: OwnerSecretsVault | undefined = undefined;
+let cachedOwnerSecretsFetchedAt = 0;
+
+export function invalidateOwnerSecretsCache() {
+  cachedOwnerSecrets = undefined;
+  cachedOwnerSecretsFetchedAt = 0;
+}
+
+/**
+ * Fetches ONLY the Owner-only `private_secrets/vault` document with an in-memory TTL cache.
+ */
+export async function fetchOwnerSecretsVault(forceRefresh = false): Promise<OwnerSecretsVault | undefined> {
+  const now = Date.now();
+  if (
+    !forceRefresh &&
+    cachedOwnerSecretsFetchedAt > 0 &&
+    now - cachedOwnerSecretsFetchedAt < GLOBAL_SETTINGS_CACHE_TTL_MS
+  ) {
+    return cachedOwnerSecrets;
+  }
+
+  const authedUser = await ensureAuth();
+  if (authedUser) {
+    try {
+      const vaultSnap = await getDoc(doc(db, 'private_secrets', 'vault'));
+      cachedOwnerSecrets = vaultSnap.exists()
+        ? sanitizeOwnerSecretsVault(vaultSnap.data() as OwnerSecretsVault)
+        : undefined;
+      cachedOwnerSecretsFetchedAt = now;
+      return cachedOwnerSecrets;
+    } catch (err: any) {
+      console.warn('[FirestoreService] Failed to fetch private_secrets/vault:', err?.message || err);
+    }
+  }
+
+  return cachedOwnerSecrets;
 }
 
 /**
@@ -165,8 +206,46 @@ function buildDateRangeQuery(colName: string, options: FetchPosDataOptions) {
  * R12: If Firestore reads fail and no authenticated snapshot is available, marks dataUnavailable=true
  * so callers report "data unavailable" instead of silently answering "0 sales".
  */
+let hasCompletedServerSalesBackfill = false;
+
+async function ensureSalesArchivedBackfilled(): Promise<void> {
+  if (hasCompletedServerSalesBackfill) return;
+  try {
+    const settingsSnap = await getDoc(doc(db, 'settings', 'global'));
+    if (settingsSnap.exists() && settingsSnap.data()?.salesArchivedBackfilled === true) {
+      hasCompletedServerSalesBackfill = true;
+      return;
+    }
+    const snap = await getDocs(collection(db, 'sales'));
+    const toFlag: Array<{ ref: any; archived: boolean }> = [];
+    snap.forEach((d) => {
+      const data = d.data() as any;
+      if (data && data.archived === undefined) {
+        toFlag.push({ ref: d.ref, archived: data.status === 'voided' });
+      }
+    });
+    for (let i = 0; i < toFlag.length; i += 400) {
+      const batch = writeBatch(db);
+      toFlag.slice(i, i + 400).forEach((item) => {
+        batch.set(item.ref, { archived: item.archived }, { merge: true });
+      });
+      await batch.commit();
+    }
+    await setDoc(doc(db, 'settings', 'global'), {
+      salesArchivedBackfilled: true,
+      salesArchivedBackfilledAt: new Date().toISOString(),
+    }, { merge: true });
+    hasCompletedServerSalesBackfill = true;
+  } catch {
+    // Non-critical: Manager/Owner browser client will complete backfill if server lacks write role
+  }
+}
+
 export async function fetchPosDataContext(options: FetchPosDataOptions = {}): Promise<PosDataContext> {
   const authedUser = await ensureAuth();
+  if (authedUser && !hasCompletedServerSalesBackfill) {
+    void ensureSalesArchivedBackfilled();
+  }
 
   const includeProducts = options.includeProducts !== false;
   const includeSales = options.includeSales !== false;
@@ -352,6 +431,10 @@ export async function persistProductPriceUpdateToFirestore(
  */
 export async function updateSettingSecretInFirestore(key: string, value: any): Promise<boolean> {
   try {
+    if ((SENSITIVE_SECRET_KEYS as readonly string[]).includes(key)) {
+      console.error(`[FirestoreService] Refusing to write sensitive key "${key}" to settings/global; use private_secrets/vault instead.`);
+      return false;
+    }
     const user = await ensureAuth();
     if (!user) {
       console.error('[FirestoreService] Cannot update setting secret: service account is not authenticated (R12).');

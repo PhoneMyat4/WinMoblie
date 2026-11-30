@@ -3,6 +3,7 @@ import type { GoogleGenAI } from '@google/genai';
 import type { Product, ShopSettings, FacebookAdPostRecord } from '../src/types/index';
 import { detectProductKind, isPhoneProduct, buildProductVisualPrompt } from '../src/data/categoryTaxonomy';
 import { generateTextWithAiFallback } from './aiFallbackWrapper';
+import { fetchOwnerSecretsVault } from './posFirestoreService';
 
 export interface PostAdOptions {
   product_id?: string;
@@ -683,14 +684,15 @@ export async function executePostProductAdToFacebook(
     imageMode: preferredImageMode,
   });
 
-  // 4. Determine Facebook Page credentials
+  // 4. Determine Facebook Page credentials (.env first, then Owner-only /private_secrets/vault)
   const envPageId = process.env.FB_PAGE_ID;
   const envToken = process.env.FB_PAGE_ACCESS_TOKEN;
+  const ownerVault = !envToken || !envPageId ? await fetchOwnerSecretsVault() : undefined;
   const settingsPageId = settings?.socialMediaConfig?.pageId;
   const settingsToken = settings?.socialMediaConfig?.pageAccessToken;
 
-  const pageId = envPageId || settingsPageId || '';
-  const pageAccessToken = envToken || settingsToken || '';
+  const pageId = envPageId || ownerVault?.fbPageId || settingsPageId || '';
+  const pageAccessToken = envToken || ownerVault?.fbPageAccessToken || settingsToken || '';
   let pageName = settings?.socialMediaConfig?.pageName || settings?.shopName || 'Facebook Store Page';
 
   const specsSummary = `${targetProduct.ram ? `${targetProduct.ram}/` : ''}${targetProduct.rom || targetProduct.storage || ''} ${targetProduct.color || ''}`.trim();

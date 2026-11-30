@@ -79,6 +79,7 @@ export const DataArchiveCleanup: React.FC<DataArchiveCleanupProps> = ({
   const [scanMessage, setScanMessage] = useState<string | null>(null);
   const [archivedResult, setArchivedResult] = useState<{
     count: number;
+    purgedCount: number;
     storagePath: string;
     downloadUrl: string;
     fileSize: number;
@@ -225,9 +226,10 @@ export const DataArchiveCleanup: React.FC<DataArchiveCleanupProps> = ({
         throw new Error(data.error || 'Failed to archive data and clean up Firestore database.');
       }
 
-      // Success
+      const purgedTotal = Array.isArray(data.deletedIds) ? data.deletedIds.length : (data.count || 0);
       setArchivedResult({
         count: data.archivedCount || data.count || 0,
+        purgedCount: purgedTotal,
         storagePath: data.storagePath || '',
         downloadUrl: data.downloadUrl || '',
         fileSize: data.fileSize || 0,
@@ -241,14 +243,15 @@ export const DataArchiveCleanup: React.FC<DataArchiveCleanupProps> = ({
           actionType: 'DATA_ARCHIVED',
           category: 'system',
           severity: 'warning',
-          summary: `Archived ${data.archivedCount || data.count} sales records to Cloud Storage (${data.storagePath}) and cleaned up Firestore space.`,
+          summary: `Archived ${data.archivedCount || data.count} sales records${data.storagePath ? ` to Cloud Storage (${data.storagePath})` : ''} and purged ${purgedTotal} Firestore documents.`,
           details: {
             targetType: 'sales_archive',
-            targetId: data.storagePath,
-            notes: `Archived ${data.archivedCount || data.count} sales records (${startDate || 'Beginning'} to ${endDate}) to Cloud Storage: ${data.storagePath}`,
+            targetId: data.storagePath || 'legacy-cleanup',
+            notes: `Archived ${data.archivedCount || data.count} sales records (${startDate || 'Beginning'} to ${endDate}), purged ${purgedTotal} Firestore docs`,
             metadata: {
               dateRange: `${startDate || 'Beginning'} to ${endDate}`,
               count: data.archivedCount || data.count,
+              purgedCount: purgedTotal,
               storagePath: data.storagePath,
               downloadUrl: data.downloadUrl,
             },
@@ -621,62 +624,73 @@ export const DataArchiveCleanup: React.FC<DataArchiveCleanupProps> = ({
             </div>
 
             <p className="text-xs text-emerald-800 leading-relaxed">
-              Successfully exported <strong className="font-bold">{archivedResult.count} sales records</strong> into an 
-              RFC-compliant CSV spreadsheet, uploaded it to Firebase Cloud Storage, and purged the matching records 
-              from Firestore to reclaim database storage.
+              {archivedResult.count > 0 ? (
+                <>
+                  Successfully exported <strong className="font-bold">{archivedResult.count} sales records</strong> into an
+                  RFC-compliant CSV spreadsheet, uploaded it to Firebase Cloud Storage, and permanently deleted{' '}
+                  <strong className="font-bold">{archivedResult.purgedCount}</strong> matching documents from Firestore to reclaim database storage.
+                </>
+              ) : (
+                <>
+                  Successfully purged <strong className="font-bold">{archivedResult.purgedCount} previously archived duplicate documents</strong>{' '}
+                  from Firestore to reclaim database storage.
+                </>
+              )}
             </p>
 
             {/* Metrics & Details */}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
               <div className="p-2.5 rounded-lg bg-white border border-emerald-200">
                 <span className="text-slate-500 block text-[10px] uppercase font-bold">Purged From Firestore</span>
-                <span className="text-sm font-extrabold text-emerald-700">{archivedResult.count} Documents</span>
+                <span className="text-sm font-extrabold text-emerald-700">{archivedResult.purgedCount} Documents</span>
               </div>
               <div className="p-2.5 rounded-lg bg-white border border-emerald-200">
                 <span className="text-slate-500 block text-[10px] uppercase font-bold">Cloud Storage File</span>
-                <span className="font-mono text-[11px] font-bold text-slate-800 truncate block" title={archivedResult.storagePath}>
-                  {archivedResult.storagePath}
+                <span className="font-mono text-[11px] font-bold text-slate-800 truncate block" title={archivedResult.storagePath || 'Existing archive'}>
+                  {archivedResult.storagePath || 'Existing Cloud Storage Archive'}
                 </span>
               </div>
               <div className="p-2.5 rounded-lg bg-white border border-emerald-200">
                 <span className="text-slate-500 block text-[10px] uppercase font-bold">Spreadsheet Size</span>
                 <span className="text-sm font-extrabold text-slate-800">
-                  {(archivedResult.fileSize / 1024).toFixed(1)} KB
+                  {archivedResult.fileSize > 0 ? `${(archivedResult.fileSize / 1024).toFixed(1)} KB` : '—'}
                 </span>
               </div>
             </div>
 
             {/* Action Bar: Direct Download & Copy URL */}
-            <div className="flex flex-wrap items-center gap-2 pt-1">
-              <a
-                href={archivedResult.downloadUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                download
-                className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shadow-sm transition-all cursor-pointer"
-              >
-                <Download className="w-4 h-4" />
-                <span>Download Archived CSV</span>
-              </a>
+            {archivedResult.downloadUrl && (
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <a
+                  href={archivedResult.downloadUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  download
+                  className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shadow-sm transition-all cursor-pointer"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>Download Archived CSV</span>
+                </a>
 
-              <button
-                type="button"
-                onClick={() => handleCopyUrl(archivedResult.downloadUrl)}
-                className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white hover:bg-emerald-100/60 text-emerald-800 border border-emerald-300 text-xs font-bold transition-all cursor-pointer"
-              >
-                {copiedUrl === archivedResult.downloadUrl ? (
-                  <>
-                    <Check className="w-3.5 h-3.5 text-emerald-600" />
-                    <span>Copied URL!</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy className="w-3.5 h-3.5 text-emerald-600" />
-                    <span>Copy Storage URL</span>
-                  </>
-                )}
-              </button>
-            </div>
+                <button
+                  type="button"
+                  onClick={() => handleCopyUrl(archivedResult.downloadUrl)}
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white hover:bg-emerald-100/60 text-emerald-800 border border-emerald-300 text-xs font-bold transition-all cursor-pointer"
+                >
+                  {copiedUrl === archivedResult.downloadUrl ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-600" />
+                      <span>Copied URL!</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5 text-emerald-600" />
+                      <span>Copy Storage URL</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>

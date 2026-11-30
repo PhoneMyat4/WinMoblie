@@ -22,6 +22,7 @@ import {
   AuditLogEntry
 } from '../types';
 import { toMmtDateString } from '../utils/formatters';
+import { DEFAULT_COPILOT_MODEL, DEFAULT_TELEGRAM_MODEL } from '../config/aiModels';
 
 export const initialExpenseCategories: ExpenseCategoryItem[] = [
   { id: 'damaged_stock', name: 'Damaged Stock / Write-Off Loss', icon: 'Trash2', badgeColor: 'rose', description: 'Financial losses from scrapped or written-off damaged inventory', isDefault: true, isPermanent: true },
@@ -116,17 +117,9 @@ export const initialSettings: ShopSettings = {
   },
   expenseCategories: initialExpenseCategories,
   secrets: {
-    openAiApiKey: '',
-    geminiApiKey: '',
     fbPageId: '100196205116864',
-    fbPageAccessToken: '',
-    telegramBotToken: '',
-    telegramChatId: '',
-    telegramBotModel: 'gpt-5.6-luna',
-    chatAssistantModel: 'gpt-5.6-luna',
-    customWebhookUrl: '',
-    customWebhookSecret: '',
-    customSecrets: [],
+    telegramBotModel: DEFAULT_TELEGRAM_MODEL,
+    chatAssistantModel: DEFAULT_COPILOT_MODEL,
   },
 };
 

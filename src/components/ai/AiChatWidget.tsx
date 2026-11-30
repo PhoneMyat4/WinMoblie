@@ -54,25 +54,17 @@ import {
 } from '../../utils/annualProfitPdfExport';
 import { exportReportToPdf } from '../../utils/pdfExportUtils';
 import { exportGptCostComparisonPdf } from '../../utils/gptCostPdfExport';
+import {
+  COPILOT_AI_MODELS,
+  DEFAULT_COPILOT_MODEL,
+  GEMINI_TEXT_DEFAULT,
+  normalizeAiChatModel,
+  type AiModelOption,
+} from '../../config/aiModels';
 
-export interface CopilotModelOption {
-  id: string;
-  name: string;
-  badge: string;
-  description: string;
-}
+export type CopilotModelOption = AiModelOption;
 
-export const COPILOT_MODELS: CopilotModelOption[] = [
-  { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash (Google Search)', badge: 'Live Google Search', description: 'Real-time Google search grounding for up-to-date specs, Myanmar market prices & live mobile trends' },
-  { id: 'gpt-5.6-luna', name: 'GPT-5.6 Luna', badge: 'GPT-5.6 Flagship', description: 'Fastest & most cost-efficient GPT-5.6 for store operations' },
-  { id: 'gpt-5.6-terra', name: 'GPT-5.6 Terra', badge: 'GPT-5.6', description: 'Balanced speed & depth for POS inventory & sales execution' },
-  { id: 'gpt-5.6-sol', name: 'GPT-5.6 Sol', badge: 'Frontier', description: 'Frontier intelligence flagship with comprehensive deep reasoning' },
-  { id: 'gpt-5.6', name: 'GPT-5.6 Frontier', badge: 'Frontier', description: 'OpenAI GPT-5.6 frontier intelligence scaling' },
-  { id: 'gpt-5', name: 'GPT-5 Flagship', badge: 'GPT-5', description: 'OpenAI GPT-5 foundational intelligence model' },
-  { id: 'o3-mini', name: 'o3-mini', badge: 'Deep Reasoning', description: 'Intricate POS calculation & inventory auditing' },
-  { id: 'gpt-4o-mini', name: 'GPT-4o mini', badge: 'Fast & Light', description: 'High-speed legacy model, responsive & economical' },
-  { id: 'gpt-4o', name: 'GPT-4o', badge: 'Omni Flagship', description: 'Multimodal vision, complex reasoning & intelligence' },
-];
+export const COPILOT_MODELS: CopilotModelOption[] = COPILOT_AI_MODELS;
 
 interface AiChatWidgetProps {
   products: Product[];
@@ -225,18 +217,19 @@ export const AiChatWidget: React.FC<AiChatWidgetProps> = ({
     try {
       const cached = localStorage.getItem('mobileshop_copilot_model');
       if (cached && typeof cached === 'string') {
-        if (cached === 'gemini-3.5-flash') return 'gemini-3.8-flash';
-        return cached;
+        const normalizedCached = normalizeAiChatModel(cached, DEFAULT_COPILOT_MODEL);
+        if (normalizedCached !== cached) {
+          localStorage.setItem('mobileshop_copilot_model', normalizedCached);
+        }
+        return normalizedCached;
       }
     } catch {}
-    const defaultModel = settings?.secrets?.chatAssistantModel;
-    if (defaultModel === 'gemini-3.5-flash') return 'gemini-3.8-flash';
-    return defaultModel || 'gpt-5.6-luna';
+    return normalizeAiChatModel(settings?.secrets?.chatAssistantModel, DEFAULT_COPILOT_MODEL);
   });
   const [showModelMenu, setShowModelMenu] = useState(false);
   const [customModelInput, setCustomModelInput] = useState('');
 
-  // Google Search Grounding Toggle State (gemini-3.8-flash with googleSearch tool)
+  // Google Search Grounding Toggle State (Gemini live googleSearch tool)
   const [useGoogleSearch, setUseGoogleSearch] = useState<boolean>(() => {
     try {
       const cached = localStorage.getItem('mobileshop_copilot_google_search');
@@ -262,7 +255,7 @@ export const AiChatWidget: React.FC<AiChatWidgetProps> = ({
       try {
         const cached = localStorage.getItem('mobileshop_copilot_model');
         if (!cached) {
-          setSelectedModel(settings.secrets.chatAssistantModel);
+          setSelectedModel(normalizeAiChatModel(settings.secrets.chatAssistantModel, DEFAULT_COPILOT_MODEL));
         }
       } catch {}
     }
@@ -822,7 +815,7 @@ export const AiChatWidget: React.FC<AiChatWidgetProps> = ({
                     <div className="pt-1.5 mt-1 border-t border-slate-800 px-1">
                       <div className="text-[10px] text-slate-400 font-semibold mb-1 flex items-center justify-between">
                         <span>Custom Model ID:</span>
-                        <span className="text-[9px] text-indigo-400 font-mono">e.g. gpt-5.6-luna</span>
+                        <span className="text-[9px] text-indigo-400 font-mono">e.g. {DEFAULT_COPILOT_MODEL}</span>
                       </div>
                       <div className="flex gap-1.5">
                         <input
@@ -833,7 +826,7 @@ export const AiChatWidget: React.FC<AiChatWidgetProps> = ({
                           className="flex-1 px-2 py-1 bg-slate-800 border border-slate-700 rounded text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500 font-mono"
                           onKeyDown={(e) => {
                             if (e.key === 'Enter' && customModelInput.trim()) {
-                              const clean = customModelInput.trim();
+                              const clean = normalizeAiChatModel(customModelInput.trim(), DEFAULT_COPILOT_MODEL);
                               setSelectedModel(clean);
                               setShowModelMenu(false);
                               try {
@@ -846,7 +839,7 @@ export const AiChatWidget: React.FC<AiChatWidgetProps> = ({
                           type="button"
                           onClick={() => {
                             if (customModelInput.trim()) {
-                              const clean = customModelInput.trim();
+                              const clean = normalizeAiChatModel(customModelInput.trim(), DEFAULT_COPILOT_MODEL);
                               setSelectedModel(clean);
                               setShowModelMenu(false);
                               try {
@@ -906,7 +899,7 @@ export const AiChatWidget: React.FC<AiChatWidgetProps> = ({
                 ? 'bg-gradient-to-r from-blue-600 to-indigo-600 text-white shadow-xs ring-1 ring-white/30'
                 : 'bg-indigo-950/60 text-indigo-300 hover:text-white border border-indigo-700/60'
             }`}
-            title="Toggle Live Google Search Grounding (gemini-3.8-flash with googleSearch tool)"
+            title={`Toggle Live Google Search Grounding (${GEMINI_TEXT_DEFAULT} with googleSearch tool)`}
           >
             <Globe className="w-3.5 h-3.5 text-sky-300 shrink-0" />
             <span className="hidden sm:inline">Google Search</span>
@@ -1318,8 +1311,8 @@ export const AiChatWidget: React.FC<AiChatWidgetProps> = ({
                       </div>
                     )}
 
-                    {/* Quick PDF Action for GPT Cost & Model Comparison */}
-                    {(msg.content.includes('gpt-5') || msg.content.includes('GPT-5') || msg.content.includes('Tokens') || msg.content.includes('token') || msg.content.includes('Luna')) && (
+                    {/* Quick PDF Action for AI Model Cost & Comparison */}
+                    {(msg.content.includes('gpt-4o') || msg.content.includes('o3-mini') || msg.content.includes('gemini-4') || msg.content.includes('Tokens') || msg.content.includes('token') || msg.content.includes('Cost Audit')) && (
                       <div className="mt-2.5 pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
                         <span className="text-[10px] text-slate-400">Official Cost Estimate &amp; Audit</span>
                         <button
@@ -1340,7 +1333,7 @@ export const AiChatWidget: React.FC<AiChatWidgetProps> = ({
                         <div className="flex items-center justify-between gap-1.5">
                           <div className="flex items-center gap-1.5 font-bold text-blue-900 text-[11px]">
                             <Globe className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                            <span>Grounded with Google Search (gemini-3.8-flash)</span>
+                            <span>Grounded with Google Search ({GEMINI_TEXT_DEFAULT})</span>
                           </div>
                           <span className="text-[10px] font-bold text-blue-700 bg-blue-100/80 px-2 py-0.5 rounded-full border border-blue-200">
                             Live Google Verified

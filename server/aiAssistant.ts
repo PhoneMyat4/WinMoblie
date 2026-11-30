@@ -2,6 +2,13 @@ import OpenAI from 'openai';
 import type { ChatCompletionTool } from 'openai/resources/chat/completions';
 import type { Product, Sale, ExpenseRecord, CashDrawerRecord, StockAdjustment, PurchaseRecord, ShopSettings } from '../src/types/index';
 import { isPhoneProduct } from '../src/data/categoryTaxonomy';
+import {
+  OPENAI_CHAT_DEFAULT,
+  OPENAI_CHAT_FLAGSHIP,
+  OPENAI_REASONING_MODEL,
+  GEMINI_TEXT_DEFAULT,
+  GEMINI_TEXT_LITE,
+} from '../src/config/aiModels';
 
 export interface PosDataContext {
   products: Product[];
@@ -2185,20 +2192,26 @@ export function executeGeneratePdfReport(args: any, context: PosDataContext) {
     };
   }
 
-  // 5. GPT-5 vs GPT-4 Cost & Performance Comparison Report
+  // 5. AI Model Cost & Performance Comparison Report
   if (report_type === 'gpt_cost_comparison' || report_type === 'ai_model_pricing') {
     const todayStr = new Date().toISOString().slice(0, 10);
-    const reportName = 'GPT-5 vs GPT-4 Cost & Performance Comparison';
+    const reportName = 'AI Model Cost & Performance Comparison';
     return {
       success: true,
       reportType: 'gpt_cost_comparison',
       reportName,
-      filename: `GPT5_vs_GPT4_Cost_Estimate_${todayStr}.pdf`,
+      filename: `AI_Model_Cost_Estimate_${todayStr}.pdf`,
       data: {
         timestamp: new Date().toISOString(),
-        modelsCompared: ['gpt-5.6-luna', 'gpt-4o-mini', 'gpt-5.6-terra', 'o3-mini', 'gpt-5.6-sol', 'gpt-4o', 'gpt-5'],
-        recommendedModel: 'gpt-5.6-luna',
-        monthlyEstimate: '$0.22 - $0.35 / month',
+        modelsCompared: [
+          OPENAI_CHAT_DEFAULT,
+          GEMINI_TEXT_DEFAULT,
+          GEMINI_TEXT_LITE,
+          OPENAI_REASONING_MODEL,
+          OPENAI_CHAT_FLAGSHIP,
+        ],
+        recommendedModel: OPENAI_CHAT_DEFAULT,
+        monthlyEstimate: '$0.25 - $0.40 / month',
       },
       message: `Generated ${reportName} PDF report. Browser download initiated.`,
     };
@@ -2211,7 +2224,7 @@ export function executeGeneratePdfReport(args: any, context: PosDataContext) {
 }
 
 /**
- * Executes Live Google Search Grounding using Gemini 3.5 Flash with googleSearch tool.
+ * Executes Live Google Search Grounding using Gemini with googleSearch tool.
  * Retrieves real-time smartphone retail street prices in Myanmar (Kyats), specs, and source URLs.
  */
 export async function executeCheckMarketPriceGoogleSearch(
@@ -2241,7 +2254,7 @@ Focus details:
 - Provide concise, accurate, structured information in polite Burmese (မြန်မာဘာသာ) with model names and specs in English.`;
 
     const response = await genAI.models.generateContent({
-      model: 'gemini-3.8-flash',
+      model: GEMINI_TEXT_DEFAULT,
       contents: searchPrompt,
       config: {
         systemInstruction: `You are an expert smartphone market researcher with real-time Google Search grounding. Search Google to provide verified, up-to-date retail market prices in Myanmar (MMK Kyats) and accurate technical specifications. Always cite key findings accurately. Respond concisely in Burmese.`,
@@ -2300,12 +2313,11 @@ export const aiAssistantDeclarations = openAiAssistantTools;
 export const AI_SYSTEM_INSTRUCTION = SYSTEM_INSTRUCTION;
 
 /**
- * Detects if a model ID represents an OpenAI reasoning model (e.g. gpt-5.6-luna, gpt-5.6-terra, gpt-5.6, o1, o3-mini, etc.).
+ * Detects if a model ID represents an OpenAI reasoning model (e.g. o1, o3-mini, o4-mini, etc.).
  */
 export function isReasoningModel(modelName?: string): boolean {
   const m = (modelName || '').toLowerCase().trim();
   return (
-    m.includes('gpt-5') ||
     m.startsWith('o1') ||
     m.startsWith('o3') ||
     m.startsWith('o4')
@@ -2314,7 +2326,7 @@ export function isReasoningModel(modelName?: string): boolean {
 
 /**
  * Executes an OpenAI chat completion with tools safely across all models.
- * For reasoning models (gpt-5.6-luna, gpt-5.6-terra, gpt-5.6-sol, gpt-5.6, o3-mini, etc.) in /v1/chat/completions,
+ * For reasoning models (o1, o3-mini, o4-mini, etc.) in /v1/chat/completions,
  * OpenAI requires `reasoning_effort: 'none'` when function tools are declared.
  * Conversely, standard non-reasoning models (gpt-4o, gpt-4o-mini) reject `reasoning_effort` with a 400 error.
  * This helper dynamically sets `reasoning_effort: 'none'` when needed and provides automated recovery.

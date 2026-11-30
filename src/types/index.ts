@@ -623,6 +623,9 @@ export interface Sale {
   depositDeducted?: number;
   syncState?: 'pending' | 'synced' | 'conflict';
   syncError?: string;
+  archived?: boolean;
+  archivedAt?: string;
+  archiveStoragePath?: string;
 }
 
 export type PreOrderStatus = 'Pending' | 'Stock Arrived' | 'Completed' | 'Cancelled';
@@ -1173,6 +1176,20 @@ export interface ShopSecretsConfig {
   customSecrets?: CustomSecretItem[];
 }
 
+export interface OwnerSecretsVault {
+  fbPageId?: string;
+  fbPageAccessToken?: string;
+  telegramBotToken?: string;
+  telegramChatId?: string;
+  telegramSecretToken?: string;
+  customWebhookUrl?: string;
+  customWebhookSecret?: string;
+  customSecrets?: CustomSecretItem[];
+  updatedAt?: string;
+  updatedBy?: string;
+  migratedFromGlobalSettingsAt?: string;
+}
+
 export interface ShopSettings {
   shopName: string;
   tagline: string;
@@ -1211,6 +1228,8 @@ export interface ShopSettings {
   socialMediaConfig?: FacebookPageConfig;
   secrets?: ShopSecretsConfig;
   isFreshDatabase?: boolean; // When true, database is fresh clean across all synced devices, forbidding demo data fallbacks
+  salesArchivedBackfilled?: boolean;
+  salesArchivedBackfilledAt?: string;
 }
 
 export type AppTab = 

@@ -14,6 +14,7 @@ import {
   onSnapshot, 
   query, 
   where,
+  orderBy,
   limit, 
   Unsubscribe 
 } from 'firebase/firestore';
@@ -34,6 +35,12 @@ import {
   isMockCashDrawer,
   isMockAuditLog
 } from '../utils/storage';
+import {
+  extractLegacySecretsFromSettings,
+  hasLegacySecretsInSettings,
+  sanitizeOwnerSecretsVault,
+  stripSensitiveSecretsFromSettings,
+} from '../utils/secretSanitizer';
 import { 
   Product, 
   Sale, 
@@ -44,6 +51,7 @@ import {
   ExpenseRecord, 
   ExpenseCategoryItem,
   ShopSettings, 
+  OwnerSecretsVault,
   StaffUser, 
   Supplier,
   CreditSaleRecord,
@@ -113,6 +121,10 @@ export class FirestoreSyncService {
   private staffUsersSyncTimeout: any = null;
   private adjustmentsSyncTimeout: any = null;
   private isFlushingLogs: boolean = false;
+  private salesUnsub: Unsubscribe | null = null;
+  private salesListenerMode: 'archived_false' | 'date_window' | null = null;
+  private activeRealtimeSessionKey: string | null = null;
+  private isBackfillingSalesArchived: boolean = false;
   private hasHydrated: boolean = false;
   private hydrationListeners: Set<(isHydrated: boolean) => void> = new Set();
   private initialCollectionsPending = new Set(['settings', 'staffUsers', 'products']);
@@ -460,38 +472,41 @@ export class FirestoreSyncService {
    * or faviconUrl to overwrite a valid existing local branding logo.
    */
   private mergeSettingsSafely(current: ShopSettings, remoteSettings: ShopSettings): ShopSettings {
-    const hasValidRemoteLogo = Boolean(remoteSettings.logoUrl && remoteSettings.logoUrl.trim() !== '');
-    const hasValidRemoteFavicon = Boolean(remoteSettings.faviconUrl && remoteSettings.faviconUrl.trim() !== '');
-    const hasValidRemoteInvoiceLogo = Boolean(remoteSettings.invoiceLogoUrl && remoteSettings.invoiceLogoUrl.trim() !== '');
+    const safeCurrent = stripSensitiveSecretsFromSettings(current);
+    const safeRemote = stripSensitiveSecretsFromSettings(remoteSettings);
 
-    const resolvedLogoUrl = hasValidRemoteLogo ? remoteSettings.logoUrl : (current.logoUrl || '');
-    const resolvedFaviconUrl = hasValidRemoteFavicon ? remoteSettings.faviconUrl : (current.faviconUrl || '');
-    const resolvedInvoiceLogoUrl = hasValidRemoteInvoiceLogo ? remoteSettings.invoiceLogoUrl : (current.invoiceLogoUrl || '');
+    const hasValidRemoteLogo = Boolean(safeRemote.logoUrl && safeRemote.logoUrl.trim() !== '');
+    const hasValidRemoteFavicon = Boolean(safeRemote.faviconUrl && safeRemote.faviconUrl.trim() !== '');
+    const hasValidRemoteInvoiceLogo = Boolean(safeRemote.invoiceLogoUrl && safeRemote.invoiceLogoUrl.trim() !== '');
 
-    const invoiceCustomization = current.invoiceCustomization ? {
-      ...current.invoiceCustomization,
-      ...(remoteSettings.invoiceCustomization || {}),
-      shopLogoUrl: remoteSettings.invoiceCustomization?.shopLogoUrl || resolvedInvoiceLogoUrl || current.invoiceCustomization?.shopLogoUrl || '',
-      showShopLogo: remoteSettings.invoiceCustomization?.showShopLogo ?? current.invoiceCustomization?.showShopLogo ?? true,
-    } : remoteSettings.invoiceCustomization;
+    const resolvedLogoUrl = hasValidRemoteLogo ? safeRemote.logoUrl : (safeCurrent.logoUrl || '');
+    const resolvedFaviconUrl = hasValidRemoteFavicon ? safeRemote.faviconUrl : (safeCurrent.faviconUrl || '');
+    const resolvedInvoiceLogoUrl = hasValidRemoteInvoiceLogo ? safeRemote.invoiceLogoUrl : (safeCurrent.invoiceLogoUrl || '');
 
-    return {
-      ...current,
-      ...remoteSettings,
+    const invoiceCustomization = safeCurrent.invoiceCustomization ? {
+      ...safeCurrent.invoiceCustomization,
+      ...(safeRemote.invoiceCustomization || {}),
+      shopLogoUrl: safeRemote.invoiceCustomization?.shopLogoUrl || resolvedInvoiceLogoUrl || safeCurrent.invoiceCustomization?.shopLogoUrl || '',
+      showShopLogo: safeRemote.invoiceCustomization?.showShopLogo ?? safeCurrent.invoiceCustomization?.showShopLogo ?? true,
+    } : safeRemote.invoiceCustomization;
+
+    return stripSensitiveSecretsFromSettings({
+      ...safeCurrent,
+      ...safeRemote,
       // Preserve local terminal session identity so remote changes do not clobber this terminal's active user
-      currentStaffId: current.currentStaffId,
-      currentStaffName: current.currentStaffName,
-      currentStaffRole: current.currentStaffRole,
+      currentStaffId: safeCurrent.currentStaffId,
+      currentStaffName: safeCurrent.currentStaffName,
+      currentStaffRole: safeCurrent.currentStaffRole,
       logoUrl: resolvedLogoUrl,
       faviconUrl: resolvedFaviconUrl,
       invoiceLogoUrl: resolvedInvoiceLogoUrl,
       invoiceCustomization: invoiceCustomization as any,
-      shopLogoSize: remoteSettings.shopLogoSize || current.shopLogoSize || 40,
-      invoiceLogoSize: remoteSettings.invoiceLogoSize || current.invoiceLogoSize || 44,
-      logoTransparentBg: remoteSettings.logoTransparentBg !== undefined 
-        ? remoteSettings.logoTransparentBg 
-        : (current.logoTransparentBg ?? true),
-    };
+      shopLogoSize: safeRemote.shopLogoSize || safeCurrent.shopLogoSize || 40,
+      invoiceLogoSize: safeRemote.invoiceLogoSize || safeCurrent.invoiceLogoSize || 44,
+      logoTransparentBg: safeRemote.logoTransparentBg !== undefined 
+        ? safeRemote.logoTransparentBg 
+        : (safeCurrent.logoTransparentBg ?? true),
+    });
   }
 
   /**
@@ -575,22 +590,36 @@ export class FirestoreSyncService {
   }
 
   /**
-   * Starts real-time snapshots for ALL active collections in Firestore
+   * Starts real-time snapshots for active collections in Firestore.
+   * Deduplicates repeated startup calls (e.g. from App mount + Auth observer + Login)
+   * and always tears down pre-auth listeners first so staffUsers & settings/global are never subscribed twice.
    */
-  public startRealtimeSync() {
-    this.stopRealtimeSync();
+  public startRealtimeSync(force = false) {
+    this.stopPreAuthSync();
 
     if (this.isSyncPaused) {
+      this.stopRealtimeSync();
       console.log('[FirestoreSync] Realtime sync is currently paused. Skipping startRealtimeSync.');
       return;
     }
 
     if (!FirebaseAuthService.hasFirebaseSession()) {
+      this.stopRealtimeSync();
       this.markCollectionHydrated('settings');
       this.markCollectionHydrated('products');
       this.markCollectionHydrated('staffUsers');
       return;
     }
+
+    const fbUser = FirebaseAuthService.getFirebaseUser();
+    const isMgrOrOwner = this.isCurrentUserManagerOrOwner();
+    const nextSessionKey = `${fbUser?.uid || 'session'}:${isMgrOrOwner ? 'mgr' : 'staff'}`;
+    if (!force && this.activeRealtimeSessionKey === nextSessionKey && this.unsubscribers.length > 0) {
+      return;
+    }
+
+    this.stopRealtimeSync();
+    this.activeRealtimeSessionKey = nextSessionKey;
 
     try {
       // Offline fallback timer: ensure UI unblocks after 2.5s even if network is offline
@@ -626,12 +655,32 @@ export class FirestoreSyncService {
                 this.syncSettings(merged);
               }
 
+              if (hasLegacySecretsInSettings(remoteSettings) && this.isCurrentUserOwner()) {
+                this.migrateLegacySecretsToOwnerVault(remoteSettings).catch(() => {});
+              }
+
+              if (remoteSettings.salesArchivedBackfilled === true) {
+                this.attachSalesListener('archived_false');
+              } else {
+                const currentFbUser = FirebaseAuthService.getFirebaseUser();
+                const isBootstrapOwner =
+                  (currentFbUser?.email || '').toLowerCase() === 'phonemyatpaing950@gmail.com' &&
+                  currentFbUser?.emailVerified === true;
+                const activeRole = StorageService.getSettings().currentStaffRole;
+                if (isBootstrapOwner || activeRole === 'Owner' || activeRole === 'Manager') {
+                  this.backfillLegacySalesArchivedFlag().catch(() => {});
+                }
+              }
+
               this.updateStatus({ lastSyncedAt: new Date(), error: null });
             } finally {
               this.isProcessingRemoteSnapshot = false;
               this.markCollectionHydrated('settings');
             }
           } else {
+            if ((snap.data() as any)?.salesArchivedBackfilled === true) {
+              this.attachSalesListener('archived_false');
+            }
             this.markCollectionHydrated('settings');
           }
         } else {
@@ -702,87 +751,13 @@ export class FirestoreSyncService {
       });
       this.unsubscribers.push(unsubProducts);
 
-      // 3. Sales Listener - strictly replaces local state and handles 'removed' changes
-      const unsubSales = onSnapshot(collection(db, 'sales'), (snap) => {
-        this.isProcessingRemoteSnapshot = true;
-        try {
-          const removedIds = new Set<string>();
-          snap.docChanges().forEach(change => {
-            if (change.type === 'removed') {
-              removedIds.add(change.doc.id);
-              const data = change.doc.data() as Sale | undefined;
-              if (data?.id) removedIds.add(data.id);
-            }
-          });
-
-          if (snap.empty) {
-            const currentLocal = StorageService.getSales();
-            if (currentLocal.length > 0 && !StorageService.isFreshDatabase()) {
-              this.syncSales(currentLocal).catch(() => {});
-            } else {
-              StorageService.saveSales([], false);
-            }
-            this.updateStatus({ lastSyncedAt: new Date(), error: null });
-            return;
-          }
-
-          const remoteSales: Sale[] = [];
-          const mockIdsToDelete: string[] = [];
-          const MOCK_IDS = new Set(['sale-1', 'sale-2', 'sale-3', 'sale-4', 'sale-5', 'sale-6']);
-
-          snap.forEach(d => {
-            const data = d.data() as Sale;
-            if (data && !removedIds.has(d.id) && !removedIds.has(data.id)) {
-              const saleId = data.id || d.id;
-              const isMock = MOCK_IDS.has(saleId) ||
-                MOCK_IDS.has(d.id) ||
-                (data.soldBy && data.soldBy.includes('Ko Min Thu') && (saleId.startsWith('sale-') || d.id.startsWith('sale-')));
-              
-              if (isMock) {
-                mockIdsToDelete.push(d.id);
-                if (data.id && data.id !== d.id) mockIdsToDelete.push(data.id);
-              } else if (!(data as any).archived && (data as any).status !== 'voided') {
-                remoteSales.push({ ...data, id: saleId });
-              }
-            }
-          });
-
-          // Note: Sales are immutable in Firestore (R4: allow delete: if false); mock sales are filtered out in-memory above without issuing forbidden deleteDoc calls.
-
-          // Preserve any offline-created local sales with syncState === 'pending' or 'conflict' and replay pending sales atomically (R4)
-          const remoteIdSet = new Set(remoteSales.map(s => s.id));
-          const localPendingSales = StorageService.getSales().filter(
-            ls => ls && ls.id && (ls.syncState === 'pending' || ls.syncState === 'conflict') && !remoteIdSet.has(ls.id) && !removedIds.has(ls.id)
-          );
-          if (localPendingSales.length > 0) {
-            for (const pendingSale of localPendingSales) {
-              remoteSales.push(pendingSale);
-            }
-            if (
-              localPendingSales.some(s => s.syncState === 'pending') &&
-              typeof navigator !== 'undefined' &&
-              navigator.onLine &&
-              FirebaseAuthService.isAuthenticated()
-            ) {
-              this.replayPendingSales().catch(() => {});
-            }
-          }
-
-          remoteSales.sort((a, b) => {
-            const timeA = new Date(a.date || (a as any).createdAt || 0).getTime();
-            const timeB = new Date(b.date || (b as any).createdAt || 0).getTime();
-            return timeB - timeA;
-          });
-
-          StorageService.saveSales(remoteSales, false);
-          this.updateStatus({ lastSyncedAt: new Date(), error: null });
-        } catch (err: any) {
-          console.warn('[FirestoreSync] Sales listener error:', err?.message || err);
-        } finally {
-          this.isProcessingRemoteSnapshot = false;
-        }
-      }, (err) => console.warn('[FirestoreSync] Sales listener:', err.message));
-      this.unsubscribers.push(unsubSales);
+      // 3. Sales Listener - query-scoped in Firestore (where archived == false, or 365-day window until one-time legacy backfill completes)
+      const cachedSettings = StorageService.getSettings();
+      this.attachSalesListener(
+        cachedSettings.salesArchivedBackfilled === true || StorageService.isFreshDatabase()
+          ? 'archived_false'
+          : 'date_window'
+      );
 
       // 3b. Offline Sale Conflicts Listener - keeps Manager Review Queue synchronized across terminals
       const unsubOfflineConflicts = onSnapshot(collection(db, 'offlineSaleConflicts'), (snap) => {
@@ -848,8 +823,8 @@ export class FirestoreSyncService {
       }, (err) => console.warn('[FirestoreSync] Credit sales listener:', err.message));
       this.unsubscribers.push(unsubCreditSales);
 
-      // 5. Purchases Listener - strictly replaces local state and handles 'removed' changes
-      const unsubPurchases = onSnapshot(collection(db, 'purchases'), (snap) => {
+      // 5. Purchases Listener (bounded to latest 1,000 records to prevent unbounded reads)
+      const unsubPurchases = onSnapshot(query(collection(db, 'purchases'), orderBy('date', 'desc'), limit(1000)), (snap) => {
         this.isProcessingRemoteSnapshot = true;
         try {
           const removedIds = new Set<string>();
@@ -946,8 +921,8 @@ export class FirestoreSyncService {
       }, (err) => console.warn('[FirestoreSync] Customers listener:', err.message));
       this.unsubscribers.push(unsubCustomers);
 
-      // 7. Expenses Listener - strictly replaces local state and handles 'removed' changes
-      const unsubExpenses = onSnapshot(collection(db, 'expenses'), (snap) => {
+      // 7. Expenses Listener (bounded to latest 1,000 records)
+      const unsubExpenses = onSnapshot(query(collection(db, 'expenses'), orderBy('date', 'desc'), limit(1000)), (snap) => {
         this.isProcessingRemoteSnapshot = true;
         try {
           const removedIds = new Set<string>();
@@ -1061,8 +1036,8 @@ export class FirestoreSyncService {
       }, (err) => console.warn('[FirestoreSync] Suppliers listener:', err.message));
       this.unsubscribers.push(unsubSuppliers);
 
-      // 10. Staff Users Listener - strictly replaces local state and handles 'removed' changes
-      const unsubStaff = onSnapshot(collection(db, 'staffUsers'), (snap) => {
+      // 10. Staff Users Listener (bounded; pre-auth staffUsers listener is stopped before this attaches)
+      const unsubStaff = onSnapshot(query(collection(db, 'staffUsers'), limit(500)), (snap) => {
         this.isProcessingRemoteSnapshot = true;
         try {
           const removedIds = new Set<string>();
@@ -1148,8 +1123,8 @@ export class FirestoreSyncService {
       }, (err) => console.warn('[FirestoreSync] Cash drawer listener:', err.message));
       this.unsubscribers.push(unsubCashDrawer);
 
-      // 12b. Cash Drawer Shifts Archive Listener
-      const unsubCashDrawerShifts = onSnapshot(collection(db, 'cashDrawerShifts'), (snap) => {
+      // 12b. Cash Drawer Shifts Archive Listener (bounded to latest 120 shifts)
+      const unsubCashDrawerShifts = onSnapshot(query(collection(db, 'cashDrawerShifts'), orderBy('openedAt', 'desc'), limit(120)), (snap) => {
         this.isProcessingRemoteSnapshot = true;
         try {
           const shifts: CashDrawerRecord[] = [];
@@ -1169,8 +1144,8 @@ export class FirestoreSyncService {
       }, (err) => console.warn('[FirestoreSync] Cash drawer shifts listener:', err.message));
       this.unsubscribers.push(unsubCashDrawerShifts);
 
-      // 13. Pre-Orders Listener - strictly replaces local state and handles 'removed' changes
-      const unsubPreOrders = onSnapshot(collection(db, 'preOrders'), (snap) => {
+      // 13. Pre-Orders Listener (bounded to latest 500 pre-orders)
+      const unsubPreOrders = onSnapshot(query(collection(db, 'preOrders'), orderBy('orderDate', 'desc'), limit(500)), (snap) => {
         this.isProcessingRemoteSnapshot = true;
         try {
           const removedIds = new Set<string>();
@@ -1209,8 +1184,8 @@ export class FirestoreSyncService {
       }, (err) => console.warn('[FirestoreSync] Pre-orders listener:', err.message));
       this.unsubscribers.push(unsubPreOrders);
 
-      // 14. Stock Adjustments Listener - strictly replaces local state and handles 'removed' changes
-      const unsubAdjustments = onSnapshot(collection(db, 'stockAdjustments'), (snap) => {
+      // 14. Stock Adjustments Listener (bounded to latest 500 adjustments)
+      const unsubAdjustments = onSnapshot(query(collection(db, 'stockAdjustments'), orderBy('timestamp', 'desc'), limit(500)), (snap) => {
         this.isProcessingRemoteSnapshot = true;
         try {
           const removedIds = new Set<string>();
@@ -1273,8 +1248,8 @@ export class FirestoreSyncService {
       }, (err) => console.warn('[FirestoreSync] Stock adjustments listener:', err.message));
       this.unsubscribers.push(unsubAdjustments);
 
-      // 15. Price Changes Listener - strictly replaces local state and handles 'removed' changes
-      const unsubPriceChanges = onSnapshot(collection(db, 'priceChanges'), (snap) => {
+      // 15. Price Changes Listener (bounded to latest 500 changes)
+      const unsubPriceChanges = onSnapshot(query(collection(db, 'priceChanges'), orderBy('timestamp', 'desc'), limit(500)), (snap) => {
         this.isProcessingRemoteSnapshot = true;
         try {
           const removedIds = new Set<string>();
@@ -1310,8 +1285,8 @@ export class FirestoreSyncService {
       }, (err) => console.warn('[FirestoreSync] Price changes listener:', err.message));
       this.unsubscribers.push(unsubPriceChanges);
 
-      // 16. Stock Audits Listener - strictly replaces local state and handles 'removed' changes
-      const unsubAudits = onSnapshot(collection(db, 'stockAudits'), (snap) => {
+      // 16. Stock Audits Listener (bounded to latest 100 audit sessions)
+      const unsubAudits = onSnapshot(query(collection(db, 'stockAudits'), orderBy('createdAt', 'desc'), limit(100)), (snap) => {
         this.isProcessingRemoteSnapshot = true;
         try {
           const removedIds = new Set<string>();
@@ -1347,8 +1322,8 @@ export class FirestoreSyncService {
       }, (err) => console.warn('[FirestoreSync] Stock audits listener:', err.message));
       this.unsubscribers.push(unsubAudits);
 
-      // 17. Damage Logs Listener - strictly replaces local state and handles 'removed' changes
-      const unsubDamage = onSnapshot(collection(db, 'damageLogs'), (snap) => {
+      // 17. Damage Logs Listener (bounded to latest 500 damage logs)
+      const unsubDamage = onSnapshot(query(collection(db, 'damageLogs'), orderBy('reportedAt', 'desc'), limit(500)), (snap) => {
         this.isProcessingRemoteSnapshot = true;
         try {
           const removedIds = new Set<string>();
@@ -1384,8 +1359,8 @@ export class FirestoreSyncService {
       }, (err) => console.warn('[FirestoreSync] Damage logs listener:', err.message));
       this.unsubscribers.push(unsubDamage);
 
-      // 18. Announcements Listener - strictly replaces local state and handles 'removed' changes
-      const unsubAnnounce = onSnapshot(collection(db, 'announcements'), (snap) => {
+      // 18. Announcements Listener (bounded to latest 100 announcements)
+      const unsubAnnounce = onSnapshot(query(collection(db, 'announcements'), orderBy('createdAt', 'desc'), limit(100)), (snap) => {
         this.isProcessingRemoteSnapshot = true;
         try {
           const removedIds = new Set<string>();
@@ -1429,8 +1404,8 @@ export class FirestoreSyncService {
       }, (err) => console.warn('[FirestoreSync] Announcements listener:', err.message));
       this.unsubscribers.push(unsubAnnounce);
 
-      // 19. Chat Messages Listener - strictly replaces local state and handles 'removed' changes
-      const unsubChat = onSnapshot(collection(db, 'chatMessages'), (snap) => {
+      // 19. Chat Messages Listener (bounded to latest 300 messages, re-sorted chronologically for chat display)
+      const unsubChat = onSnapshot(query(collection(db, 'chatMessages'), orderBy('timestamp', 'desc'), limit(300)), (snap) => {
         this.isProcessingRemoteSnapshot = true;
         try {
           const removedIds = new Set<string>();
@@ -1455,6 +1430,7 @@ export class FirestoreSyncService {
               remoteChat.push({ ...data, id: data.id || d.id });
             }
           });
+          remoteChat.sort((a, b) => new Date(a.timestamp || 0).getTime() - new Date(b.timestamp || 0).getTime());
 
           StorageService.saveChatMessages(remoteChat, false);
           this.updateStatus({ lastSyncedAt: new Date(), error: null });
@@ -1466,8 +1442,8 @@ export class FirestoreSyncService {
       }, (err) => console.warn('[FirestoreSync] Chat messages listener:', err.message));
       this.unsubscribers.push(unsubChat);
 
-      // 20. Audit Logs Listener - strictly replaces local state and handles 'removed' changes
-      const unsubAudit = onSnapshot(collection(db, 'auditLogs'), (snap) => {
+      // 20. Audit Logs Listener (bounded to latest 500 audit events)
+      const unsubAudit = onSnapshot(query(collection(db, 'auditLogs'), orderBy('timestamp', 'desc'), limit(500)), (snap) => {
         this.isProcessingRemoteSnapshot = true;
         try {
           const removedIds = new Set<string>();
@@ -1590,8 +1566,8 @@ export class FirestoreSyncService {
       }, (err) => console.warn('[FirestoreSync] Branch inventory listener warning:', err.message));
       this.unsubscribers.push(unsubBranchInv);
 
-      // 23. Inter-Branch Stock Transfers Listener
-      const unsubTransfers = onSnapshot(collection(db, 'stock_transfers'), (snap) => {
+      // 23. Inter-Branch Stock Transfers Listener (bounded to latest 300 transfers)
+      const unsubTransfers = onSnapshot(query(collection(db, 'stock_transfers'), orderBy('createdAt', 'desc'), limit(300)), (snap) => {
         this.isProcessingRemoteSnapshot = true;
         try {
           if (!snap.empty) {
@@ -1618,57 +1594,79 @@ export class FirestoreSyncService {
       }, (err) => console.warn('[FirestoreSync] Stock transfers listener warning:', err.message));
       this.unsubscribers.push(unsubTransfers);
 
-      // 24. Monthly Capital Snapshots Listener (H12)
-      const unsubCapitalSnapshots = onSnapshot(collection(db, 'monthlyCapitalSnapshots'), (snap) => {
-        this.isProcessingRemoteSnapshot = true;
-        try {
-          if (!snap.empty) {
-            const remoteMap: Record<string, MonthlyCapitalSnapshot> = {};
-            snap.forEach(d => {
-              const data = d.data() as MonthlyCapitalSnapshot;
+      // 24-27 (Manager/Owner-only collections): Avoid attaching dead/unauthorized listeners on Cashier & Inventory terminals
+      if (isMgrOrOwner) {
+        // 24. Monthly Capital Snapshots Listener (H12)
+        const unsubCapitalSnapshots = onSnapshot(collection(db, 'monthlyCapitalSnapshots'), (snap) => {
+          this.isProcessingRemoteSnapshot = true;
+          try {
+            if (!snap.empty) {
+              const remoteMap: Record<string, MonthlyCapitalSnapshot> = {};
+              snap.forEach(d => {
+                const data = d.data() as MonthlyCapitalSnapshot;
+                if (data) {
+                  const key = data.monthYM || d.id;
+                  remoteMap[key] = { ...data, monthYM: key };
+                }
+              });
+              StorageService.saveMonthlyCapitalSnapshots(remoteMap, false);
+              this.updateStatus({ lastSyncedAt: new Date(), error: null });
+            }
+          } catch (err: any) {
+            console.warn('[FirestoreSync] Monthly capital snapshots listener error:', err?.message || err);
+          } finally {
+            this.isProcessingRemoteSnapshot = false;
+          }
+        }, (err) => console.warn('[FirestoreSync] Monthly capital snapshots listener warning:', err.message));
+        this.unsubscribers.push(unsubCapitalSnapshots);
+
+        // 25. Capital Cash Transfers Listener (bounded to latest 300 transfers)
+        const unsubCashTransfers = onSnapshot(query(collection(db, 'capitalCashTransfers'), orderBy('timestamp', 'desc'), limit(300)), (snap) => {
+          this.isProcessingRemoteSnapshot = true;
+          try {
+            if (!snap.empty) {
+              const remoteList: CapitalCashTransfer[] = [];
+              snap.forEach(d => {
+                const data = d.data() as CapitalCashTransfer;
+                if (data) remoteList.push({ ...data, id: data.id || d.id });
+              });
+              remoteList.sort((a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime());
+              StorageService.saveCashTransfers(remoteList, false);
+              this.updateStatus({ lastSyncedAt: new Date(), error: null });
+            } else {
+              StorageService.saveCashTransfers([], false);
+              this.updateStatus({ lastSyncedAt: new Date(), error: null });
+            }
+          } catch (err: any) {
+            console.warn('[FirestoreSync] Capital cash transfers listener error:', err?.message || err);
+          } finally {
+            this.isProcessingRemoteSnapshot = false;
+          }
+        }, (err) => console.warn('[FirestoreSync] Capital cash transfers listener warning:', err.message));
+        this.unsubscribers.push(unsubCashTransfers);
+
+        // 27. Social Marketing State Listener (H12)
+        const unsubSocialState = onSnapshot(doc(db, 'socialMarketing', 'state'), (snap) => {
+          if (snap.exists()) {
+            this.isProcessingRemoteSnapshot = true;
+            try {
+              const data = snap.data() as any;
               if (data) {
-                const key = data.monthYM || d.id;
-                remoteMap[key] = { ...data, monthYM: key };
+                StorageService.saveSocialMarketingState(data, false);
+                this.updateStatus({ lastSyncedAt: new Date(), error: null });
               }
-            });
-            StorageService.saveMonthlyCapitalSnapshots(remoteMap, false);
-            this.updateStatus({ lastSyncedAt: new Date(), error: null });
+            } catch (err: any) {
+              console.warn('[FirestoreSync] Social marketing state listener error:', err?.message || err);
+            } finally {
+              this.isProcessingRemoteSnapshot = false;
+            }
           }
-        } catch (err: any) {
-          console.warn('[FirestoreSync] Monthly capital snapshots listener error:', err?.message || err);
-        } finally {
-          this.isProcessingRemoteSnapshot = false;
-        }
-      }, (err) => console.warn('[FirestoreSync] Monthly capital snapshots listener warning:', err.message));
-      this.unsubscribers.push(unsubCapitalSnapshots);
+        }, (err) => console.warn('[FirestoreSync] Social marketing state listener warning:', err.message));
+        this.unsubscribers.push(unsubSocialState);
+      }
 
-      // 25. Capital Cash Transfers Listener (H12)
-      const unsubCashTransfers = onSnapshot(collection(db, 'capitalCashTransfers'), (snap) => {
-        this.isProcessingRemoteSnapshot = true;
-        try {
-          if (!snap.empty) {
-            const remoteList: CapitalCashTransfer[] = [];
-            snap.forEach(d => {
-              const data = d.data() as CapitalCashTransfer;
-              if (data) remoteList.push({ ...data, id: data.id || d.id });
-            });
-            remoteList.sort((a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime());
-            StorageService.saveCashTransfers(remoteList, false);
-            this.updateStatus({ lastSyncedAt: new Date(), error: null });
-          } else {
-            StorageService.saveCashTransfers([], false);
-            this.updateStatus({ lastSyncedAt: new Date(), error: null });
-          }
-        } catch (err: any) {
-          console.warn('[FirestoreSync] Capital cash transfers listener error:', err?.message || err);
-        } finally {
-          this.isProcessingRemoteSnapshot = false;
-        }
-      }, (err) => console.warn('[FirestoreSync] Capital cash transfers listener warning:', err.message));
-      this.unsubscribers.push(unsubCashTransfers);
-
-      // 26. FOC Gift Distributions Listener (H12)
-      const unsubFocDistributions = onSnapshot(collection(db, 'focDistributions'), (snap) => {
+      // 26. FOC Gift Distributions Listener (bounded to latest 500 records)
+      const unsubFocDistributions = onSnapshot(query(collection(db, 'focDistributions'), orderBy('date', 'desc'), limit(500)), (snap) => {
         this.isProcessingRemoteSnapshot = true;
         try {
           if (!snap.empty) {
@@ -1692,25 +1690,6 @@ export class FirestoreSyncService {
       }, (err) => console.warn('[FirestoreSync] FOC distributions listener warning:', err.message));
       this.unsubscribers.push(unsubFocDistributions);
 
-      // 27. Social Marketing State Listener (H12)
-      const unsubSocialState = onSnapshot(doc(db, 'socialMarketing', 'state'), (snap) => {
-        if (snap.exists()) {
-          this.isProcessingRemoteSnapshot = true;
-          try {
-            const data = snap.data() as any;
-            if (data) {
-              StorageService.saveSocialMarketingState(data, false);
-              this.updateStatus({ lastSyncedAt: new Date(), error: null });
-            }
-          } catch (err: any) {
-            console.warn('[FirestoreSync] Social marketing state listener error:', err?.message || err);
-          } finally {
-            this.isProcessingRemoteSnapshot = false;
-          }
-        }
-      }, (err) => console.warn('[FirestoreSync] Social marketing state listener warning:', err.message));
-      this.unsubscribers.push(unsubSocialState);
-
       this.updateStatus({ isConnected: true, error: null });
     } catch (err: any) {
       console.warn('[FirestoreSync] Realtime sync initialization warning:', err.message);
@@ -1719,6 +1698,16 @@ export class FirestoreSyncService {
   }
 
   public stopRealtimeSync() {
+    this.activeRealtimeSessionKey = null;
+    if (this.salesUnsub) {
+      try {
+        this.salesUnsub();
+      } catch {
+        // ignore
+      }
+      this.salesUnsub = null;
+      this.salesListenerMode = null;
+    }
     this.unsubscribers.forEach(unsub => {
       try {
         unsub();
@@ -1727,6 +1716,190 @@ export class FirestoreSyncService {
       }
     });
     this.unsubscribers = [];
+  }
+
+  /**
+   * Subscribes to recent active POS sales using a single-field descending Firestore query with an explicit
+   * ceiling (latest 2,000 sales or recent 90-day window during initial legacy backfill) so archived or years-old
+   * sales never cause unbounded Firestore read bills or browser storage exhaustion.
+   */
+  private attachSalesListener(mode: 'archived_false' | 'date_window'): void {
+    if (this.isSyncPaused || !FirebaseAuthService.hasFirebaseSession()) return;
+    if (this.salesListenerMode === mode && this.salesUnsub) return;
+
+    if (this.salesUnsub) {
+      try {
+        this.salesUnsub();
+      } catch {
+        // ignore
+      }
+      this.salesUnsub = null;
+    }
+
+    this.salesListenerMode = mode;
+    const salesColRef = collection(db, 'sales');
+    const salesQuery = mode === 'archived_false'
+      ? query(salesColRef, orderBy('date', 'desc'), limit(2000))
+      : query(
+          salesColRef,
+          where('date', '>=', new Date(Date.now() - 90 * 24 * 3600 * 1000).toISOString().slice(0, 10)),
+          orderBy('date', 'desc'),
+          limit(2000)
+        );
+
+    this.salesUnsub = onSnapshot(salesQuery, (snap) => {
+      this.isProcessingRemoteSnapshot = true;
+      try {
+        const removedIds = new Set<string>();
+        snap.docChanges().forEach(change => {
+          if (change.type === 'removed') {
+            removedIds.add(change.doc.id);
+            const data = change.doc.data() as Sale | undefined;
+            if (data?.id) removedIds.add(data.id);
+          }
+        });
+
+        if (snap.empty) {
+          // Only preserve local offline pending/conflict sales; never re-upload already-synced local sales
+          // when cloud has 0 active sales (e.g. after archival purge).
+          const localPendingSales = StorageService.getSales().filter(
+            ls => ls && ls.id && (ls.syncState === 'pending' || ls.syncState === 'conflict') && !removedIds.has(ls.id)
+          );
+          StorageService.saveSales(localPendingSales, false);
+          if (
+            localPendingSales.some(s => s.syncState === 'pending') &&
+            typeof navigator !== 'undefined' &&
+            navigator.onLine &&
+            FirebaseAuthService.isAuthenticated()
+          ) {
+            this.replayPendingSales().catch(() => {});
+          }
+          this.updateStatus({ lastSyncedAt: new Date(), error: null });
+          return;
+        }
+
+        const remoteSales: Sale[] = [];
+        const MOCK_IDS = new Set(['sale-1', 'sale-2', 'sale-3', 'sale-4', 'sale-5', 'sale-6']);
+        let sawMissingArchivedField = false;
+
+        snap.forEach(d => {
+          const data = d.data() as Sale;
+          if (data && !removedIds.has(d.id) && !removedIds.has(data.id)) {
+            if ((data as any).archived === undefined) {
+              sawMissingArchivedField = true;
+            }
+            const saleId = data.id || d.id;
+            const isMock = MOCK_IDS.has(saleId) ||
+              MOCK_IDS.has(d.id) ||
+              (data.soldBy && data.soldBy.includes('Ko Min Thu') && (saleId.startsWith('sale-') || d.id.startsWith('sale-')));
+
+            if (!isMock && !(data as any).archived && (data as any).status !== 'voided') {
+              remoteSales.push({ ...data, id: saleId });
+            }
+          }
+        });
+
+        if (mode === 'date_window' && sawMissingArchivedField) {
+          const currentFbUser = FirebaseAuthService.getFirebaseUser();
+          const isBootstrapOwner =
+            (currentFbUser?.email || '').toLowerCase() === 'phonemyatpaing950@gmail.com' &&
+            currentFbUser?.emailVerified === true;
+          const activeRole = StorageService.getSettings().currentStaffRole;
+          if (isBootstrapOwner || activeRole === 'Owner' || activeRole === 'Manager') {
+            this.backfillLegacySalesArchivedFlag().catch(() => {});
+          }
+        }
+
+        const remoteIdSet = new Set(remoteSales.map(s => s.id));
+        const localPendingSales = StorageService.getSales().filter(
+          ls => ls && ls.id && (ls.syncState === 'pending' || ls.syncState === 'conflict') && !remoteIdSet.has(ls.id) && !removedIds.has(ls.id)
+        );
+        if (localPendingSales.length > 0) {
+          for (const pendingSale of localPendingSales) {
+            remoteSales.push(pendingSale);
+          }
+          if (
+            localPendingSales.some(s => s.syncState === 'pending') &&
+            typeof navigator !== 'undefined' &&
+            navigator.onLine &&
+            FirebaseAuthService.isAuthenticated()
+          ) {
+            this.replayPendingSales().catch(() => {});
+          }
+        }
+
+        remoteSales.sort((a, b) => {
+          const timeA = new Date(a.date || (a as any).createdAt || 0).getTime();
+          const timeB = new Date(b.date || (b as any).createdAt || 0).getTime();
+          return timeB - timeA;
+        });
+
+        StorageService.saveSales(remoteSales, false);
+        this.updateStatus({ lastSyncedAt: new Date(), error: null });
+      } catch (err: any) {
+        console.warn('[FirestoreSync] Sales listener error:', err?.message || err);
+      } finally {
+        this.isProcessingRemoteSnapshot = false;
+      }
+    }, (err) => console.warn('[FirestoreSync] Sales listener:', err.message));
+  }
+
+  /**
+   * One-time idempotent migration for Managers/Owners: ensures every legacy `sales` doc
+   * without an `archived` field gets `archived: false` (or `true` if voided), then marks
+   * `settings/global.salesArchivedBackfilled = true` and switches POS listeners to `where('archived', '==', false)`.
+   */
+  private async backfillLegacySalesArchivedFlag(): Promise<void> {
+    if (this.isBackfillingSalesArchived || !FirebaseAuthService.isAuthenticated()) return;
+    this.isBackfillingSalesArchived = true;
+    try {
+      const settingsSnap = await getDoc(doc(db, 'settings', 'global'));
+      if (settingsSnap.exists() && settingsSnap.data()?.salesArchivedBackfilled === true) {
+        this.attachSalesListener('archived_false');
+        return;
+      }
+
+      const snap = await getDocs(collection(db, 'sales'));
+      const docsNeedingFlag: Array<{ ref: any; archived: boolean }> = [];
+      snap.forEach(d => {
+        const data = d.data() as any;
+        if (data && data.archived === undefined) {
+          docsNeedingFlag.push({
+            ref: d.ref,
+            archived: data.status === 'voided',
+          });
+        }
+      });
+
+      const CHUNK_SIZE = 400;
+      for (let i = 0; i < docsNeedingFlag.length; i += CHUNK_SIZE) {
+        const chunk = docsNeedingFlag.slice(i, i + CHUNK_SIZE);
+        const batch = writeBatch(db);
+        chunk.forEach(item => {
+          batch.set(item.ref, { archived: item.archived }, { merge: true });
+        });
+        await batch.commit();
+      }
+
+      const nowIso = new Date().toISOString();
+      await setDoc(doc(db, 'settings', 'global'), {
+        salesArchivedBackfilled: true,
+        salesArchivedBackfilledAt: nowIso,
+      }, { merge: true });
+
+      const currentSettings = StorageService.getSettings();
+      StorageService.saveSettings({
+        ...currentSettings,
+        salesArchivedBackfilled: true,
+        salesArchivedBackfilledAt: nowIso,
+      }, false);
+
+      this.attachSalesListener('archived_false');
+    } catch (err: any) {
+      console.warn('[FirestoreSync] Legacy sales archived-flag backfill notice:', err?.message || err);
+    } finally {
+      this.isBackfillingSalesArchived = false;
+    }
   }
 
   /**
@@ -2272,8 +2445,10 @@ export class FirestoreSyncService {
           // --- WRITES: Sale Document ---
           finalizedSale.syncState = 'synced';
           finalizedSale.syncError = undefined;
+          finalizedSale.archived = finalizedSale.status === 'voided' ? true : Boolean(finalizedSale.archived);
           transaction.set(saleDocRef, sanitizeForFirestore({
             ...finalizedSale,
+            archived: finalizedSale.archived,
             locationId: saleLocId,
             syncedAt: new Date().toISOString(),
           }));
@@ -6082,9 +6257,12 @@ export class FirestoreSyncService {
           }
         });
         if (toDelete.length > 0) {
-          const batch = writeBatch(db);
-          toDelete.forEach(ref => batch.delete(ref));
-          await batch.commit();
+          const CHUNK_SIZE = 450;
+          for (let i = 0; i < toDelete.length; i += CHUNK_SIZE) {
+            const batch = writeBatch(db);
+            toDelete.slice(i, i + CHUNK_SIZE).forEach(ref => batch.delete(ref));
+            await batch.commit();
+          }
         }
       }
     } catch (e) {
@@ -6115,9 +6293,12 @@ export class FirestoreSyncService {
       try {
         const invSnap = await getDocs(query(collection(db, 'branch_inventory'), where('locationId', '==', id)));
         if (!invSnap.empty) {
-          const batch = writeBatch(db);
-          invSnap.forEach(d => batch.delete(d.ref));
-          await batch.commit();
+          const CHUNK_SIZE = 450;
+          for (let i = 0; i < invSnap.docs.length; i += CHUNK_SIZE) {
+            const batch = writeBatch(db);
+            invSnap.docs.slice(i, i + CHUNK_SIZE).forEach(d => batch.delete(d.ref));
+            await batch.commit();
+          }
         }
       } catch (invErr) {
         console.warn('[FirestoreSync] Clean branch_inventory on location delete:', invErr);
@@ -6941,6 +7122,7 @@ export class FirestoreSyncService {
 
         const salePayload: any = sanitizeForFirestore({
           ...finalizedAcceptedSale,
+          archived: finalizedAcceptedSale.status === 'voided' ? true : Boolean(finalizedAcceptedSale.archived),
           locationId: saleLocId,
           conflictResolutionMode: existingSaleData?.conflictResolutionMode || 'force_accepted',
           conflictResolvedBy: existingSaleData?.conflictResolvedBy || resolvedBy,
@@ -7388,6 +7570,7 @@ export class FirestoreSyncService {
       const docRef = doc(db, 'sales', sale.id);
       const syncedSale: Sale = {
         ...sale,
+        archived: sale.status === 'voided' ? true : Boolean(sale.archived),
         syncState: 'synced',
       };
       await setDoc(docRef, sanitizeForFirestore({
@@ -7404,14 +7587,19 @@ export class FirestoreSyncService {
     const MOCK_IDS = new Set(['sale-1', 'sale-2', 'sale-3', 'sale-4', 'sale-5', 'sale-6']);
     const hasPending = sales.some(s => s && s.syncState === 'pending');
     // Never batch-write unverified offline pending/conflict sales directly to Firestore without atomic validation
-    const cleanSales = sales.filter(
-      s =>
-        s &&
-        !MOCK_IDS.has(s.id) &&
-        !s.soldBy?.includes('Ko Min Thu') &&
-        s.syncState !== 'pending' &&
-        s.syncState !== 'conflict'
-    );
+    const cleanSales = sales
+      .filter(
+        s =>
+          s &&
+          !MOCK_IDS.has(s.id) &&
+          !s.soldBy?.includes('Ko Min Thu') &&
+          s.syncState !== 'pending' &&
+          s.syncState !== 'conflict'
+      )
+      .map(s => ({
+        ...s,
+        archived: s.status === 'voided' ? true : Boolean(s.archived),
+      }));
     if (cleanSales.length > 0) {
       await this.batchWriteCollection('sales', cleanSales, s => s.id);
     }
@@ -7438,12 +7626,15 @@ export class FirestoreSyncService {
   }
 
   public async deleteSales(ids: string[]): Promise<void> {
-    if (!ids || ids.length === 0) return;
+    const validIds = Array.from(new Set((ids || []).filter((id): id is string => Boolean(id))));
+    if (validIds.length === 0) return;
     try {
       const nowIso = new Date().toISOString();
-      const batch = writeBatch(db);
-      for (const id of ids) {
-        if (id) {
+      const CHUNK_SIZE = 450;
+      for (let i = 0; i < validIds.length; i += CHUNK_SIZE) {
+        const chunk = validIds.slice(i, i + CHUNK_SIZE);
+        const batch = writeBatch(db);
+        for (const id of chunk) {
           batch.set(doc(db, 'sales', id), sanitizeForFirestore({
             status: 'voided',
             archived: true,
@@ -7451,8 +7642,8 @@ export class FirestoreSyncService {
             syncedAt: nowIso,
           }), { merge: true });
         }
+        await batch.commit();
       }
-      await batch.commit();
       this.updateStatus({ lastSyncedAt: new Date(), error: null });
     } catch (err: any) {
       console.warn('[FirestoreSync] Error voiding sales batch:', err?.message || err);
@@ -7661,10 +7852,13 @@ export class FirestoreSyncService {
           }
         });
         if (toDelete.length > 0) {
-          const batch = writeBatch(db);
           const nowIso = new Date().toISOString();
-          toDelete.forEach(ref => batch.set(ref, { archived: true, deletedAt: nowIso }, { merge: true }));
-          await batch.commit();
+          const CHUNK_SIZE = 450;
+          for (let i = 0; i < toDelete.length; i += CHUNK_SIZE) {
+            const batch = writeBatch(db);
+            toDelete.slice(i, i + CHUNK_SIZE).forEach(ref => batch.set(ref, { archived: true, deletedAt: nowIso }, { merge: true }));
+            await batch.commit();
+          }
         }
       }
     } catch (e) {
@@ -7688,6 +7882,148 @@ export class FirestoreSyncService {
     }
   }
 
+  public isCurrentUserOwner(): boolean {
+    const currentFbUser = FirebaseAuthService.getFirebaseUser();
+    const isBootstrapOwner =
+      (currentFbUser?.email || '').toLowerCase() === 'phonemyatpaing950@gmail.com' &&
+      currentFbUser?.emailVerified === true;
+    if (isBootstrapOwner) return true;
+    const activeRole = StorageService.getSettings()?.currentStaffRole;
+    return activeRole === 'Owner';
+  }
+
+  public isCurrentUserManagerOrOwner(): boolean {
+    if (this.isCurrentUserOwner()) return true;
+    const activeRole = StorageService.getSettings()?.currentStaffRole;
+    return activeRole === 'Manager' || activeRole === 'Owner';
+  }
+
+  /**
+   * Reads the Owner-only `/private_secrets/vault` document directly from Firestore.
+   * Never writes secrets to browser localStorage.
+   */
+  public async fetchOwnerSecretsVault(): Promise<OwnerSecretsVault | null> {
+    if (!FirebaseAuthService.hasFirebaseSession() || !this.isCurrentUserOwner()) {
+      return null;
+    }
+    try {
+      const vaultSnap = await getDoc(doc(db, 'private_secrets', 'vault'));
+      const existingVault: OwnerSecretsVault = vaultSnap.exists()
+        ? sanitizeOwnerSecretsVault(vaultSnap.data() as OwnerSecretsVault)
+        : { customSecrets: [] };
+
+      // If legacy secrets still exist in settings/global, migrate & scrub them now
+      try {
+        const settingsSnap = await getDoc(doc(db, 'settings', 'global'));
+        if (settingsSnap.exists() && hasLegacySecretsInSettings(settingsSnap.data())) {
+          const migrated = await this.migrateLegacySecretsToOwnerVault(settingsSnap.data());
+          if (migrated) {
+            const refreshedSnap = await getDoc(doc(db, 'private_secrets', 'vault'));
+            if (refreshedSnap.exists()) {
+              return sanitizeOwnerSecretsVault(refreshedSnap.data() as OwnerSecretsVault);
+            }
+          }
+        }
+      } catch {
+        // Ignore non-fatal legacy check failure
+      }
+
+      return existingVault;
+    } catch (err: any) {
+      console.warn('[FirestoreSync] Error reading Owner secrets vault:', err?.message || err);
+      throw err;
+    }
+  }
+
+  /**
+   * Saves sensitive integration secrets strictly to `/private_secrets/vault` (Owner-only)
+   * and scrubs any residual legacy secret fields from `settings/global`.
+   */
+  public async saveOwnerSecretsVault(vault: OwnerSecretsVault): Promise<void> {
+    if (!this.isCurrentUserOwner()) {
+      throw new Error('Only the Store Owner can modify the Secrets Vault.');
+    }
+    const currentFbUser = FirebaseAuthService.getFirebaseUser();
+    const sanitized = sanitizeOwnerSecretsVault({
+      ...vault,
+      updatedAt: new Date().toISOString(),
+      updatedBy: currentFbUser?.email || StorageService.getSettings()?.currentStaffName || 'Owner',
+    });
+
+    await setDoc(doc(db, 'private_secrets', 'vault'), sanitizeForFirestore(sanitized));
+    await this.scrubLegacySecretsFromGlobalSettings().catch(() => {});
+    this.updateStatus({ lastSyncedAt: new Date(), error: null });
+  }
+
+  /**
+   * One-time Owner migration: copies any legacy secrets from `settings/global` into
+   * `/private_secrets/vault` (preserving existing vault values) and removes them from `settings/global`.
+   */
+  public async migrateLegacySecretsToOwnerVault(rawRemoteSettings?: any): Promise<boolean> {
+    if (!FirebaseAuthService.hasFirebaseSession() || !this.isCurrentUserOwner()) {
+      return false;
+    }
+    try {
+      let sourceSettings = rawRemoteSettings;
+      if (!sourceSettings) {
+        const snap = await getDoc(doc(db, 'settings', 'global'));
+        if (!snap.exists()) return false;
+        sourceSettings = snap.data();
+      }
+      if (!hasLegacySecretsInSettings(sourceSettings)) {
+        return false;
+      }
+
+      const legacyVault = extractLegacySecretsFromSettings(sourceSettings);
+      const vaultRef = doc(db, 'private_secrets', 'vault');
+      const existingSnap = await getDoc(vaultRef);
+      const existingVault: OwnerSecretsVault = existingSnap.exists()
+        ? sanitizeOwnerSecretsVault(existingSnap.data() as OwnerSecretsVault)
+        : {};
+
+      const mergedCustomMap = new Map<string, any>();
+      (legacyVault.customSecrets || []).forEach((item) => mergedCustomMap.set(item.id, item));
+      (existingVault.customSecrets || []).forEach((item) => mergedCustomMap.set(item.id, item));
+
+      const mergedVault = sanitizeOwnerSecretsVault({
+        fbPageId: existingVault.fbPageId || legacyVault.fbPageId || '',
+        fbPageAccessToken: existingVault.fbPageAccessToken || legacyVault.fbPageAccessToken || '',
+        telegramBotToken: existingVault.telegramBotToken || legacyVault.telegramBotToken || '',
+        telegramChatId: existingVault.telegramChatId || legacyVault.telegramChatId || '',
+        telegramSecretToken: existingVault.telegramSecretToken || legacyVault.telegramSecretToken || '',
+        customWebhookUrl: existingVault.customWebhookUrl || legacyVault.customWebhookUrl || '',
+        customWebhookSecret: existingVault.customWebhookSecret || legacyVault.customWebhookSecret || '',
+        customSecrets: Array.from(mergedCustomMap.values()),
+        updatedAt: new Date().toISOString(),
+        updatedBy: FirebaseAuthService.getFirebaseUser()?.email || 'Owner',
+        migratedFromGlobalSettingsAt: existingVault.migratedFromGlobalSettingsAt || new Date().toISOString(),
+      });
+
+      await setDoc(vaultRef, sanitizeForFirestore(mergedVault));
+      await this.scrubLegacySecretsFromGlobalSettings();
+      return true;
+    } catch (err: any) {
+      console.warn('[FirestoreSync] Legacy secrets migration notice:', err?.message || err);
+      return false;
+    }
+  }
+
+  private async scrubLegacySecretsFromGlobalSettings(): Promise<void> {
+    const docRef = doc(db, 'settings', 'global');
+    await updateDoc(docRef, {
+      'secrets.openAiApiKey': deleteField(),
+      'secrets.geminiApiKey': deleteField(),
+      'secrets.fbPageAccessToken': deleteField(),
+      'secrets.telegramBotToken': deleteField(),
+      'secrets.telegramChatId': deleteField(),
+      'secrets.telegramSecretToken': deleteField(),
+      'secrets.customWebhookUrl': deleteField(),
+      'secrets.customWebhookSecret': deleteField(),
+      'secrets.customSecrets': deleteField(),
+      'socialMediaConfig.pageAccessToken': deleteField(),
+    });
+  }
+
   public async syncSettings(settings: ShopSettings): Promise<void> {
     try {
       const currentRole = settings.currentStaffRole || StorageService.getSettings()?.currentStaffRole;
@@ -7695,7 +8031,7 @@ export class FirestoreSyncService {
         return;
       }
 
-      const cleanSettings = { ...settings };
+      const cleanSettings = stripSensitiveSecretsFromSettings({ ...settings });
       // Strip terminal-local session staff identifiers before syncing store-wide global settings
       delete (cleanSettings as any).currentStaffId;
       delete (cleanSettings as any).currentStaffName;
@@ -8297,8 +8633,8 @@ export class FirestoreSyncService {
         const currentSnap = await tx.get(drawerRef);
         if (currentSnap.exists()) {
           const liveCurrent = currentSnap.data() as CashDrawerRecord;
-          // If an unarchived previous shift existed in cloud, preserve it inside cashDrawerShifts
-          if (liveCurrent.id && liveCurrent.id !== shift.id) {
+          // If an unarchived previous open shift existed in cloud, preserve & close it inside cashDrawerShifts
+          if (liveCurrent.id && liveCurrent.id !== shift.id && liveCurrent.status !== 'closed') {
             tx.set(doc(db, 'cashDrawerShifts', liveCurrent.id), sanitizeForFirestore({
               ...liveCurrent,
               status: 'closed',
@@ -9055,45 +9391,44 @@ export class FirestoreSyncService {
   }): Promise<void> {
     try {
       const nowIso = new Date().toISOString();
-      const batch = writeBatch(db);
-      let count = 0;
+      const unitUpdates: Array<{ imei: string; status: 'in_transit' | 'in_stock' | 'quarantined' }> = [];
 
       for (const imei of params.imeiList || []) {
         const clean = imei?.trim();
-        if (!clean) continue;
-        batch.set(doc(db, 'device_units', clean), sanitizeForFirestore({
-          id: clean,
-          imei1: clean,
-          status: params.action === 'dispatch' ? 'in_transit' : 'in_stock',
-          locationId: params.locationId,
-          locationName: params.locationName,
-          lastTransferId: params.transferId,
-          lastTransferNumber: params.transferNumber,
-          updatedAt: nowIso,
-          syncedAt: nowIso,
-        }), { merge: true });
-        count++;
+        if (clean) {
+          unitUpdates.push({
+            imei: clean,
+            status: params.action === 'dispatch' ? 'in_transit' : 'in_stock',
+          });
+        }
       }
 
       for (const missingImei of params.missingImeis || []) {
         const clean = missingImei?.trim();
-        if (!clean) continue;
-        batch.set(doc(db, 'device_units', clean), sanitizeForFirestore({
-          id: clean,
-          imei1: clean,
-          status: 'quarantined',
-          locationId: params.locationId,
-          locationName: params.locationName,
-          lastTransferId: params.transferId,
-          lastTransferNumber: params.transferNumber,
-          updatedAt: nowIso,
-          syncedAt: nowIso,
-        }), { merge: true });
-        count++;
+        if (clean) {
+          unitUpdates.push({ imei: clean, status: 'quarantined' });
+        }
       }
 
-      if (count > 0) {
-        await batch.commit();
+      if (unitUpdates.length > 0) {
+        const CHUNK_SIZE = 450;
+        for (let i = 0; i < unitUpdates.length; i += CHUNK_SIZE) {
+          const batch = writeBatch(db);
+          for (const unit of unitUpdates.slice(i, i + CHUNK_SIZE)) {
+            batch.set(doc(db, 'device_units', unit.imei), sanitizeForFirestore({
+              id: unit.imei,
+              imei1: unit.imei,
+              status: unit.status,
+              locationId: params.locationId,
+              locationName: params.locationName,
+              lastTransferId: params.transferId,
+              lastTransferNumber: params.transferNumber,
+              updatedAt: nowIso,
+              syncedAt: nowIso,
+            }), { merge: true });
+          }
+          await batch.commit();
+        }
         this.updateStatus({ lastSyncedAt: new Date(), error: null });
       }
     } catch (err: any) {
@@ -9298,7 +9633,7 @@ export class FirestoreSyncService {
     }
 
     try {
-      const CHUNK_SIZE = 250;
+      const CHUNK_SIZE = 225; // 2 writes per log (activityLogs + auditLogs) = 450 ops per batch
       for (let i = 0; i < logs.length; i += CHUNK_SIZE) {
         const chunk = logs.slice(i, i + CHUNK_SIZE);
         const batch = writeBatch(db);
@@ -9452,7 +9787,11 @@ export class FirestoreSyncService {
 
       // 5. Batch writes for collections
       await this.batchWriteCollection('products', products, p => p.id);
-      await this.batchWriteCollection('sales', sales, s => s.id);
+      await this.batchWriteCollection(
+        'sales',
+        sales.map(s => ({ ...s, archived: s.status === 'voided' ? true : Boolean(s.archived) })),
+        s => s.id
+      );
       await this.batchWriteCollection('creditSales', creditSales, cs => cs.id);
       await this.batchWriteCollection('purchases', purchases, p => p.id);
       await this.batchWriteCollection('customers', customers, c => c.id);

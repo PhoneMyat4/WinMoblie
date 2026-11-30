@@ -838,7 +838,7 @@ export const SaleHistoryManager: React.FC<SaleHistoryManagerProps> = ({
           </div>
 
       {/* Bulk Selection Action Banner */}
-      {selectedSaleIds.size > 0 && (
+      {isManagerOrOwner && selectedSaleIds.size > 0 && (
         <div className="bg-gradient-to-r from-rose-950 via-slate-900 to-indigo-950 text-white p-4 rounded-2xl border border-rose-500/30 flex flex-col sm:flex-row items-center justify-between gap-3 shadow-lg animate-in fade-in">
           <div className="flex items-center gap-2.5">
             <span className="w-7 h-7 rounded-xl bg-rose-500/20 text-rose-300 border border-rose-500/40 flex items-center justify-center text-xs font-black">
@@ -885,60 +885,64 @@ export const SaleHistoryManager: React.FC<SaleHistoryManagerProps> = ({
             <span className="text-xs text-slate-500 font-mono">{filteredSales.length} Transactions</span>
           </div>
 
-          <div className="flex items-center gap-2">
-            {mockSales.length > 0 && (
-              <button
-                type="button"
-                id="purge-mock-sales-btn"
-                onClick={() => {
-                  const mockIds = mockSales.map(s => s.id);
-                  if (onDeleteSales) {
-                    onDeleteSales(mockIds, { restockItems: false });
-                  } else {
-                    StorageService.deleteSales(mockIds, { restockItems: false });
-                  }
-                  showToast(`Successfully purged ${mockIds.length} demo/mock sale records.`);
-                }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold rounded-xl shadow-xs transition-all cursor-pointer"
-                title="Purge all template demo sales from history"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>Purge Demo Mock Sales ({mockSales.length})</span>
-              </button>
-            )}
+          {isManagerOrOwner && (
+            <div className="flex items-center gap-2">
+              {mockSales.length > 0 && (
+                <button
+                  type="button"
+                  id="purge-mock-sales-btn"
+                  onClick={() => {
+                    const mockIds = mockSales.map(s => s.id);
+                    if (onDeleteSales) {
+                      onDeleteSales(mockIds, { restockItems: false });
+                    } else {
+                      StorageService.deleteSales(mockIds, { restockItems: false });
+                    }
+                    showToast(`Successfully purged ${mockIds.length} demo/mock sale records.`);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold rounded-xl shadow-xs transition-all cursor-pointer"
+                  title="Purge all template demo sales from history"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Purge Demo Mock Sales ({mockSales.length})</span>
+                </button>
+              )}
 
-            {filteredSales.filter(s => s.status === 'refunded').length > 0 && (
-              <button
-                type="button"
-                onClick={() => {
-                  const refunded = filteredSales.filter(s => s.status === 'refunded');
-                  setSelectedSaleIds(new Set(refunded.map(s => s.id)));
-                  setRestockOnDelete(false);
-                  setShowBulkDeleteModal(true);
-                }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold rounded-xl border border-rose-200 transition-all cursor-pointer shadow-2xs"
-                title="Delete all refunded test sales in current view"
-              >
-                <Trash2 className="w-3.5 h-3.5 text-rose-600" />
-                <span>Delete Refunded Logs ({filteredSales.filter(s => s.status === 'refunded').length})</span>
-              </button>
-            )}
-          </div>
+              {filteredSales.filter(s => s.status === 'refunded').length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const refunded = filteredSales.filter(s => s.status === 'refunded');
+                    setSelectedSaleIds(new Set(refunded.map(s => s.id)));
+                    setRestockOnDelete(false);
+                    setShowBulkDeleteModal(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold rounded-xl border border-rose-200 transition-all cursor-pointer shadow-2xs"
+                  title="Delete all refunded test sales in current view"
+                >
+                  <Trash2 className="w-3.5 h-3.5 text-rose-600" />
+                  <span>Delete Refunded Logs ({filteredSales.filter(s => s.status === 'refunded').length})</span>
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">
             <thead>
               <tr className="bg-slate-50/50 border-b border-slate-200 text-slate-500 uppercase tracking-wider">
-                <th className="py-3 px-3 w-10 text-center">
-                  <input
-                    type="checkbox"
-                    checked={filteredSales.length > 0 && selectedSaleIds.size === filteredSales.length}
-                    onChange={handleToggleSelectAll}
-                    title="Select / deselect all filtered invoices"
-                    className="w-4 h-4 rounded-md border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
-                  />
-                </th>
+                {isManagerOrOwner && (
+                  <th className="py-3 px-3 w-10 text-center">
+                    <input
+                      type="checkbox"
+                      checked={filteredSales.length > 0 && selectedSaleIds.size === filteredSales.length}
+                      onChange={handleToggleSelectAll}
+                      title="Select / deselect all filtered invoices"
+                      className="w-4 h-4 rounded-md border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                    />
+                  </th>
+                )}
                 <th className="py-3 px-4">Invoice #</th>
                 <th className="py-3 px-4">Date & Time</th>
                 <th className="py-3 px-4">Customer</th>
@@ -953,7 +957,7 @@ export const SaleHistoryManager: React.FC<SaleHistoryManagerProps> = ({
             <tbody className="divide-y divide-slate-100">
               {filteredSales.length === 0 ? (
                 <tr>
-                  <td colSpan={10} className="py-12 text-center text-slate-400">
+                  <td colSpan={isManagerOrOwner ? 10 : 9} className="py-12 text-center text-slate-400">
                     <Receipt className="w-8 h-8 mx-auto mb-2 opacity-30" />
                     <p className="font-semibold">No sales match your search or filter.</p>
                   </td>
@@ -964,20 +968,22 @@ export const SaleHistoryManager: React.FC<SaleHistoryManagerProps> = ({
                   const isRefunded = sale.status === 'refunded';
                   const isPartiallyRefunded = sale.status === 'partially_refunded';
                   const isVoided = sale.status === 'voided';
-                  const canDeleteSale = StorageService.isSaleDeletable(sale);
-                  const canRefundSale = !isRefunded && !isVoided && sale.syncState !== 'conflict';
+                  const canDeleteSale = isManagerOrOwner && StorageService.isSaleDeletable(sale);
+                  const canRefundSale = isManagerOrOwner && !isRefunded && !isVoided && sale.syncState !== 'conflict';
                   const netRemaining = Math.max(0, (sale.grandTotal || 0) - (sale.totalRefundedAmount || 0));
 
                   return (
                     <tr key={sale.id} className={`hover:bg-slate-50/80 transition-colors ${isRefunded || isVoided ? 'opacity-75 bg-rose-50/20' : isPartiallyRefunded ? 'bg-amber-50/20' : ''} ${selectedSaleIds.has(sale.id) ? 'bg-indigo-50/40' : ''}`}>
-                      <td className="py-3 px-3 text-center">
-                        <input
-                          type="checkbox"
-                          checked={selectedSaleIds.has(sale.id)}
-                          onChange={() => handleToggleSelectSale(sale.id)}
-                          className="w-4 h-4 rounded-md border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
-                        />
-                      </td>
+                      {isManagerOrOwner && (
+                        <td className="py-3 px-3 text-center">
+                          <input
+                            type="checkbox"
+                            checked={selectedSaleIds.has(sale.id)}
+                            onChange={() => handleToggleSelectSale(sale.id)}
+                            className="w-4 h-4 rounded-md border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                          />
+                        </td>
+                      )}
 
                       <td className="py-3 px-4">
                         <button
@@ -1117,34 +1123,36 @@ export const SaleHistoryManager: React.FC<SaleHistoryManagerProps> = ({
                             </button>
                           )}
 
-                          <button
-                            type="button"
-                            disabled={!canDeleteSale}
-                            onClick={() => {
-                              if (!canDeleteSale) {
-                                showToast(
-                                  `Posted invoice #${sale.invoiceNumber} cannot be deleted directly. Process a Refund first.`,
-                                  'error'
-                                );
-                                return;
+                          {isManagerOrOwner && (
+                            <button
+                              type="button"
+                              disabled={!canDeleteSale}
+                              onClick={() => {
+                                if (!canDeleteSale) {
+                                  showToast(
+                                    `Posted invoice #${sale.invoiceNumber} cannot be deleted directly. Process a Refund first.`,
+                                    'error'
+                                  );
+                                  return;
+                                }
+                                setSaleToDelete(sale);
+                                setRestockOnDelete(false);
+                              }}
+                              className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-bold rounded-lg border transition-all shadow-2xs ${
+                                canDeleteSale
+                                  ? 'bg-rose-50 hover:bg-rose-100 text-rose-700 hover:text-rose-900 border-rose-200 cursor-pointer hover:shadow-xs'
+                                  : 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed opacity-60'
+                              }`}
+                              title={
+                                canDeleteSale
+                                  ? 'Delete this refunded/voided/demo invoice log from history'
+                                  : 'Active posted invoice protected (Odoo audit lock) — Process Refund first'
                               }
-                              setSaleToDelete(sale);
-                              setRestockOnDelete(false);
-                            }}
-                            className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-bold rounded-lg border transition-all shadow-2xs ${
-                              canDeleteSale
-                                ? 'bg-rose-50 hover:bg-rose-100 text-rose-700 hover:text-rose-900 border-rose-200 cursor-pointer hover:shadow-xs'
-                                : 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed opacity-60'
-                            }`}
-                            title={
-                              canDeleteSale
-                                ? 'Delete this refunded/voided/demo invoice log from history'
-                                : 'Active posted invoice protected (Odoo audit lock) — Process Refund first'
-                            }
-                          >
-                            <Trash2 className={`w-3.5 h-3.5 ${canDeleteSale ? 'text-rose-600' : 'text-slate-400'}`} />
-                            <span>Delete</span>
-                          </button>
+                            >
+                              <Trash2 className={`w-3.5 h-3.5 ${canDeleteSale ? 'text-rose-600' : 'text-slate-400'}`} />
+                              <span>Delete</span>
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>

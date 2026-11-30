@@ -56,6 +56,18 @@ import { FacebookPostPreview } from './FacebookPostPreview';
 import { PosLiveScannerModal } from '../pos/PosLiveScannerModal';
 import { detectProductKind, isPhoneProduct, buildProductVisualPrompt, getCuratedCommercialPhoto } from '../../data/categoryTaxonomy';
 import { authenticatedFetch } from '../../utils/apiClient';
+import {
+  DEFAULT_MARKETING_TEXT_MODEL,
+  DEFAULT_MARKETING_IMAGE_MODEL,
+  MARKETING_TEXT_MODELS,
+  MARKETING_IMAGE_MODELS,
+  OPENAI_CHAT_DEFAULT,
+  OPENAI_CHAT_FLAGSHIP,
+  OPENAI_IMAGE_DEFAULT,
+  GEMINI_IMAGE_DEFAULT,
+  normalizeMarketingTextModel,
+  normalizeGeminiImageModel,
+} from '../../config/aiModels';
 
 interface SocialMediaMarketingProps {
   products: Product[];
@@ -85,7 +97,7 @@ const DEFAULT_SOCIAL_STATE: SocialMarketingState = {
   // Step 2: Media Management
   mediaGallery: [],
   aiImagePrompt: '',
-  selectedImageModel: 'gemini-3.1-flash-image-preview',
+  selectedImageModel: DEFAULT_MARKETING_IMAGE_MODEL,
   isGeneratingAiImage: false,
   isEditingAiImage: false,
   referenceImageUrl: null,
@@ -97,7 +109,7 @@ const DEFAULT_SOCIAL_STATE: SocialMarketingState = {
   trainingFileName: '',
   promptInstruction: 'Make it sound exciting and mention a Thingyan festival discount with free tempered glass and 1-year warranty.',
   aiTone: 'exciting_retail',
-  selectedModel: 'gpt-4o-mini',
+  selectedModel: DEFAULT_MARKETING_TEXT_MODEL,
   isGeneratingCopy: false,
 
   // Step 4: Draft & Preview Console
@@ -149,7 +161,11 @@ export const SocialMediaMarketing: React.FC<SocialMediaMarketingProps> = ({
           return item;
         });
       }
-      return saved;
+      return {
+        ...saved,
+        selectedModel: normalizeMarketingTextModel(saved.selectedModel, DEFAULT_MARKETING_TEXT_MODEL),
+        selectedImageModel: normalizeGeminiImageModel(saved.selectedImageModel, DEFAULT_MARKETING_IMAGE_MODEL),
+      };
     }
 
     return { ...DEFAULT_SOCIAL_STATE };
@@ -512,7 +528,7 @@ export const SocialMediaMarketing: React.FC<SocialMediaMarketingProps> = ({
         body: JSON.stringify({
           product: selectedProduct,
           prompt: socialState.aiImagePrompt,
-          model: socialState.selectedImageModel || 'dall-e-3',
+          model: normalizeGeminiImageModel(socialState.selectedImageModel, OPENAI_IMAGE_DEFAULT),
           settings,
           referenceImageUrl: socialState.referenceImageUrl,
         }),
@@ -579,7 +595,7 @@ export const SocialMediaMarketing: React.FC<SocialMediaMarketingProps> = ({
         body: JSON.stringify({
           image: targetImageForEdit.url,
           prompt: promptToUse,
-          model: socialState.selectedImageModel || 'gemini-3.1-flash-image-preview',
+          model: normalizeGeminiImageModel(socialState.selectedImageModel, GEMINI_IMAGE_DEFAULT),
           product: selectedProduct,
         }),
       });
@@ -588,7 +604,7 @@ export const SocialMediaMarketing: React.FC<SocialMediaMarketingProps> = ({
       if (data.success && data.imageUrl) {
         setEditedImageResult(data.imageUrl);
         playSuccessBeep();
-        showToast('success', `Image edited successfully with ${data.engine || 'Gemini 3.1 Flash'}!`);
+        showToast('success', `Image edited successfully with ${data.engine || GEMINI_IMAGE_DEFAULT}!`);
       } else {
         throw new Error(data.error || 'Failed to edit image with AI.');
       }
@@ -678,7 +694,7 @@ export const SocialMediaMarketing: React.FC<SocialMediaMarketingProps> = ({
           trainingText: socialState.trainingText,
           promptInstruction: socialState.promptInstruction,
           tone: socialState.aiTone,
-          model: socialState.selectedModel || 'gpt-4o-mini',
+          model: normalizeMarketingTextModel(socialState.selectedModel, DEFAULT_MARKETING_TEXT_MODEL),
           settings,
         }),
       });
@@ -692,7 +708,7 @@ export const SocialMediaMarketing: React.FC<SocialMediaMarketingProps> = ({
           draftCaption: data.caption,
           lastEditedAt: new Date().toISOString(),
         }));
-        showToast('success', `Generated high-converting ad copy with ${data.model || socialState.selectedModel || 'gpt-4o-mini'}!`);
+        showToast('success', `Generated high-converting ad copy with ${data.model || normalizeMarketingTextModel(socialState.selectedModel)}!`);
       } else {
         throw new Error(data.error || 'Failed to generate ad copy.');
       }
@@ -752,7 +768,6 @@ export const SocialMediaMarketing: React.FC<SocialMediaMarketingProps> = ({
           caption: socialState.draftCaption,
           selectedImages: selectedMediaItems.map(m => m.url),
           pageId: settings.socialMediaConfig?.pageId,
-          pageAccessToken: settings.socialMediaConfig?.pageAccessToken,
           settings,
         }),
       });
@@ -1347,7 +1362,7 @@ export const SocialMediaMarketing: React.FC<SocialMediaMarketingProps> = ({
                     <label
                       htmlFor="image-model-radio-gemini"
                       className={`relative p-2.5 rounded-xl border cursor-pointer transition-all ${
-                        (socialState.selectedImageModel || 'gemini-3.1-flash-image-preview') === 'gemini-3.1-flash-image-preview'
+                        normalizeGeminiImageModel(socialState.selectedImageModel) === GEMINI_IMAGE_DEFAULT
                           ? 'bg-gradient-to-br from-indigo-50/95 to-purple-50/90 dark:from-indigo-950/70 dark:to-purple-950/60 border-indigo-500 shadow-xs ring-2 ring-indigo-500/50'
                           : 'bg-white dark:bg-slate-800/90 border-slate-200 dark:border-slate-700 hover:border-slate-300 dark:hover:border-slate-600'
                       }`}
@@ -1358,14 +1373,14 @@ export const SocialMediaMarketing: React.FC<SocialMediaMarketingProps> = ({
                             id="image-model-radio-gemini"
                             type="radio"
                             name="ai-image-model-selection"
-                            value="gemini-3.1-flash-image-preview"
-                            checked={(socialState.selectedImageModel || 'gemini-3.1-flash-image-preview') === 'gemini-3.1-flash-image-preview'}
-                            onChange={() => setSocialState(prev => ({ ...prev, selectedImageModel: 'gemini-3.1-flash-image-preview' }))}
+                            value={GEMINI_IMAGE_DEFAULT}
+                            checked={normalizeGeminiImageModel(socialState.selectedImageModel) === GEMINI_IMAGE_DEFAULT}
+                            onChange={() => setSocialState(prev => ({ ...prev, selectedImageModel: GEMINI_IMAGE_DEFAULT }))}
                             className="w-3.5 h-3.5 text-indigo-600 border-slate-300 focus:ring-indigo-500 shrink-0"
                           />
                           <span className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1 shrink-0 whitespace-nowrap">
                             <Sparkles className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
-                            gemini-3.1-flash-image
+                            {GEMINI_IMAGE_DEFAULT}
                           </span>
                         </div>
                         <span className="text-[10px] px-1.5 py-0.5 rounded font-bold bg-indigo-600 text-white shadow-2xs shrink-0 whitespace-nowrap">
@@ -1380,7 +1395,7 @@ export const SocialMediaMarketing: React.FC<SocialMediaMarketingProps> = ({
                     <label
                       htmlFor="image-model-radio-dalle3"
                       className={`relative p-2.5 rounded-xl border cursor-pointer transition-all ${
-                        socialState.selectedImageModel === 'dall-e-3'
+                        socialState.selectedImageModel === OPENAI_IMAGE_DEFAULT
                           ? 'bg-indigo-50/90 dark:bg-indigo-950/60 border-indigo-500 shadow-xs ring-1 ring-indigo-500/50'
                           : 'bg-white dark:bg-slate-800/90 border-slate-200 dark:border-slate-700 hover:border-slate-300 dark:hover:border-slate-600'
                       }`}
@@ -1391,14 +1406,14 @@ export const SocialMediaMarketing: React.FC<SocialMediaMarketingProps> = ({
                             id="image-model-radio-dalle3"
                             type="radio"
                             name="ai-image-model-selection"
-                            value="dall-e-3"
-                            checked={socialState.selectedImageModel === 'dall-e-3'}
-                            onChange={() => setSocialState(prev => ({ ...prev, selectedImageModel: 'dall-e-3' }))}
+                            value={OPENAI_IMAGE_DEFAULT}
+                            checked={socialState.selectedImageModel === OPENAI_IMAGE_DEFAULT}
+                            onChange={() => setSocialState(prev => ({ ...prev, selectedImageModel: OPENAI_IMAGE_DEFAULT }))}
                             className="w-3.5 h-3.5 text-indigo-600 border-slate-300 focus:ring-indigo-500 shrink-0"
                           />
                           <span className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1 shrink-0 whitespace-nowrap">
                             <Sparkles className="w-3 h-3 text-indigo-500 shrink-0" />
-                            dall-e-3
+                            {OPENAI_IMAGE_DEFAULT}
                           </span>
                         </div>
                         <span className="text-[10px] px-1.5 py-0.5 rounded font-medium bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 shrink-0 whitespace-nowrap">
@@ -1416,14 +1431,15 @@ export const SocialMediaMarketing: React.FC<SocialMediaMarketingProps> = ({
                     <span className="text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0">Engine / Model:</span>
                     <select
                       id="ai-image-model-select"
-                      value={socialState.selectedImageModel || 'gemini-3.1-flash-image-preview'}
+                      value={normalizeGeminiImageModel(socialState.selectedImageModel)}
                       onChange={(e) => setSocialState(prev => ({ ...prev, selectedImageModel: e.target.value }))}
                       className="w-full sm:flex-1 px-2.5 py-1.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-medium text-slate-900 dark:text-slate-100 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
                     >
-                      <option value="gemini-3.1-flash-image-preview">gemini-3.1-flash-image-preview — Google Gemini (Recommended • Create & Text-Prompted Image Editing)</option>
-                      <option value="dall-e-3">dall-e-3 — Pro / High-Quality (Ultra-detailed 1024x1024 Commercial)</option>
-                      <option value="dall-e-2">dall-e-2 — Fast / Budget (Standard 1024x1024 Commercial)</option>
-                      <option value="flux-turbo">flux-turbo — Real-Time / Instant (Ultra-Fast Studio Photography)</option>
+                      {MARKETING_IMAGE_MODELS.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.name} — {m.badge} ({m.description})
+                        </option>
+                      ))}
                     </select>
                   </div>
                 </div>
@@ -1754,7 +1770,7 @@ export const SocialMediaMarketing: React.FC<SocialMediaMarketingProps> = ({
                   <label
                     htmlFor="model-radio-gpt-4o-mini"
                     className={`relative p-2.5 rounded-xl border cursor-pointer transition-all ${
-                      (socialState.selectedModel || 'gpt-4o-mini') === 'gpt-4o-mini'
+                      normalizeMarketingTextModel(socialState.selectedModel) === OPENAI_CHAT_DEFAULT
                         ? 'bg-blue-50/90 dark:bg-blue-950/60 border-blue-500 shadow-xs ring-1 ring-blue-500/50'
                         : 'bg-white dark:bg-slate-800/90 border-slate-200 dark:border-slate-700 hover:border-slate-300 dark:hover:border-slate-600'
                     }`}
@@ -1765,14 +1781,14 @@ export const SocialMediaMarketing: React.FC<SocialMediaMarketingProps> = ({
                           id="model-radio-gpt-4o-mini"
                           type="radio"
                           name="ai-model-selection"
-                          value="gpt-4o-mini"
-                          checked={(socialState.selectedModel || 'gpt-4o-mini') === 'gpt-4o-mini'}
-                          onChange={() => setSocialState(prev => ({ ...prev, selectedModel: 'gpt-4o-mini' }))}
+                          value={OPENAI_CHAT_DEFAULT}
+                          checked={normalizeMarketingTextModel(socialState.selectedModel) === OPENAI_CHAT_DEFAULT}
+                          onChange={() => setSocialState(prev => ({ ...prev, selectedModel: OPENAI_CHAT_DEFAULT }))}
                           className="w-3.5 h-3.5 text-blue-600 border-slate-300 focus:ring-blue-500 shrink-0"
                         />
                         <span className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1 shrink-0 whitespace-nowrap">
                           <Zap className="w-3 h-3 text-amber-500 shrink-0" />
-                          gpt-4o-mini
+                          {OPENAI_CHAT_DEFAULT}
                         </span>
                       </div>
                       <span className="text-[10px] px-1.5 py-0.5 rounded font-medium bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 shrink-0 whitespace-nowrap">
@@ -1785,9 +1801,9 @@ export const SocialMediaMarketing: React.FC<SocialMediaMarketingProps> = ({
                   </label>
 
                   <label
-                    htmlFor="model-radio-gpt-5"
+                    htmlFor="model-radio-gpt-4o"
                     className={`relative p-2.5 rounded-xl border cursor-pointer transition-all ${
-                      socialState.selectedModel === 'gpt-5'
+                      normalizeMarketingTextModel(socialState.selectedModel) === OPENAI_CHAT_FLAGSHIP
                         ? 'bg-indigo-50/90 dark:bg-indigo-950/60 border-indigo-500 shadow-xs ring-1 ring-indigo-500/50'
                         : 'bg-white dark:bg-slate-800/90 border-slate-200 dark:border-slate-700 hover:border-slate-300 dark:hover:border-slate-600'
                     }`}
@@ -1795,17 +1811,17 @@ export const SocialMediaMarketing: React.FC<SocialMediaMarketingProps> = ({
                     <div className="flex items-center justify-between gap-1.5">
                       <div className="flex items-center gap-1.5 min-w-0">
                         <input
-                          id="model-radio-gpt-5"
+                          id="model-radio-gpt-4o"
                           type="radio"
                           name="ai-model-selection"
-                          value="gpt-5"
-                          checked={socialState.selectedModel === 'gpt-5'}
-                          onChange={() => setSocialState(prev => ({ ...prev, selectedModel: 'gpt-5' }))}
+                          value={OPENAI_CHAT_FLAGSHIP}
+                          checked={normalizeMarketingTextModel(socialState.selectedModel) === OPENAI_CHAT_FLAGSHIP}
+                          onChange={() => setSocialState(prev => ({ ...prev, selectedModel: OPENAI_CHAT_FLAGSHIP }))}
                           className="w-3.5 h-3.5 text-indigo-600 border-slate-300 focus:ring-indigo-500 shrink-0"
                         />
                         <span className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1 shrink-0 whitespace-nowrap">
                           <Sparkles className="w-3 h-3 text-indigo-500 shrink-0" />
-                          gpt-5
+                          {OPENAI_CHAT_FLAGSHIP}
                         </span>
                       </div>
                       <span className="text-[10px] px-1.5 py-0.5 rounded font-medium bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 shrink-0 whitespace-nowrap">
@@ -1813,7 +1829,7 @@ export const SocialMediaMarketing: React.FC<SocialMediaMarketingProps> = ({
                       </span>
                     </div>
                     <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 pl-5 leading-tight">
-                      Deep reasoning, high-converting persuasive hooks & viral phrasing.
+                      Flagship creativity, persuasive hooks & viral bilingual phrasing.
                     </p>
                   </label>
                 </div>
@@ -1823,15 +1839,15 @@ export const SocialMediaMarketing: React.FC<SocialMediaMarketingProps> = ({
                   <span className="text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0">Dropdown Select:</span>
                   <select
                     id="ai-model-select"
-                    value={socialState.selectedModel || 'gpt-4o-mini'}
+                    value={normalizeMarketingTextModel(socialState.selectedModel)}
                     onChange={(e) => setSocialState(prev => ({ ...prev, selectedModel: e.target.value }))}
                     className="w-full sm:flex-1 px-2.5 py-1.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-medium text-slate-900 dark:text-slate-100 focus:outline-hidden focus:ring-2 focus:ring-blue-500"
                   >
-                    <option value="gpt-5.6-luna">gpt-5.6-luna — Frontier Speed / Cost-Efficient (Recommended)</option>
-                    <option value="gpt-5.6">gpt-5.6 — Frontier Intelligence (Highest Converting)</option>
-                    <option value="gpt-5">gpt-5 — Pro / High-Quality (Deep Reasoning & Copywriting)</option>
-                    <option value="gpt-4o-mini">gpt-4o-mini — Legacy Fast / Budget</option>
-                    <option value="gpt-4o">gpt-4o — Legacy Balanced Flagship</option>
+                    {MARKETING_TEXT_MODELS.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.name} — {m.badge} ({m.description})
+                      </option>
+                    ))}
                   </select>
                 </div>
               </div>
@@ -2155,7 +2171,7 @@ export const SocialMediaMarketing: React.FC<SocialMediaMarketingProps> = ({
                   <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
                     <span>AI Image Studio & Editor</span>
                     <span className="text-[10px] px-2 py-0.5 rounded-full font-bold bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300">
-                      gemini-3.1-flash-image-preview
+                      {GEMINI_IMAGE_DEFAULT}
                     </span>
                   </h3>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">

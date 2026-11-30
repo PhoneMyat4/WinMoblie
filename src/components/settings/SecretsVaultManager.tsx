@@ -25,8 +25,16 @@ import {
   FileDown
 } from 'lucide-react';
 import { exportGptCostComparisonPdf } from '../../utils/gptCostPdfExport';
-import { ShopSecretsConfig, CustomSecretItem, SecretCategory, ShopSettings } from '../../types';
+import { ShopSecretsConfig, OwnerSecretsVault, CustomSecretItem, SecretCategory, ShopSettings } from '../../types';
 import { authenticatedFetch } from '../../utils/apiClient';
+import { firestoreSync } from '../../services/firestoreSyncService';
+import {
+  SECRET_VAULT_AI_MODELS,
+  DEFAULT_COPILOT_MODEL,
+  DEFAULT_TELEGRAM_MODEL,
+  GEMINI_TEXT_DEFAULT,
+  normalizeAiChatModel,
+} from '../../config/aiModels';
 
 interface SecretsVaultManagerProps {
   formData: ShopSettings;
@@ -100,8 +108,26 @@ export const SecretsVaultManager: React.FC<SecretsVaultManagerProps> = ({
   const [secretFormError, setSecretFormError] = useState<string | null>(null);
   const [pendingDeleteSecret, setPendingDeleteSecret] = useState<{ id: string; name: string } | null>(null);
 
-  // Fetch server env status on mount
+  const isOwner = firestoreSync.isCurrentUserOwner();
+
+  // Sensitive secrets held strictly in Owner React memory (never persisted to localStorage or settings/global)
+  const [vaultSecrets, setVaultSecrets] = useState<OwnerSecretsVault>({
+    fbPageId: formData.socialMediaConfig?.pageId || formData.secrets?.fbPageId || '',
+    fbPageAccessToken: '',
+    telegramBotToken: '',
+    telegramChatId: '',
+    telegramSecretToken: '',
+    customWebhookUrl: '',
+    customWebhookSecret: '',
+    customSecrets: [],
+  });
+  const [loadingVault, setLoadingVault] = useState<boolean>(false);
+  const [savingVault, setSavingVault] = useState<boolean>(false);
+  const [vaultNotice, setVaultNotice] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+
+  // Fetch server env status & Owner-only Firestore vault on mount
   const fetchEnvStatus = async () => {
+    if (!isOwner) return;
     setLoadingStatus(true);
     try {
       const res = await authenticatedFetch('/api/secrets/status');
@@ -119,47 +145,129 @@ export const SecretsVaultManager: React.FC<SecretsVaultManagerProps> = ({
     }
   };
 
-  useEffect(() => {
-    fetchEnvStatus();
-  }, []);
+  const loadOwnerVault = async () => {
+    if (!isOwner) return;
+    setLoadingVault(true);
+    try {
+      const remoteVault = await firestoreSync.fetchOwnerSecretsVault();
+      if (remoteVault) {
+        setVaultSecrets((prev) => ({
+          ...prev,
+          ...remoteVault,
+          fbPageId: remoteVault.fbPageId || formData.socialMediaConfig?.pageId || formData.secrets?.fbPageId || '',
+          customSecrets: Array.isArray(remoteVault.customSecrets) ? remoteVault.customSecrets : [],
+        }));
+      }
+    } catch (err: any) {
+      setVaultNotice({
+        type: 'error',
+        message: err?.message || 'Unable to load Owner Secrets Vault from Firestore.',
+      });
+    } finally {
+      setLoadingVault(false);
+    }
+  };
 
-  const secrets: ShopSecretsConfig = formData.secrets || {
-    openAiApiKey: '',
-    geminiApiKey: '',
-    fbPageId: formData.socialMediaConfig?.pageId || '',
-    fbPageAccessToken: formData.socialMediaConfig?.pageAccessToken || '',
-    telegramBotToken: '',
-    telegramChatId: '',
-    telegramSecretToken: '',
-    customWebhookUrl: '',
-    customWebhookSecret: '',
-    customSecrets: [],
+  useEffect(() => {
+    if (!isOwner) return;
+    fetchEnvStatus();
+    loadOwnerVault();
+  }, [isOwner]);
+
+  const secrets: ShopSecretsConfig = {
+    chatAssistantModel: formData.secrets?.chatAssistantModel,
+    telegramBotModel: formData.secrets?.telegramBotModel,
+    fbPageId: vaultSecrets.fbPageId ?? formData.socialMediaConfig?.pageId ?? formData.secrets?.fbPageId ?? '',
+    fbPageAccessToken: vaultSecrets.fbPageAccessToken || '',
+    telegramBotToken: vaultSecrets.telegramBotToken || '',
+    telegramChatId: vaultSecrets.telegramChatId || '',
+    telegramSecretToken: vaultSecrets.telegramSecretToken || '',
+    customWebhookUrl: vaultSecrets.customWebhookUrl || '',
+    customWebhookSecret: vaultSecrets.customWebhookSecret || '',
+    customSecrets: vaultSecrets.customSecrets || [],
   };
 
   const updateSecrets = (updated: Partial<ShopSecretsConfig>) => {
-    setFormData((prev) => {
-      const currentSecrets = prev.secrets || {};
-      const newSecrets = { ...currentSecrets, ...updated };
-      // Strictly prevent storing AI API keys on the frontend
-      delete (newSecrets as any).openAiApiKey;
-      delete (newSecrets as any).geminiApiKey;
+    // 1. Sensitive credentials stay strictly in Owner-only React state (never formData / localStorage)
+    const vaultPatch: Partial<OwnerSecretsVault> = {};
+    if (updated.fbPageId !== undefined) vaultPatch.fbPageId = updated.fbPageId;
+    if (updated.fbPageAccessToken !== undefined) vaultPatch.fbPageAccessToken = updated.fbPageAccessToken;
+    if (updated.telegramBotToken !== undefined) vaultPatch.telegramBotToken = updated.telegramBotToken;
+    if (updated.telegramChatId !== undefined) vaultPatch.telegramChatId = updated.telegramChatId;
+    if (updated.telegramSecretToken !== undefined) vaultPatch.telegramSecretToken = updated.telegramSecretToken;
+    if (updated.customWebhookUrl !== undefined) vaultPatch.customWebhookUrl = updated.customWebhookUrl;
+    if (updated.customWebhookSecret !== undefined) vaultPatch.customWebhookSecret = updated.customWebhookSecret;
+    if (updated.customSecrets !== undefined) vaultPatch.customSecrets = updated.customSecrets;
 
-      // Keep socialMediaConfig in sync if FB credentials are updated
-      let newSocialConfig = prev.socialMediaConfig;
-      if (updated.fbPageId !== undefined || updated.fbPageAccessToken !== undefined) {
-        newSocialConfig = {
-          ...(prev.socialMediaConfig || { defaultImageGenerator: 'dalle-3', defaultTone: 'promotional', autoPublishEnabled: true }),
-          ...(updated.fbPageId !== undefined ? { pageId: updated.fbPageId } : {}),
-          ...(updated.fbPageAccessToken !== undefined ? { pageAccessToken: updated.fbPageAccessToken } : {}),
+    if (Object.keys(vaultPatch).length > 0) {
+      setVaultSecrets((prev) => ({ ...prev, ...vaultPatch }));
+    }
+
+    // 2. Only non-secret preferences (AI model IDs & public FB Page ID) are kept in global ShopSettings
+    const hasNonSecretUpdate =
+      updated.chatAssistantModel !== undefined ||
+      updated.telegramBotModel !== undefined ||
+      updated.fbPageId !== undefined;
+
+    if (hasNonSecretUpdate) {
+      setFormData((prev) => {
+        const nextSafeSecrets: ShopSecretsConfig = {
+          ...(prev.secrets?.chatAssistantModel ? { chatAssistantModel: prev.secrets.chatAssistantModel } : {}),
+          ...(prev.secrets?.telegramBotModel ? { telegramBotModel: prev.secrets.telegramBotModel } : {}),
+          ...(prev.secrets?.fbPageId ? { fbPageId: prev.secrets.fbPageId } : {}),
+          ...(updated.chatAssistantModel !== undefined ? { chatAssistantModel: updated.chatAssistantModel } : {}),
+          ...(updated.telegramBotModel !== undefined ? { telegramBotModel: updated.telegramBotModel } : {}),
+          ...(updated.fbPageId !== undefined ? { fbPageId: updated.fbPageId } : {}),
         };
-      }
 
-      return {
-        ...prev,
-        secrets: newSecrets,
-        ...(newSocialConfig ? { socialMediaConfig: newSocialConfig } : {}),
-      };
-    });
+        let newSocialConfig = prev.socialMediaConfig;
+        if (updated.fbPageId !== undefined) {
+          const { pageAccessToken: _stripToken, ...restSocial } = prev.socialMediaConfig || {
+            defaultImageGenerator: 'dalle-3',
+            defaultTone: 'promotional',
+            autoPublishEnabled: true,
+          };
+          newSocialConfig = {
+            ...restSocial,
+            pageId: updated.fbPageId,
+          };
+        }
+
+        return {
+          ...prev,
+          secrets: nextSafeSecrets,
+          ...(newSocialConfig ? { socialMediaConfig: newSocialConfig } : {}),
+        };
+      });
+    }
+  };
+
+  const handleSaveVault = async () => {
+    if (!isOwner) return;
+    setSavingVault(true);
+    setVaultNotice(null);
+    try {
+      await firestoreSync.saveOwnerSecretsVault({
+        ...vaultSecrets,
+        fbPageId: secrets.fbPageId || '',
+      });
+      await authenticatedFetch('/api/secrets/invalidate-cache', { method: 'POST' }).catch(() => {});
+      if (onSave) {
+        onSave();
+      }
+      setVaultNotice({
+        type: 'success',
+        message: 'Secrets saved to Owner-only Firestore Vault (/private_secrets/vault). Cashier browsers never receive these keys.',
+      });
+      setTimeout(() => setVaultNotice(null), 4500);
+    } catch (err: any) {
+      setVaultNotice({
+        type: 'error',
+        message: err?.message || 'Failed to save Secrets Vault. Ensure you are signed in as Store Owner.',
+      });
+    } finally {
+      setSavingVault(false);
+    }
   };
 
   const copyToClipboard = (text: string, identifier: string) => {
@@ -179,12 +287,13 @@ export const SecretsVaultManager: React.FC<SecretsVaultManagerProps> = ({
   // Live Test Handlers (Authenticated & strictly reading server .env)
   const testOpenAiKey = async () => {
     setTestStates((prev) => ({ ...prev, openai: { loading: true } }));
+    const normalizedChatModel = normalizeAiChatModel(secrets.chatAssistantModel, DEFAULT_COPILOT_MODEL);
     try {
       const res = await authenticatedFetch('/api/secrets/test-openai', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          model: secrets.chatAssistantModel || 'gpt-4o-mini',
+          model: normalizedChatModel,
         }),
       });
       const data = await res.json();
@@ -194,7 +303,7 @@ export const SecretsVaultManager: React.FC<SecretsVaultManagerProps> = ({
           openai: {
             loading: false,
             success: true,
-            message: `OpenAI key verified from server .env! Model: ${data.model || secrets.chatAssistantModel || 'gpt-4o-mini'} (${data.latencyMs || 120}ms)`,
+            message: `OpenAI key verified from server .env! Model: ${data.model || normalizedChatModel} (${data.latencyMs || 120}ms)`,
           },
         }));
       } else {
@@ -230,7 +339,7 @@ export const SecretsVaultManager: React.FC<SecretsVaultManagerProps> = ({
           gemini: {
             loading: false,
             success: true,
-            message: `Google Gemini API key verified from server .env! Model: ${data.model || 'gemini-flash-latest'} (${data.latencyMs || 180}ms)`,
+            message: `Google Gemini API key verified from server .env! Model: ${data.model || GEMINI_TEXT_DEFAULT} (${data.latencyMs || 180}ms)`,
           },
         }));
       } else {
@@ -259,7 +368,7 @@ export const SecretsVaultManager: React.FC<SecretsVaultManagerProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           pageId: secrets.fbPageId?.trim() || formData.socialMediaConfig?.pageId?.trim(),
-          pageAccessToken: secrets.fbPageAccessToken?.trim() || formData.socialMediaConfig?.pageAccessToken?.trim(),
+          pageAccessToken: secrets.fbPageAccessToken?.trim() || undefined,
         }),
       });
       const data = await res.json();
@@ -299,7 +408,7 @@ export const SecretsVaultManager: React.FC<SecretsVaultManagerProps> = ({
         body: JSON.stringify({
           botToken: secrets.telegramBotToken?.trim(),
           chatId: secrets.telegramChatId?.trim(),
-          model: secrets.telegramBotModel || 'gpt-4o-mini',
+          model: normalizeAiChatModel(secrets.telegramBotModel, DEFAULT_TELEGRAM_MODEL),
         }),
       });
       const data = await res.json();
@@ -439,6 +548,24 @@ export const SecretsVaultManager: React.FC<SecretsVaultManagerProps> = ({
     ...customSecretsList.map((s) => Boolean(s.value)),
   ].filter(Boolean).length;
 
+  if (!isOwner) {
+    return (
+      <div id="secrets-vault-container" className="bg-white rounded-2xl border border-amber-200 p-6 shadow-2xs flex items-start gap-3">
+        <div className="w-10 h-10 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+          <Lock className="w-5 h-5" />
+        </div>
+        <div className="space-y-1">
+          <h3 className="text-sm font-black text-slate-900 uppercase tracking-wider">
+            Owner-Only Secrets Vault
+          </h3>
+          <p className="text-xs text-slate-600 leading-relaxed">
+            Access to Facebook Page tokens, Telegram Bot tokens, Webhook secrets, and payment API keys is restricted exclusively to the Store Owner account. Staff and Cashier terminals never sync or store these credentials.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div id="secrets-vault-container" className="space-y-6">
       {/* Vault Master Card */}
@@ -456,11 +583,11 @@ export const SecretsVaultManager: React.FC<SecretsVaultManagerProps> = ({
                 </h3>
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 border border-amber-200 flex items-center gap-1">
                   <ShieldCheck className="w-3 h-3 text-amber-600" />
-                  {activeKeysCount} Active Secrets
+                  {loadingVault ? 'Loading...' : `${activeKeysCount} Active Secrets`}
                 </span>
               </div>
               <p className="text-xs text-slate-500 mt-0.5">
-                Manage credentials, AI model keys, social media tokens, payment gateways, and custom webhooks
+                Owner-only credentials vault — isolated in Firestore /private_secrets/vault and never synced to Cashier browsers
               </p>
             </div>
           </div>
@@ -469,37 +596,54 @@ export const SecretsVaultManager: React.FC<SecretsVaultManagerProps> = ({
             <button
               type="button"
               id="refresh-env-secrets-btn"
-              onClick={fetchEnvStatus}
-              disabled={loadingStatus}
+              onClick={() => {
+                fetchEnvStatus();
+                loadOwnerVault();
+              }}
+              disabled={loadingStatus || loadingVault}
               className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl transition-colors cursor-pointer disabled:opacity-60"
-              title="Refresh server environment status"
+              title="Refresh server environment & Owner vault"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${loadingStatus ? 'animate-spin text-amber-600' : 'text-slate-600'}`} />
-              <span>Check Server Env</span>
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingStatus || loadingVault ? 'animate-spin text-amber-600' : 'text-slate-600'}`} />
+              <span>Refresh Vault</span>
             </button>
 
-            {onSave && (
-              <button
-                type="button"
-                onClick={onSave}
-                className="flex items-center gap-1.5 px-3.5 py-1.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl transition-colors shadow-xs cursor-pointer"
-              >
-                <Check className="w-3.5 h-3.5 text-emerald-400" />
-                <span>Save Vault</span>
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={handleSaveVault}
+              disabled={savingVault || loadingVault}
+              className="flex items-center gap-1.5 px-3.5 py-1.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl transition-colors shadow-xs cursor-pointer disabled:opacity-60"
+            >
+              <Check className="w-3.5 h-3.5 text-emerald-400" />
+              <span>{savingVault ? 'Saving Vault...' : 'Save Vault'}</span>
+            </button>
           </div>
         </div>
 
+        {vaultNotice && (
+          <div className={`p-3 rounded-xl border text-xs flex items-center gap-2 ${
+            vaultNotice.type === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+              : 'bg-rose-50 border-rose-200 text-rose-900'
+          }`}>
+            {vaultNotice.type === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            ) : (
+              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+            )}
+            <span>{vaultNotice.message}</span>
+          </div>
+        )}
+
         {/* Security & Priority Guidance Banner */}
-        <div className="p-3.5 bg-slate-50 border border-slate-200/80 rounded-xl text-xs text-slate-600 flex items-start gap-2.5">
-          <Lock className="w-4 h-4 text-slate-500 shrink-0 mt-0.5" />
+        <div className="p-3.5 bg-emerald-50/70 border border-emerald-200/80 rounded-xl text-xs text-emerald-900 flex items-start gap-2.5">
+          <Lock className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
           <div className="space-y-1">
-            <p className="font-semibold text-slate-800">
-              Zero-Exposure Client Storage & Seamless Server Fallback:
+            <p className="font-semibold text-emerald-950">
+              Owner-Only Isolated Storage (Zero Cashier &amp; localStorage Exposure):
             </p>
-            <p className="text-[11px] text-slate-500 leading-relaxed">
-              Secrets configured here are stored locally in your browser storage and synchronized across your authorized store sessions. If an environment variable is defined in the server container (<code className="bg-slate-200/70 px-1 py-0.2 rounded font-mono text-[10px]">.env</code>), it automatically acts as the baseline default until you specify a custom key here.
+            <p className="text-[11px] text-emerald-800 leading-relaxed">
+              Credentials saved here are stored exclusively in the Owner-only Firestore Vault (<code className="bg-white/80 px-1 py-0.2 rounded font-mono text-[10px]">private_secrets/vault</code>) enforced by <code className="bg-white/80 px-1 py-0.2 rounded font-mono text-[10px]">isOwner()</code> rules. They are never written to <code className="bg-white/80 px-1 py-0.2 rounded font-mono text-[10px]">settings/global</code> or browser <code className="bg-white/80 px-1 py-0.2 rounded font-mono text-[10px]">localStorage</code>. Server environment variables (<code className="bg-white/80 px-1 py-0.2 rounded font-mono text-[10px]">.env</code>) take precedence when configured.
             </p>
           </div>
         </div>
@@ -558,24 +702,21 @@ export const SecretsVaultManager: React.FC<SecretsVaultManagerProps> = ({
                   <span className="text-[9px] text-slate-400">Can also change in chat header</span>
                 </div>
                 <select
-                  value={secrets.chatAssistantModel || 'gpt-5.6-luna'}
+                  value={normalizeAiChatModel(secrets.chatAssistantModel, DEFAULT_COPILOT_MODEL)}
                   onChange={(e) => updateSecrets({ chatAssistantModel: e.target.value })}
                   className="w-full px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-900 focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-all cursor-pointer"
                 >
-                  <option value="gpt-5.6-luna">GPT-5.6 Luna (Fastest & Most Cost-Efficient for Store Operations)</option>
-                  <option value="gpt-5.6-terra">GPT-5.6 Terra (Balanced Speed & Depth for POS Inventory & Sales)</option>
-                  <option value="gpt-5.6-sol">GPT-5.6 Sol (Frontier Intelligence Flagship - Deep Reasoning)</option>
-                  <option value="gpt-5.6">GPT-5.6 Frontier (Maximum Intelligence Scale)</option>
-                  <option value="gpt-5">GPT-5 Flagship (Foundational Intelligence)</option>
-                  <option value="o3-mini">o3-mini (Deep reasoning for intricate POS & financial analysis)</option>
-                  <option value="gpt-4o-mini">GPT-4o mini (Legacy: Fast, responsive & economical)</option>
-                  <option value="gpt-4o">GPT-4o (Legacy Omni Flagship)</option>
+                  {SECRET_VAULT_AI_MODELS.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name} ({m.description})
+                    </option>
+                  ))}
                 </select>
                 <div className="flex items-center gap-1.5 pt-0.5">
                   <input
                     type="text"
-                    placeholder="Or type custom model ID (e.g. gpt-5.6-luna)..."
-                    value={['gpt-5.6-luna', 'gpt-5.6-terra', 'gpt-5.6-sol', 'gpt-5.6', 'gpt-5', 'o3-mini', 'gpt-4o-mini', 'gpt-4o'].includes(secrets.chatAssistantModel || '') ? '' : (secrets.chatAssistantModel || '')}
+                    placeholder={`Or type custom model ID (e.g. ${DEFAULT_COPILOT_MODEL})...`}
+                    value={SECRET_VAULT_AI_MODELS.some((m) => m.id === normalizeAiChatModel(secrets.chatAssistantModel, DEFAULT_COPILOT_MODEL)) ? '' : (secrets.chatAssistantModel || '')}
                     onChange={(e) => {
                       if (e.target.value.trim()) {
                         updateSecrets({ chatAssistantModel: e.target.value.trim() });
@@ -603,7 +744,7 @@ export const SecretsVaultManager: React.FC<SecretsVaultManagerProps> = ({
                   title="Download full PDF cost estimate and comparison table"
                 >
                   <FileDown className="w-3.5 h-3.5 text-emerald-600" />
-                  <span>Download GPT-5 vs GPT-4 Cost Report (PDF)</span>
+                  <span>Download AI Model Cost Report (PDF)</span>
                 </button>
 
                 <button
@@ -861,24 +1002,21 @@ export const SecretsVaultManager: React.FC<SecretsVaultManagerProps> = ({
                   <span className="text-[9px] text-sky-600 font-mono">Telegram /model</span>
                 </div>
                 <select
-                  value={secrets.telegramBotModel || 'gpt-5.6-luna'}
+                  value={normalizeAiChatModel(secrets.telegramBotModel, DEFAULT_TELEGRAM_MODEL)}
                   onChange={(e) => updateSecrets({ telegramBotModel: e.target.value })}
                   className="w-full px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-900 focus:ring-2 focus:ring-sky-500/20 focus:border-sky-500 transition-all cursor-pointer"
                 >
-                  <option value="gpt-5.6-luna">GPT-5.6 Luna (Fastest & Most Cost-Efficient for High-Volume Workloads)</option>
-                  <option value="gpt-5.6-terra">GPT-5.6 Terra (Balanced Speed & Depth for POS Telegram Alerts)</option>
-                  <option value="gpt-5.6-sol">GPT-5.6 Sol (Frontier Intelligence Flagship)</option>
-                  <option value="gpt-5.6">GPT-5.6 Frontier (Maximum Scale Intelligence)</option>
-                  <option value="gpt-5">GPT-5 Flagship (Foundational Intelligence)</option>
-                  <option value="o3-mini">o3-mini (Deep Reasoning for Complex POS Calculations)</option>
-                  <option value="gpt-4o-mini">GPT-4o mini (Legacy: Fast & Low Latency)</option>
-                  <option value="gpt-4o">GPT-4o (Legacy Omni Flagship)</option>
+                  {SECRET_VAULT_AI_MODELS.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name} ({m.description})
+                    </option>
+                  ))}
                 </select>
                 <div className="flex items-center gap-1.5 pt-0.5">
                   <input
                     type="text"
-                    placeholder="Or type custom model ID (e.g. gpt-5.6-luna)..."
-                    value={['gpt-5.6-luna', 'gpt-5.6-terra', 'gpt-5.6-sol', 'gpt-5.6', 'gpt-5', 'o3-mini', 'gpt-4o-mini', 'gpt-4o'].includes(secrets.telegramBotModel || '') ? '' : (secrets.telegramBotModel || '')}
+                    placeholder={`Or type custom model ID (e.g. ${DEFAULT_TELEGRAM_MODEL})...`}
+                    value={SECRET_VAULT_AI_MODELS.some((m) => m.id === normalizeAiChatModel(secrets.telegramBotModel, DEFAULT_TELEGRAM_MODEL)) ? '' : (secrets.telegramBotModel || '')}
                     onChange={(e) => {
                       if (e.target.value.trim()) {
                         updateSecrets({ telegramBotModel: e.target.value.trim() });

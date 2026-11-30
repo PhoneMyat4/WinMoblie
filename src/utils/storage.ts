@@ -53,6 +53,10 @@ import {
   FocDistributionRecord
 } from '../types';
 import { toMmtDateString } from './formatters';
+import {
+  hasLegacySecretsInSettings,
+  stripSensitiveSecretsFromSettings,
+} from './secretSanitizer';
 import { 
   initialSettings, 
   initialProducts, 
@@ -146,17 +150,92 @@ export const STORAGE_KEYS = {
 
 // Cross-tab broadcast channel for instantaneous reactive tab synchronization
 let tabBroadcastChannel: BroadcastChannel | null = null;
+const memoryStringCache = new Map<string, string>();
+
 try {
   if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
     tabBroadcastChannel = new BroadcastChannel('mobileshop_tab_sync_channel');
+    tabBroadcastChannel.onmessage = (event) => {
+      const updatedKey = event?.data?.key;
+      if (typeof updatedKey === 'string') {
+        memoryStringCache.delete(updatedKey);
+      } else {
+        memoryStringCache.clear();
+      }
+    };
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('storage', (event) => {
+      if (event.key) {
+        memoryStringCache.delete(event.key);
+      } else {
+        memoryStringCache.clear();
+      }
+    });
   }
 } catch {
   // BroadcastChannel unavailable in sandboxed context
 }
 
+// Secondary collections are already persisted in Firestore's IndexedDB persistentLocalCache.
+// Cap their localStorage mirror size so browser 5MB quota is reserved for critical POS & offline data.
+const LOCAL_STORAGE_MIRROR_LIMITS: Record<string, { max: number; tail?: boolean }> = {
+  [STORAGE_KEYS.AUDIT_LOGS]: { max: 150 },
+  [STORAGE_KEYS.CHAT_MESSAGES]: { max: 80, tail: true },
+  [STORAGE_KEYS.STOCK_ADJUSTMENTS]: { max: 150 },
+  [STORAGE_KEYS.PRICE_CHANGES]: { max: 150 },
+  [STORAGE_KEYS.STOCK_AUDITS]: { max: 25 },
+  [STORAGE_KEYS.CASH_DRAWER_SHIFTS]: { max: 45 },
+  [STORAGE_KEYS.DAMAGE_LOGS]: { max: 150 },
+  [STORAGE_KEYS.FOC_DISTRIBUTIONS]: { max: 150 },
+  [STORAGE_KEYS.STOCK_TRANSFERS]: { max: 100 },
+  [STORAGE_KEYS.ANNOUNCEMENTS]: { max: 50 },
+  [STORAGE_KEYS.CASH_TRANSFERS]: { max: 150 },
+};
+
+// Eviction order when localStorage approaches browser 5MB quota (all backed by Firestore IndexedDB cache)
+const EVICTABLE_MIRROR_KEYS: string[] = [
+  STORAGE_KEYS.AUDIT_LOGS,
+  STORAGE_KEYS.CHAT_MESSAGES,
+  STORAGE_KEYS.PRICE_CHANGES,
+  STORAGE_KEYS.STOCK_ADJUSTMENTS,
+  STORAGE_KEYS.STOCK_AUDITS,
+  STORAGE_KEYS.CASH_DRAWER_SHIFTS,
+  STORAGE_KEYS.DAMAGE_LOGS,
+  STORAGE_KEYS.FOC_DISTRIBUTIONS,
+  STORAGE_KEYS.STOCK_TRANSFERS,
+  STORAGE_KEYS.ANNOUNCEMENTS,
+  STORAGE_KEYS.SOCIAL_MARKETING_STATE,
+  STORAGE_KEYS.FACEBOOK_POSTS,
+  STORAGE_KEYS.CASH_TRANSFERS,
+];
+
+function serializeForLocalStorage<T>(key: string, value: T, fullSerialized: string): string {
+  const cap = LOCAL_STORAGE_MIRROR_LIMITS[key];
+  if (cap && Array.isArray(value) && value.length > cap.max) {
+    const trimmed = cap.tail ? value.slice(-cap.max) : value.slice(0, cap.max);
+    return JSON.stringify(trimmed);
+  }
+  return fullSerialized;
+}
+
+function isQuotaExceededError(err: any): boolean {
+  return Boolean(
+    err &&
+    (err.name === 'QuotaExceededError' ||
+      err.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+      err.code === 22 ||
+      err.code === 1014)
+  );
+}
+
 function isFreshDatabase(): boolean {
   if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
-    localStorage.setItem(STORAGE_KEYS.IS_FRESH_DATABASE, 'true');
+    try {
+      localStorage.setItem(STORAGE_KEYS.IS_FRESH_DATABASE, 'true');
+    } catch {
+      // ignore if quota tight
+    }
   }
   return true;
 }
@@ -166,7 +245,8 @@ function getItem<T>(key: string, defaultValue: T): T {
     return defaultValue;
   }
   try {
-    const saved = localStorage.getItem(key);
+    const cached = memoryStringCache.get(key);
+    const saved = cached !== undefined ? cached : localStorage.getItem(key);
     if (!saved || saved === 'null' || saved === 'undefined') {
       // If the user initialized a fresh clean database, do not fall back to mock demo data arrays
       // BUT staff users, shop settings, and role permissions must NEVER be wiped to empty array!
@@ -180,6 +260,9 @@ function getItem<T>(key: string, defaultValue: T): T {
         return [] as unknown as T;
       }
       return defaultValue;
+    }
+    if (cached === undefined) {
+      memoryStringCache.set(key, saved);
     }
     const parsed = JSON.parse(saved);
     if (parsed === null || parsed === undefined) {
@@ -209,11 +292,18 @@ function setItem<T>(key: string, value: T, notify = true): void {
   if (typeof window === 'undefined' || typeof localStorage === 'undefined') {
     return;
   }
-  try {
-    localStorage.setItem(key, JSON.stringify(value));
+  const fullSerialized = JSON.stringify(value);
+  // Always keep full active dataset in-memory so the live POS session never loses state even if localStorage is full
+  memoryStringCache.set(key, fullSerialized);
+  const storagePayload = serializeForLocalStorage(key, value, fullSerialized);
+
+  const emitUpdate = () => {
     const now = Date.now();
-    localStorage.setItem(STORAGE_KEYS.LAST_UPDATED, String(now));
-    
+    try {
+      localStorage.setItem(STORAGE_KEYS.LAST_UPDATED, String(now));
+    } catch {
+      // ignore timestamp write failure under quota pressure
+    }
     if (notify) {
       setTimeout(() => {
         window.dispatchEvent(new CustomEvent('mobileshop_data_updated', { detail: { key, timestamp: now } }));
@@ -222,40 +312,68 @@ function setItem<T>(key: string, value: T, notify = true): void {
         tabBroadcastChannel.postMessage({ type: 'DATA_UPDATED', key, timestamp: now });
       }
     }
+  };
+
+  try {
+    localStorage.setItem(key, storagePayload);
+    emitUpdate();
   } catch (err: any) {
-    const isQuotaError =
-      err &&
-      (err.name === 'QuotaExceededError' ||
-        err.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
-        err.code === 22 ||
-        err.code === 1014);
-    if (isQuotaError) {
-      console.warn(`[StorageService] QuotaExceededError while writing ${key}. Pruning old logs and retrying...`);
-      try {
-        const rawAudit = localStorage.getItem(STORAGE_KEYS.AUDIT_LOGS);
-        if (rawAudit) {
-          const parsedAudit = JSON.parse(rawAudit);
-          if (Array.isArray(parsedAudit) && parsedAudit.length > 200) {
-            localStorage.setItem(STORAGE_KEYS.AUDIT_LOGS, JSON.stringify(parsedAudit.slice(0, 200)));
-          }
+    if (isQuotaExceededError(err)) {
+      console.warn(`[StorageService] QuotaExceededError while writing ${key}. Evicting Firestore-backed mirror caches and retrying...`);
+      // If a low-priority mirror collection itself caused quota overflow, keep it in memory + Firestore IndexedDB only
+      if (EVICTABLE_MIRROR_KEYS.includes(key)) {
+        try {
+          localStorage.removeItem(key);
+        } catch {
+          // ignore
         }
-        const rawChat = localStorage.getItem(STORAGE_KEYS.CHAT_MESSAGES);
-        if (rawChat) {
-          const parsedChat = JSON.parse(rawChat);
-          if (Array.isArray(parsedChat) && parsedChat.length > 100) {
-            localStorage.setItem(STORAGE_KEYS.CHAT_MESSAGES, JSON.stringify(parsedChat.slice(-100)));
-          }
-        }
-        localStorage.setItem(key, JSON.stringify(value));
+        emitUpdate();
         return;
-      } catch (retryErr) {
-        console.error(`[StorageService] Storage quota still exceeded for ${key}:`, retryErr);
-        window.dispatchEvent(
-          new CustomEvent('mobileshop_storage_quota_warning', {
-            detail: { key, message: 'Browser local storage is full. Please run System Optimization or Archive old records.' },
-          })
-        );
       }
+
+      // Progressively evict secondary mirror keys from localStorage (they re-hydrate from Firestore IndexedDB cache)
+      for (const evictKey of EVICTABLE_MIRROR_KEYS) {
+        if (evictKey === key) continue;
+        try {
+          localStorage.removeItem(evictKey);
+          localStorage.setItem(key, storagePayload);
+          emitUpdate();
+          return;
+        } catch {
+          // continue evicting next low-priority mirror
+        }
+      }
+
+      // Final safeguard for SALES: never lose offline pending/conflict sales even under extreme storage pressure
+      if (key === STORAGE_KEYS.SALES && Array.isArray(value)) {
+        const offlineCritical = (value as any[]).filter(
+          (s) => s && (s.syncState === 'pending' || s.syncState === 'conflict')
+        );
+        const recentSynced = (value as any[])
+          .filter((s) => s && s.syncState !== 'pending' && s.syncState !== 'conflict')
+          .slice(0, 200);
+        try {
+          localStorage.setItem(key, JSON.stringify([...offlineCritical, ...recentSynced]));
+          emitUpdate();
+          return;
+        } catch {
+          try {
+            localStorage.setItem(key, JSON.stringify(offlineCritical));
+            emitUpdate();
+            return;
+          } catch {
+            // fall through to quota warning
+          }
+        }
+      }
+
+      console.error(`[StorageService] Storage quota still exceeded for ${key}; kept in memory & Firestore IndexedDB.`);
+      emitUpdate();
+      window.dispatchEvent(
+        new CustomEvent('mobileshop_storage_quota_warning', {
+          detail: { key, message: 'Browser local storage is full. Please run System Optimization or Archive old records.' },
+        })
+      );
     } else {
       console.error(`Error writing ${key} to storage:`, err);
     }
@@ -266,10 +384,15 @@ function removeItem(key: string, notify = true): void {
   if (typeof window === 'undefined' || typeof localStorage === 'undefined') {
     return;
   }
+  memoryStringCache.delete(key);
   try {
     localStorage.removeItem(key);
     const now = Date.now();
-    localStorage.setItem(STORAGE_KEYS.LAST_UPDATED, String(now));
+    try {
+      localStorage.setItem(STORAGE_KEYS.LAST_UPDATED, String(now));
+    } catch {
+      // ignore
+    }
     if (notify) {
       window.dispatchEvent(new CustomEvent('mobileshop_data_updated', { detail: { key, timestamp: now } }));
       if (tabBroadcastChannel) {
@@ -575,9 +698,11 @@ export const StorageService = {
     if (!s.shopName) {
       s.shopName = initialSettings.shopName;
     }
-    if (s?.secrets) {
-      if ((s.secrets as any).openAiApiKey) delete (s.secrets as any).openAiApiKey;
-      if ((s.secrets as any).geminiApiKey) delete (s.secrets as any).geminiApiKey;
+    // S1: Strictly strip all sensitive tokens/API keys from browser localStorage settings
+    const hadLegacySecrets = hasLegacySecretsInSettings(s);
+    s = stripSensitiveSecretsFromSettings(s);
+    if (hadLegacySecrets) {
+      setItem(STORAGE_KEYS.SETTINGS, s, false);
     }
     // Safeguard: If branding/logos are missing from settings, restore from durable branding backup
     try {
@@ -608,13 +733,8 @@ export const StorageService = {
     return s;
   },
   saveSettings: (settings: ShopSettings, triggerSync = true) => {
-    const cleanSettings = { ...settings };
-    if (cleanSettings?.secrets) {
-      const cleanSecrets = { ...cleanSettings.secrets };
-      delete (cleanSecrets as any).openAiApiKey;
-      delete (cleanSecrets as any).geminiApiKey;
-      cleanSettings.secrets = cleanSecrets;
-    }
+    // S1: Never persist sensitive tokens/API keys into browser localStorage
+    const cleanSettings = stripSensitiveSecretsFromSettings({ ...settings });
 
     // Persist branding backup whenever valid logos/branding are present
     try {

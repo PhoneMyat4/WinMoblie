@@ -1,5 +1,10 @@
 import { GoogleGenAI } from '@google/genai';
 import OpenAI from 'openai';
+import {
+  OPENAI_CHAT_DEFAULT,
+  GEMINI_TEXT_DEFAULT,
+  normalizeAiChatModel,
+} from '../src/config/aiModels';
 
 let cachedGenAI: GoogleGenAI | null = null;
 let cachedOpenAI: OpenAI | null = null;
@@ -14,7 +19,7 @@ export function getServerGenAI(): GoogleGenAI {
       apiKey,
       httpOptions: {
         headers: {
-          'User-Agent': 'aistudio-pos-backend',
+          'User-Agent': 'aistudio-build',
         },
       },
     });
@@ -100,7 +105,7 @@ export async function executeOpenAiResponseAgenticLoop(params: {
 }): Promise<string> {
   const {
     client,
-    model = 'gpt-4o-mini',
+    model = OPENAI_CHAT_DEFAULT,
     instructions = 'You are an intelligent retail point-of-sale business assistant.',
     input,
     enableWebSearch = false,
@@ -173,7 +178,7 @@ export async function generateTextWithAiFallback(
 
   const tryOpenAI = async (): Promise<TextGenerationResult | null> => {
     if (!process.env.OPENAI_API_KEY) return null;
-    const targetModel = options.model?.trim() || 'gpt-4o-mini';
+    const targetModel = normalizeAiChatModel(options.model, OPENAI_CHAT_DEFAULT);
     try {
       const client = getServerOpenAI();
       const text = await executeOpenAiResponseAgenticLoop({
@@ -207,12 +212,12 @@ export async function generateTextWithAiFallback(
       const client = getServerGenAI();
       const combinedPrompt = systemPrompt ? `${systemPrompt}\n\n${userPrompt}` : userPrompt;
       const response = await client.models.generateContent({
-        model: 'gemini-2.5-flash',
+        model: GEMINI_TEXT_DEFAULT,
         contents: combinedPrompt,
       });
       const text = response.text?.trim();
       if (text) {
-        return { text, engine: 'Google Gemini 2.5 Flash', provider: 'gemini' };
+        return { text, engine: `Google Gemini (${GEMINI_TEXT_DEFAULT})`, provider: 'gemini' };
       }
     } catch (err: any) {
       console.warn(`[AIFallback] Gemini call failed (${err?.message || err}). Falling back...`);
@@ -271,7 +276,7 @@ export async function extractVisionWithAiFallback(
     cleanBase64 = cleanBase64.split(';base64,')[1];
   }
 
-  // 1. Try Gemini Vision first (Gemini 2.5/3.7 Flash)
+  // 1. Try Gemini Vision first
   if (process.env.GEMINI_API_KEY) {
     try {
       const client = getServerGenAI();
@@ -288,7 +293,7 @@ export async function extractVisionWithAiFallback(
       ];
 
       const response = await client.models.generateContent({
-        model: 'gemini-2.5-flash',
+        model: GEMINI_TEXT_DEFAULT,
         contents: { parts },
       });
 
@@ -296,7 +301,7 @@ export async function extractVisionWithAiFallback(
       if (text) {
         return {
           text,
-          engine: 'Google Gemini 2.5 Flash Vision',
+          engine: `Google Gemini Vision (${GEMINI_TEXT_DEFAULT})`,
           provider: 'gemini',
         };
       }
@@ -321,7 +326,7 @@ export async function extractVisionWithAiFallback(
       ];
 
       const completion = await client.chat.completions.create({
-        model: 'gpt-4o-mini',
+        model: OPENAI_CHAT_DEFAULT,
         messages,
         max_tokens: 800,
       });

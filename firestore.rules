@@ -47,6 +47,56 @@ service cloud.firestore {
         role() == 'Owner';
     }
 
+    function isOptionalBoundedString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidPrivateSecrets(data) {
+      return data.keys().hasOnly([
+          'fbPageId',
+          'fbPageAccessToken',
+          'telegramBotToken',
+          'telegramChatId',
+          'telegramSecretToken',
+          'customWebhookUrl',
+          'customWebhookSecret',
+          'customSecrets',
+          'updatedAt',
+          'updatedBy',
+          'migratedFromGlobalSettingsAt'
+        ]) &&
+        isOptionalBoundedString(data, 'fbPageId', 128) &&
+        isOptionalBoundedString(data, 'fbPageAccessToken', 2000) &&
+        isOptionalBoundedString(data, 'telegramBotToken', 512) &&
+        isOptionalBoundedString(data, 'telegramChatId', 512) &&
+        isOptionalBoundedString(data, 'telegramSecretToken', 512) &&
+        isOptionalBoundedString(data, 'customWebhookUrl', 1000) &&
+        isOptionalBoundedString(data, 'customWebhookSecret', 512) &&
+        isOptionalBoundedString(data, 'updatedAt', 64) &&
+        isOptionalBoundedString(data, 'updatedBy', 128) &&
+        isOptionalBoundedString(data, 'migratedFromGlobalSettingsAt', 64) &&
+        (!('customSecrets' in data) || (
+          data.customSecrets is list &&
+          data.customSecrets.size() <= 100 &&
+          (data.customSecrets.size() == 0 || data.customSecrets[0] is map)
+        ));
+    }
+
+    function hasNoSecretsInSettings(data) {
+      return (!('secrets' in data) || (
+        !('openAiApiKey' in data.secrets) &&
+        !('geminiApiKey' in data.secrets) &&
+        !('fbPageAccessToken' in data.secrets) &&
+        !('telegramBotToken' in data.secrets) &&
+        !('telegramChatId' in data.secrets) &&
+        !('telegramSecretToken' in data.secrets) &&
+        !('customWebhookUrl' in data.secrets) &&
+        !('customWebhookSecret' in data.secrets) &&
+        !('customSecrets' in data.secrets)
+      )) &&
+      (!('socialMediaConfig' in data) || !('pageAccessToken' in data.socialMediaConfig));
+    }
+
     // 1. Activity Logs & System Audit Logs: Append-only for authenticated staff; never mutable or deletable
     match /activityLogs/{logId} {
       allow read: if isStaff();
@@ -83,7 +133,20 @@ service cloud.firestore {
 
     match /settings/{docId} {
       allow read: if isStaff();
-      allow write: if isMgr();
+      allow create: if isMgr() && hasNoSecretsInSettings(request.resource.data);
+      allow update: if isMgr() && (
+        hasNoSecretsInSettings(request.resource.data) ||
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['secrets', 'socialMediaConfig'])
+      );
+      allow delete: if false;
+    }
+
+    // Strictly Owner-only Secrets Vault (never readable by Cashiers, Inventory_Staff, or Managers)
+    match /private_secrets/{docId} {
+      allow get: if isOwner() && docId == 'vault';
+      allow list: if false;
+      allow create, update: if isOwner() && docId == 'vault' && isValidPrivateSecrets(request.resource.data);
+      allow delete: if isOwner() && docId == 'vault';
     }
 
     match /rolePermissions/{docId} {
@@ -98,8 +161,8 @@ service cloud.firestore {
     }
 
     match /branch_inventory/{docId} {
-      allow read: if isStaff();
-      allow write: if isStaff();
+      allow read, create, update: if isStaff();
+      allow delete: if canManageInventory();
     }
 
     match /stock_transfers/{transferId} {
@@ -108,37 +171,31 @@ service cloud.firestore {
     }
 
     match /device_units/{imei} {
-      allow read: if isStaff();
-      allow write: if isStaff();
+      allow read, create, update: if isStaff();
+      allow delete: if canManageInventory();
     }
 
-    // 4. Sales, Offline Sale Conflicts, & Credit Sales (R4)
+    // 4. Sales, Offline Sale Conflicts, & Credit Sales (R4, S4)
     match /sales/{saleId} {
       allow read: if isStaff();
       allow create: if isStaff() &&
         request.resource.data.grandTotal is number &&
         request.resource.data.grandTotal >= 0;
-      allow update: if isMgr() || (
-        isStaff() &&
-        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-          'items',
-          'status',
-          'refundReason',
-          'refundedAt',
-          'refundedBy',
-          'totalRefundedAmount',
-          'refundHistory',
-          'syncedAt',
-          'updatedAt'
-        ]) &&
-        request.resource.data.status in ['refunded', 'partially_refunded'] &&
-        request.resource.data.grandTotal == resource.data.grandTotal &&
-        request.resource.data.invoiceNumber == resource.data.invoiceNumber &&
-        request.resource.data.totalRefundedAmount is number &&
-        request.resource.data.totalRefundedAmount >= 0 &&
-        request.resource.data.totalRefundedAmount <= resource.data.grandTotal
+      // S4: Refunds, partial refunds, voids, and post-sale edits strictly require Manager or Owner approval
+      allow update: if isMgr() &&
+        request.resource.data.grandTotal is number &&
+        request.resource.data.grandTotal >= 0 &&
+        (!('totalRefundedAmount' in request.resource.data) ||
+          request.resource.data.totalRefundedAmount == null ||
+          (request.resource.data.totalRefundedAmount is number &&
+           request.resource.data.totalRefundedAmount >= 0 &&
+           request.resource.data.totalRefundedAmount <= request.resource.data.grandTotal));
+      allow delete: if isMgr() && (
+        existsAfter(/databases/$(database)/documents/sales_archive/$(saleId)) ||
+        exists(/databases/$(database)/documents/sales_archive/$(saleId)) ||
+        resource.data.archived == true ||
+        resource.data.status == 'voided'
       );
-      allow delete: if false;
     }
 
     match /offlineSaleConflicts/{saleId} {
@@ -151,7 +208,8 @@ service cloud.firestore {
     }
 
     match /creditSales/{creditId} {
-      allow read, write: if isStaff();
+      allow read, create, update: if isStaff();
+      allow delete: if isMgr();
     }
 
     // 5. Products & Inventory (R5)
@@ -178,14 +236,15 @@ service cloud.firestore {
       );
     }
 
-    // 6. Purchases, Customers, Expenses, Cash Drawer
+    // 6. Purchases, Customers, Expenses, Cash Drawer (S4: explicit create/update/delete separation)
     match /purchases/{purchaseId} {
       allow read: if isStaff();
       allow write: if canManageInventory();
     }
 
     match /customers/{customerId} {
-      allow read, write: if isStaff();
+      allow read, create, update: if isStaff();
+      allow delete: if isMgr();
     }
 
     match /suppliers/{supplierId} {
@@ -194,7 +253,11 @@ service cloud.firestore {
     }
 
     match /expenses/{expenseId} {
-      allow read, write: if isStaff();
+      allow read: if isStaff();
+      allow create: if isStaff() &&
+        request.resource.data.amount is number &&
+        request.resource.data.amount >= 0;
+      allow update, delete: if isMgr();
     }
 
     match /expenseCategories/{docId} {
@@ -203,11 +266,15 @@ service cloud.firestore {
     }
 
     match /cashDrawer/{docId} {
-      allow read, write: if isStaff();
+      allow read, create, update: if isStaff();
+      allow delete: if false;
     }
 
     match /cashDrawerShifts/{shiftId} {
-      allow read, write: if isStaff();
+      allow read, create: if isStaff();
+      // Staff can update an open shift (e.g. closing it), while closed shift history is locked to Manager/Owner and never deletable
+      allow update: if isMgr() || (isStaff() && resource.data.status != 'closed');
+      allow delete: if false;
 
       match /entries/{entryId} {
         allow read, create: if isStaff();
@@ -226,17 +293,26 @@ service cloud.firestore {
     }
 
     match /focDistributions/{docId} {
-      allow read, write: if isStaff();
+      allow read, create, update: if isStaff();
+      allow delete: if isMgr();
     }
 
     match /sales_archive/{saleId} {
       allow read: if isMgr();
-      allow create: if isMgr();
-      allow update, delete: if false;
+      allow create, update: if isMgr() &&
+        request.resource.data.id is string &&
+        request.resource.data.id.size() > 0 &&
+        request.resource.data.id.size() <= 128 &&
+        request.resource.data.archiveStoragePath is string &&
+        request.resource.data.archiveStoragePath.size() > 0 &&
+        request.resource.data.archiveStoragePath.size() <= 500 &&
+        request.resource.data.archived == true;
+      allow delete: if false;
     }
 
     match /preOrders/{preOrderId} {
-      allow read, write: if isStaff();
+      allow read, create, update: if isStaff();
+      allow delete: if isMgr();
     }
 
     match /priceChanges/{docId} {
@@ -260,7 +336,8 @@ service cloud.firestore {
     }
 
     match /counters/{counterId} {
-      allow read, write: if isStaff();
+      allow read, create, update: if isStaff();
+      allow delete: if false;
     }
 
     match /telegram_bot_state/{docId} {
@@ -285,11 +362,13 @@ service cloud.firestore {
     }
 
     match /chatChannels/{docId} {
-      allow read, write: if isStaff();
+      allow read, create, update: if isStaff();
+      allow delete: if isMgr();
     }
 
     match /chatMessages/{docId} {
-      allow read, write: if isStaff();
+      allow read, create, update: if isStaff();
+      allow delete: if isMgr();
     }
 
     // 7. Personal Finance: Strictly Owner-only

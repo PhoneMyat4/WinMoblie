@@ -21,6 +21,7 @@ export interface ArchiveResult {
   downloadUrl?: string;
   fileSize?: number;
   deletedIds?: string[];
+  purgedLegacyCount?: number;
   dateRange?: {
     startDate: string;
     endDate: string;
@@ -201,30 +202,50 @@ export async function archiveSalesData(options: ArchiveRequestOptions): Promise<
   const snapshot = await getDocs(salesQuery);
 
   const matchingDocs: Array<{ id: string; ref: any; data: Sale; timestamp: number }> = [];
+  const legacyArchivedDocs: Array<{ id: string; ref: any; data: Sale; archiveStoragePath: string }> = [];
 
   snapshot.forEach((docSnap) => {
     const data = docSnap.data() as Sale;
-    if ((data as any).archived === true || (data as any).status === 'voided') {
+    const ts = extractTimestamp(data.date || (data as any).createdAt);
+    if (ts === null || ts < startTime || ts > endTime) {
       return;
     }
-    const ts = extractTimestamp(data.date || (data as any).createdAt);
-    if (ts !== null && ts >= startTime && ts <= endTime) {
-      matchingDocs.push({
-        id: docSnap.id,
-        ref: docSnap.ref,
-        data: { ...data, id: docSnap.id },
-        timestamp: ts,
-      });
+
+    if ((data as any).archived === true) {
+      const existingPath = typeof (data as any).archiveStoragePath === 'string'
+        ? (data as any).archiveStoragePath.trim()
+        : '';
+      if (existingPath.length > 0) {
+        legacyArchivedDocs.push({
+          id: docSnap.id,
+          ref: docSnap.ref,
+          data: { ...data, id: docSnap.id },
+          archiveStoragePath: existingPath,
+        });
+      }
+      return;
     }
+
+    if ((data as any).status === 'voided') {
+      return;
+    }
+
+    matchingDocs.push({
+      id: docSnap.id,
+      ref: docSnap.ref,
+      data: { ...data, id: docSnap.id },
+      timestamp: ts,
+    });
   });
 
   // Sort chronological
   matchingDocs.sort((a, b) => a.timestamp - b.timestamp);
 
   const count = matchingDocs.length;
-  console.log(`[ArchiveService] Found ${count} matching sales records for archiving.`);
+  const legacyCount = legacyArchivedDocs.length;
+  console.log(`[ArchiveService] Found ${count} matching active sales records (and ${legacyCount} legacy soft-archived duplicates) for archiving.`);
 
-  if (count === 0) {
+  if (count === 0 && legacyCount === 0) {
     return {
       success: true,
       message: `No sales records found within the selected date range (${startStr || 'Beginning'} to ${endStr}).`,
@@ -242,10 +263,24 @@ export async function archiveSalesData(options: ArchiveRequestOptions): Promise<
 
   // 3. Handle preview-only requests
   if (options.previewOnly) {
+    if (count === 0 && legacyCount > 0) {
+      return {
+        success: true,
+        message: `Found 0 active sales records, plus ${legacyCount} previously archived duplicate documents in Firestore ready to be purged.`,
+        count: 0,
+        purgedLegacyCount: legacyCount,
+        dateRange: {
+          startDate: startStr || 'Beginning',
+          endDate: endStr,
+        },
+      };
+    }
+
     return {
       success: true,
       message: `Found ${count} sales records ready for archiving and cleanup.`,
       count,
+      ...(legacyCount > 0 ? { purgedLegacyCount: legacyCount } : {}),
       dateRange: {
         startDate: startStr || earliestDate.split('T')[0] || 'Beginning',
         endDate: endStr || latestDate.split('T')[0] || 'Present',
@@ -259,117 +294,155 @@ export async function archiveSalesData(options: ArchiveRequestOptions): Promise<
     };
   }
 
-  // 4. Convert sales data into structured CSV format using json2csv
-  const csvRows = mapSalesToCsvRows(matchingDocs.map((m) => m.data));
-
-  const csvFields = [
-    { label: 'Sale ID', value: 'saleId' },
-    { label: 'Invoice Number', value: 'invoiceNumber' },
-    { label: 'Date', value: 'date' },
-    { label: 'Customer Name', value: 'customerName' },
-    { label: 'Customer Phone', value: 'customerPhone' },
-    { label: 'Customer Address', value: 'customerAddress' },
-    { label: 'Items Count', value: 'itemsCount' },
-    { label: 'Item Details', value: 'itemsDetails' },
-    { label: 'Subtotal (Ks)', value: 'subtotal' },
-    { label: 'Discount Total (Ks)', value: 'discountTotal' },
-    { label: 'Tax Total (Ks)', value: 'taxTotal' },
-    { label: 'Grand Total (Ks)', value: 'grandTotal' },
-    { label: 'Payment Method', value: 'paymentMethod' },
-    { label: 'Amount Paid (Ks)', value: 'amountPaid' },
-    { label: 'Balance Due (Ks)', value: 'balanceDue' },
-    { label: 'Cashier / Staff', value: 'soldBy' },
-    { label: 'Status', value: 'status' },
-    { label: 'Notes', value: 'notes' },
-  ];
-
-  const parser = new Parser({ fields: csvFields });
-  const csvContent = parser.parse(csvRows);
-  const fileSizeBytes = Buffer.byteLength(csvContent, 'utf8');
-
-  // 5. Build Cloud Storage file path: `archives/sales/archive_YYYY_MM_DD.csv`
   const now = new Date();
-  const dateSuffix = now.toISOString().slice(0, 10).replace(/-/g, '_'); // e.g. 2026_09_14
-  const timestampSuffix = Date.now();
-  
-  // Format requested: archives/sales/archive_YYYY_MM_DD.csv (append timestamp to prevent accidental collision)
-  const storagePath = `archives/sales/archive_${dateSuffix}_${timestampSuffix}.csv`;
-  const storageRef = ref(storage, storagePath);
-
-  console.log(`[ArchiveService] Uploading CSV archive (${(fileSizeBytes / 1024).toFixed(1)} KB) to ${storagePath}...`);
-
+  const archivedAtIso = now.toISOString();
+  let storagePath = '';
   let downloadUrl = '';
-  try {
-    const uploadResult = await uploadString(storageRef, csvContent, 'raw', {
-      contentType: 'text/csv; charset=utf-8',
-      customMetadata: {
-        archivedCount: String(count),
-        dateRangeStart: startStr || 'Beginning',
-        dateRangeEnd: endStr,
-        totalRevenue: String(totalGrandTotal),
-        archivedAt: now.toISOString(),
-      },
-    });
+  let fileSizeBytes = 0;
 
-    downloadUrl = await getDownloadURL(uploadResult.ref);
-    console.log(`[ArchiveService] CSV archive successfully uploaded to Cloud Storage! Download URL: ${downloadUrl}`);
-  } catch (uploadError: any) {
-    console.error(`[ArchiveService] CRITICAL: Failed to upload CSV archive to Firebase Cloud Storage.`, uploadError);
-    // CRITICAL SAFETY INVARIANT: Abort immediately, NEVER delete Firestore documents if upload fails!
-    throw new Error(
-      `Failed to upload CSV archive to Firebase Cloud Storage (${uploadError?.message || 'Upload error'}). ` +
-      `Firestore database documents were NOT deleted to protect your data.`
+  if (count > 0) {
+    // 4. Convert sales data into structured CSV format using json2csv
+    const csvRows = mapSalesToCsvRows(matchingDocs.map((m) => m.data));
+
+    const csvFields = [
+      { label: 'Sale ID', value: 'saleId' },
+      { label: 'Invoice Number', value: 'invoiceNumber' },
+      { label: 'Date', value: 'date' },
+      { label: 'Customer Name', value: 'customerName' },
+      { label: 'Customer Phone', value: 'customerPhone' },
+      { label: 'Customer Address', value: 'customerAddress' },
+      { label: 'Items Count', value: 'itemsCount' },
+      { label: 'Item Details', value: 'itemsDetails' },
+      { label: 'Subtotal (Ks)', value: 'subtotal' },
+      { label: 'Discount Total (Ks)', value: 'discountTotal' },
+      { label: 'Tax Total (Ks)', value: 'taxTotal' },
+      { label: 'Grand Total (Ks)', value: 'grandTotal' },
+      { label: 'Payment Method', value: 'paymentMethod' },
+      { label: 'Amount Paid (Ks)', value: 'amountPaid' },
+      { label: 'Balance Due (Ks)', value: 'balanceDue' },
+      { label: 'Cashier / Staff', value: 'soldBy' },
+      { label: 'Status', value: 'status' },
+      { label: 'Notes', value: 'notes' },
+    ];
+
+    const parser = new Parser({ fields: csvFields });
+    const csvContent = parser.parse(csvRows);
+    fileSizeBytes = Buffer.byteLength(csvContent, 'utf8');
+
+    // 5. Build Cloud Storage file path: `archives/sales/archive_YYYY_MM_DD_timestamp.csv`
+    const dateSuffix = now.toISOString().slice(0, 10).replace(/-/g, '_');
+    const timestampSuffix = Date.now();
+    storagePath = `archives/sales/archive_${dateSuffix}_${timestampSuffix}.csv`;
+    const storageRef = ref(storage, storagePath);
+
+    console.log(`[ArchiveService] Uploading CSV archive (${(fileSizeBytes / 1024).toFixed(1)} KB) to ${storagePath}...`);
+
+    try {
+      const uploadResult = await uploadString(storageRef, csvContent, 'raw', {
+        contentType: 'text/csv; charset=utf-8',
+        customMetadata: {
+          archivedCount: String(count),
+          dateRangeStart: startStr || 'Beginning',
+          dateRangeEnd: endStr,
+          totalRevenue: String(totalGrandTotal),
+          archivedAt: archivedAtIso,
+        },
+      });
+
+      downloadUrl = await getDownloadURL(uploadResult.ref);
+      console.log(`[ArchiveService] CSV archive successfully uploaded to Cloud Storage! Download URL: ${downloadUrl}`);
+    } catch (uploadError: any) {
+      console.error(`[ArchiveService] CRITICAL: Failed to upload CSV archive to Firebase Cloud Storage.`, uploadError);
+      // CRITICAL SAFETY INVARIANT: Abort immediately, NEVER delete Firestore documents if upload fails!
+      throw new Error(
+        `Failed to upload CSV archive to Firebase Cloud Storage (${uploadError?.message || 'Upload error'}). ` +
+        `Firestore database documents were NOT deleted to protect your data.`
+      );
+    }
+  }
+
+  // 6. ONLY AFTER SUCCESSFUL STORAGE UPLOAD: Atomically write compact archive verification receipt & DELETE /sales/{id}
+  const BATCH_SIZE = 200; // 2 ops per item (compact sales_archive receipt + sales doc delete) = 400 ops per batch
+  const deletedIds: string[] = [];
+
+  const purgeBatch = async (
+    items: Array<{ id: string; ref: any; data: Sale; archiveStoragePath: string }>,
+    label: string
+  ) => {
+    for (let i = 0; i < items.length; i += BATCH_SIZE) {
+      const batchChunk = items.slice(i, i + BATCH_SIZE);
+      const batch = writeBatch(db);
+
+      batchChunk.forEach((item) => {
+        const archiveRef = doc(db, 'sales_archive', item.id);
+        batch.set(archiveRef, {
+          id: item.id,
+          invoiceNumber: item.data.invoiceNumber || item.id,
+          date: item.data.date || '',
+          grandTotal: Number(item.data.grandTotal || 0),
+          status: (item.data as any).status || 'completed',
+          archived: true,
+          archivedAt: (item.data as any).archivedAt || archivedAtIso,
+          archiveStoragePath: item.archiveStoragePath,
+          purgedFromSales: true,
+        }, { merge: true });
+
+        batch.delete(item.ref);
+        deletedIds.push(item.id);
+      });
+
+      try {
+        await batch.commit();
+      } catch (commitErr: any) {
+        console.error(`[ArchiveService] Failed to delete ${label} batch from Firestore:`, commitErr);
+        throw new Error(
+          `CSV backup is safe in Cloud Storage (${storagePath || 'previous archive'}), ` +
+          `but Firestore deletion failed (${commitErr?.message || 'Permission denied'}). ` +
+          `Verify the server service account has Manager/Owner role and firestore.rules are deployed.`
+        );
+      }
+      console.log(`[ArchiveService] Purged ${label} batch ${Math.floor(i / BATCH_SIZE) + 1} (${batchChunk.length} docs).`);
+    }
+  };
+
+  if (count > 0) {
+    console.log(`[ArchiveService] Storage upload verified. Purging ${count} sales documents from Firestore...`);
+    await purgeBatch(
+      matchingDocs.map((m) => ({
+        id: m.id,
+        ref: m.ref,
+        data: m.data,
+        archiveStoragePath: storagePath,
+      })),
+      'active-sales'
     );
   }
 
-  // 6. ONLY AFTER SUCCESSFUL STORAGE UPLOAD: Atomically copy to sales_archive and mark sales docs as archived
-  console.log(`[ArchiveService] Storage upload verified. Starting batched archive marking of ${count} records in Firestore...`);
-
-  const BATCH_SIZE = 200; // 2 writes per item (sales_archive copy + sales archived flag) = 400 ops per batch
-  const deletedIds: string[] = [];
-  const archivedAtIso = now.toISOString();
-
-  for (let i = 0; i < matchingDocs.length; i += BATCH_SIZE) {
-    const batchChunk = matchingDocs.slice(i, i + BATCH_SIZE);
-    const batch = writeBatch(db);
-
-    batchChunk.forEach((item) => {
-      const archiveRef = doc(db, 'sales_archive', item.id);
-      batch.set(archiveRef, {
-        ...item.data,
-        archived: true,
-        archivedAt: archivedAtIso,
-        archiveStoragePath: storagePath,
-      }, { merge: true });
-
-      batch.set(item.ref, {
-        archived: true,
-        archivedAt: archivedAtIso,
-        archiveStoragePath: storagePath,
-      }, { merge: true });
-
-      deletedIds.push(item.id);
-    });
-
-    await batch.commit();
-    console.log(`[ArchiveService] Archived batch ${Math.floor(i / BATCH_SIZE) + 1} (${batchChunk.length} docs). Total so far: ${deletedIds.length}/${count}`);
+  if (legacyCount > 0) {
+    console.log(`[ArchiveService] Cleaning up ${legacyCount} legacy soft-archived sales duplicates from Firestore...`);
+    await purgeBatch(legacyArchivedDocs, 'legacy-archived-sales');
   }
 
-  console.log(`[ArchiveService] Archiving completed successfully! Archived ${deletedIds.length} sales in Firestore.`);
+  console.log(`[ArchiveService] Archiving completed successfully! Purged ${deletedIds.length} sales documents from Firestore.`);
+
+  const message = count > 0
+    ? `Successfully archived ${count} sales records to Cloud Storage and permanently deleted ${deletedIds.length} documents from Firestore.`
+    : `Successfully purged ${legacyCount} previously archived duplicate sales documents from Firestore.`;
 
   return {
     success: true,
-    message: `Successfully archived ${count} sales records to Cloud Storage and purged them from Firestore.`,
+    message,
     count,
-    storagePath,
-    downloadUrl,
-    fileSize: fileSizeBytes,
+    ...(legacyCount > 0 ? { purgedLegacyCount: legacyCount } : {}),
+    ...(storagePath ? { storagePath } : {}),
+    ...(downloadUrl ? { downloadUrl } : {}),
+    ...(fileSizeBytes > 0 ? { fileSize: fileSizeBytes } : {}),
     deletedIds,
     dateRange: {
       startDate: startStr || earliestDate.split('T')[0] || 'Beginning',
       endDate: endStr || latestDate.split('T')[0] || 'Present',
     },
-    archivedAt: now.toISOString(),
+    archivedAt: archivedAtIso,
   };
 }
 

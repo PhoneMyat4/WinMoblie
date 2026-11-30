@@ -34,7 +34,11 @@ server.tool(
   },
   async (args) => {
     try {
-      const context = await fetchPosDataContext();
+      const context = await fetchPosDataContext({
+        includeSales: false,
+        includeExpenses: false,
+        includePurchases: false,
+      });
       const result = executeQueryInventoryProducts(args, context);
       return {
         content: [
@@ -90,7 +94,32 @@ server.tool(
   },
   async (args) => {
     try {
-      const context = await fetchPosDataContext();
+      const needsFullHistory =
+        args.report_type === 'imei_lifecycle' ||
+        args.date_range === 'all_time' ||
+        args.date_range === 'this_year';
+      const effectiveRange =
+        args.report_type === 'z_report' && !args.date_range
+          ? 'today'
+          : args.date_range;
+      const salesDays = needsFullHistory
+        ? null
+        : effectiveRange === 'today' ||
+            effectiveRange === 'yesterday' ||
+            effectiveRange === 'last_7_days'
+          ? 7
+          : undefined;
+
+      const context = await fetchPosDataContext({
+        salesDays,
+        includeProducts:
+          args.report_type === 'stock_aging' ||
+          args.report_type === 'dead_stock' ||
+          args.report_type === 'imei_lifecycle',
+        includeSales: args.report_type !== 'stock_aging',
+        includeExpenses: args.report_type === 'z_report',
+        includePurchases: args.report_type === 'imei_lifecycle',
+      });
       const result = executeQueryPosReports(args, context);
       return {
         content: [

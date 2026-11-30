@@ -272,12 +272,11 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({
     setFbTestResult(null);
     try {
       const pageId = formData.socialMediaConfig?.pageId?.trim();
-      const pageAccessToken = formData.socialMediaConfig?.pageAccessToken?.trim();
 
       const response = await authenticatedFetch('/api/facebook/test-connection', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pageId, pageAccessToken }),
+        body: JSON.stringify({ pageId }),
       });
 
       const data = await response.json();
@@ -2202,42 +2201,28 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({
             <p className="text-[10px] text-slate-500">Displayed in post previews and watermarks</p>
           </div>
 
-          {/* Facebook Page Access Token */}
-          <div className="space-y-1.5 md:col-span-2">
-            <div className="flex items-center justify-between">
-              <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider">
-                Facebook Page Access Token (Permanent / Long-lived)
-              </label>
+          {/* Facebook Page Access Token (Isolated in Owner-Only Secrets Vault) */}
+          <div className="space-y-2 md:col-span-2 p-3.5 rounded-xl bg-amber-50/70 border border-amber-200/80">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Key className="w-4 h-4 text-amber-700 shrink-0" />
+                <div>
+                  <p className="text-[11px] font-bold text-amber-950 uppercase tracking-wider">
+                    Facebook Page Access Token (Owner-Only Vault)
+                  </p>
+                  <p className="text-[11px] text-amber-800">
+                    For security, Page Access Tokens are never stored in shared store settings or Cashier browsers. Manage your token securely in the Owner-only Secrets Vault or server <code className="bg-white/80 px-1 py-0.5 rounded font-mono text-[10px]">FB_PAGE_ACCESS_TOKEN</code>.
+                  </p>
+                </div>
+              </div>
               <button
                 type="button"
-                onClick={() => setShowFbToken(!showFbToken)}
-                className="inline-flex items-center gap-1 text-[11px] text-blue-600 hover:text-blue-800 font-medium cursor-pointer"
+                onClick={() => setActiveSection('secrets')}
+                className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold whitespace-nowrap cursor-pointer transition-colors shrink-0"
               >
-                {showFbToken ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                <span>{showFbToken ? 'Hide Token' : 'Show Token'}</span>
+                Open Secrets Vault
               </button>
             </div>
-            <div className="relative">
-              <input
-                type={showFbToken ? 'text' : 'password'}
-                placeholder="EAA... (Never-expiring Meta Graph Page Access Token with pages_manage_posts & pages_read_engagement)"
-                value={formData.socialMediaConfig?.pageAccessToken || ''}
-                onChange={(e) =>
-                  setFormData((prev) => ({
-                    ...prev,
-                    socialMediaConfig: {
-                      ...(prev.socialMediaConfig || { defaultImageGenerator: 'dalle-3', defaultTone: 'promotional', autoPublishEnabled: true }),
-                      pageAccessToken: e.target.value,
-                    },
-                  }))
-                }
-                className="w-full pl-3.5 pr-10 py-2.5 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:border-blue-500 focus:ring-1 focus:ring-blue-500 text-slate-900 font-mono text-xs transition-colors"
-              />
-              <Key className="w-4 h-4 text-slate-400 absolute right-3 top-3 pointer-events-none" />
-            </div>
-            <p className="text-[10px] text-slate-500">
-              Can also be defined directly on the server container via <code className="bg-slate-100 px-1 py-0.5 rounded font-mono text-[10px]">FB_PAGE_ACCESS_TOKEN</code> and <code className="bg-slate-100 px-1 py-0.5 rounded font-mono text-[10px]">FB_PAGE_ID</code>.
-            </p>
           </div>
 
           {/* AI Image Generation Preferred Strategy */}

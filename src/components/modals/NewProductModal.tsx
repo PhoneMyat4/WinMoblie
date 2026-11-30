@@ -30,6 +30,7 @@ import {
   getModelsForBrand,
   getColorsForModel
 } from '../../data/categoryTaxonomy';
+import { GEMINI_TEXT_DEFAULT } from '../../config/aiModels';
 
 interface NewProductModalProps {
   settings: ShopSettings;
@@ -194,7 +195,7 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
   const modelInputRef = useRef<HTMLInputElement>(null);
   const modelDropdownRef = useRef<HTMLDivElement>(null);
 
-  // Google Search Grounding Specs & Live Market Price State (gemini-3.8-flash with googleSearch tool)
+  // Google Search Grounding Specs & Live Market Price State (Gemini with googleSearch tool)
   const [isSearchingGroundedSpecs, setIsSearchingGroundedSpecs] = useState<boolean>(false);
   const [searchSourceFocus, setSearchSourceFocus] = useState<'facebook_only' | 'all'>('facebook_only');
   const [groundedSpecsData, setGroundedSpecsData] = useState<{
@@ -1388,7 +1389,7 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
             </button>
           </div>
 
-          {/* GOOGLE SEARCH GROUNDED SPECS & LIVE MARKET PRICE (gemini-3.5-flash) */}
+          {/* GOOGLE SEARCH GROUNDED SPECS & LIVE MARKET PRICE */}
           <div className="p-4 bg-gradient-to-r from-sky-50/90 via-blue-50/60 to-indigo-50/40 border border-sky-200/90 rounded-2xl shadow-2xs space-y-3">
             <div className="flex flex-col gap-3">
               {/* Top: Title & Description */}
@@ -1401,7 +1402,7 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
                     <h4 className="text-xs font-bold text-slate-900">Google Search Grounded Specs & Live Market Price</h4>
                     <span className="px-2 py-0.5 bg-blue-100 text-blue-700 text-[10px] font-bold rounded-full inline-flex items-center gap-1">
                       <Sparkles className="w-3 h-3 shrink-0" />
-                      gemini-3.8-flash • googleSearch
+                      {GEMINI_TEXT_DEFAULT} • googleSearch
                     </span>
                   </div>
                   <p className="text-[11px] text-slate-600 mt-0.5 leading-relaxed">
@@ -1763,7 +1764,7 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
                       <span className="text-slate-500 font-medium">Estimated AI Task Cost:</span>
                       <span 
                         className="font-mono font-bold text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200 cursor-help"
-                        title={`Model tokens: ~$${groundedTokenUsage.tokenCostUsd} (gemini-3.8-flash: $0.10/1M in, $0.40/1M out) + Google Search Grounding: $${groundedTokenUsage.searchGroundingCostUsd} (paid tier; AI Studio free tier provides 1,500 free queries/day)`}
+                        title={`Model tokens: ~$${groundedTokenUsage.tokenCostUsd} (${GEMINI_TEXT_DEFAULT}: $0.10/1M in, $0.40/1M out) + Google Search Grounding: $${groundedTokenUsage.searchGroundingCostUsd} (paid tier; AI Studio free tier provides 1,500 free queries/day)`}
                       >
                         ~${groundedTokenUsage.estimatedTotalCostUsd} USD (≈ {groundedTokenUsage.estimatedCostMmk.toLocaleString()} MMK)
                       </span>

@@ -37,8 +37,32 @@ import {
   startTelegramPolling,
   stopTelegramPolling,
 } from './server/telegramBot';
-import { registerServerStateSnapshotGetter, ensureAuth, getLastFirestoreAuthError } from './server/posFirestoreService';
+import {
+  registerServerStateSnapshotGetter,
+  ensureAuth,
+  getLastFirestoreAuthError,
+  fetchOwnerSecretsVault,
+  invalidateOwnerSecretsCache,
+  invalidateGlobalSettingsCache,
+} from './server/posFirestoreService';
 import { archiveSalesData, listArchivedFiles } from './server/archiveService';
+import {
+  DEFAULT_COPILOT_MODEL,
+  DEFAULT_TELEGRAM_MODEL,
+  DEFAULT_MARKETING_TEXT_MODEL,
+  DEFAULT_MARKETING_IMAGE_MODEL,
+  OPENAI_CHAT_DEFAULT,
+  OPENAI_IMAGE_DEFAULT,
+  OPENAI_IMAGE_FAST,
+  GEMINI_TEXT_DEFAULT,
+  GEMINI_TEXT_LITE,
+  GEMINI_IMAGE_DEFAULT,
+  GEMINI_IMAGE_PRO,
+  normalizeAiChatModel,
+  normalizeMarketingTextModel,
+  normalizeGeminiImageModel,
+  isGeminiModel,
+} from './src/config/aiModels';
 
 async function startServer() {
   const app = express();
@@ -72,7 +96,49 @@ async function startServer() {
     role: string;
     expiresAt: number;
   }
+  const VERIFIED_TOKEN_CACHE_TTL_MS = 60_000;
+  const VERIFIED_TOKEN_CACHE_MAX_ENTRIES = 1000;
   const verifiedTokenCache = new Map<string, VerifiedCaller>();
+
+  function getTokenCacheKey(token: string): string {
+    return crypto.createHash('sha256').update(token).digest('hex');
+  }
+
+  function pruneVerifiedTokenCache(now = Date.now()): void {
+    for (const [key, entry] of verifiedTokenCache.entries()) {
+      if (entry.expiresAt <= now) {
+        verifiedTokenCache.delete(key);
+      }
+    }
+    while (verifiedTokenCache.size > VERIFIED_TOKEN_CACHE_MAX_ENTRIES) {
+      const oldestKey = verifiedTokenCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      verifiedTokenCache.delete(oldestKey);
+    }
+  }
+
+  function setVerifiedTokenCache(tokenKey: string, caller: VerifiedCaller): void {
+    const now = Date.now();
+    if (verifiedTokenCache.has(tokenKey)) {
+      verifiedTokenCache.delete(tokenKey);
+    } else if (verifiedTokenCache.size >= VERIFIED_TOKEN_CACHE_MAX_ENTRIES) {
+      pruneVerifiedTokenCache(now);
+      if (verifiedTokenCache.size >= VERIFIED_TOKEN_CACHE_MAX_ENTRIES) {
+        const oldestKey = verifiedTokenCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          verifiedTokenCache.delete(oldestKey);
+        }
+      }
+    }
+    verifiedTokenCache.set(tokenKey, caller);
+  }
+
+  const tokenCacheSweepTimer = setInterval(() => {
+    pruneVerifiedTokenCache(Date.now());
+  }, 60_000);
+  if (typeof (tokenCacheSweepTimer as any).unref === 'function') {
+    (tokenCacheSweepTimer as any).unref();
+  }
 
   async function verifyCallerToken(token: string): Promise<VerifiedCaller | null> {
     if (!token) return null;
@@ -83,13 +149,21 @@ async function startServer() {
         uid: 'server-admin',
         email: 'owner@apexpos.internal',
         role: 'Owner',
-        expiresAt: Date.now() + 60_000,
+        expiresAt: Date.now() + VERIFIED_TOKEN_CACHE_TTL_MS,
       };
     }
 
-    const cached = verifiedTokenCache.get(token);
-    if (cached && cached.expiresAt > Date.now()) {
-      return cached;
+    const tokenKey = getTokenCacheKey(token);
+    const now = Date.now();
+    const cached = verifiedTokenCache.get(tokenKey);
+    if (cached) {
+      if (cached.expiresAt > now) {
+        // Refresh LRU recency on cache hit
+        verifiedTokenCache.delete(tokenKey);
+        verifiedTokenCache.set(tokenKey, cached);
+        return cached;
+      }
+      verifiedTokenCache.delete(tokenKey);
     }
 
     if (!firebaseWebApiKey) return null;
@@ -141,9 +215,9 @@ async function startServer() {
         uid,
         email,
         role: resolvedRole || 'none',
-        expiresAt: Date.now() + 60_000,
+        expiresAt: Date.now() + VERIFIED_TOKEN_CACHE_TTL_MS,
       };
-      verifiedTokenCache.set(token, caller);
+      setVerifiedTokenCache(tokenKey, caller);
       return caller;
     } catch {
       return null;
@@ -257,16 +331,168 @@ async function startServer() {
     });
   });
 
+  // Async PBKDF2 helper (runs on libuv threadpool so 310k iterations never block Node.js event loop)
+  function pbkdf2Async(
+    secret: string,
+    salt: Buffer,
+    iterations: number,
+    keylen: number,
+    digest: string
+  ): Promise<Buffer> {
+    return new Promise((resolve, reject) => {
+      crypto.pbkdf2(secret, salt, iterations, keylen, digest, (err, derivedKey) => {
+        if (err) reject(err);
+        else resolve(derivedKey);
+      });
+    });
+  }
+
+  function timingSafeCompareStrings(a: string, b: string): boolean {
+    const bufA = Buffer.from(a, 'utf8');
+    const bufB = Buffer.from(b, 'utf8');
+    if (bufA.length !== bufB.length) return false;
+    return crypto.timingSafeEqual(bufA, bufB);
+  }
+
+  // Server-side rate limiting & brute-force lockout store for /api/auth/resolve-staff
+  const AUTH_IP_WINDOW_MS = 60 * 1000; // 1 minute
+  const AUTH_IP_MAX_REQUESTS = 15;
+  const AUTH_LOCKOUT_MAX_ATTEMPTS = 5;
+  const AUTH_LOCKOUT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+  const AUTH_LOCKOUT_DURATION_MS = 5 * 60 * 1000; // 5 minutes
+  const AUTH_TRACKER_MAX_ENTRIES = 10_000;
+
+  const authIpRequests = new Map<string, { count: number; windowStart: number }>();
+  const authLockouts = new Map<string, { attempts: number; firstAttemptAt: number; lockedUntil: number }>();
+
+  function getClientIp(req: express.Request): string {
+    const xff = req.headers['x-forwarded-for'];
+    if (typeof xff === 'string' && xff.trim()) {
+      return xff.split(',')[0].trim();
+    }
+    if (Array.isArray(xff) && xff.length > 0) {
+      return String(xff[0]).split(',')[0].trim();
+    }
+    return String(req.ip || req.socket?.remoteAddress || 'unknown').trim();
+  }
+
+  function pruneAuthTrackers(now: number) {
+    if (authIpRequests.size > AUTH_TRACKER_MAX_ENTRIES) {
+      for (const [k, v] of authIpRequests) {
+        if (now - v.windowStart >= AUTH_IP_WINDOW_MS) authIpRequests.delete(k);
+      }
+      if (authIpRequests.size > AUTH_TRACKER_MAX_ENTRIES) authIpRequests.clear();
+    }
+    if (authLockouts.size > AUTH_TRACKER_MAX_ENTRIES) {
+      for (const [k, v] of authLockouts) {
+        if (v.lockedUntil <= now && now - v.firstAttemptAt >= AUTH_LOCKOUT_WINDOW_MS) {
+          authLockouts.delete(k);
+        }
+      }
+      if (authLockouts.size > AUTH_TRACKER_MAX_ENTRIES) authLockouts.clear();
+    }
+  }
+
+  function checkIpRateLimit(ip: string, now: number): { allowed: boolean; retryAfterSeconds: number } {
+    pruneAuthTrackers(now);
+    const entry = authIpRequests.get(ip);
+    if (!entry || now - entry.windowStart >= AUTH_IP_WINDOW_MS) {
+      authIpRequests.set(ip, { count: 1, windowStart: now });
+      return { allowed: true, retryAfterSeconds: 0 };
+    }
+    entry.count += 1;
+    if (entry.count > AUTH_IP_MAX_REQUESTS) {
+      const retryAfterSeconds = Math.max(1, Math.ceil((entry.windowStart + AUTH_IP_WINDOW_MS - now) / 1000));
+      return { allowed: false, retryAfterSeconds };
+    }
+    return { allowed: true, retryAfterSeconds: 0 };
+  }
+
+  function getActiveServerLockout(keys: string[], now: number): { locked: boolean; retryAfterSeconds: number } {
+    for (const key of keys) {
+      const state = authLockouts.get(key);
+      if (!state) continue;
+      if (state.lockedUntil > now) {
+        return {
+          locked: true,
+          retryAfterSeconds: Math.max(1, Math.ceil((state.lockedUntil - now) / 1000)),
+        };
+      }
+      if (state.lockedUntil > 0 && state.lockedUntil <= now) {
+        authLockouts.delete(key);
+      }
+    }
+    return { locked: false, retryAfterSeconds: 0 };
+  }
+
+  function recordServerFailedLogin(keys: string[], now: number): { locked: boolean; attempts: number; retryAfterSeconds: number } {
+    pruneAuthTrackers(now);
+    let maxAttempts = 0;
+    let locked = false;
+    let retryAfterSeconds = 0;
+
+    for (const key of keys) {
+      const existing = authLockouts.get(key);
+      const expired = !existing || (now - existing.firstAttemptAt >= AUTH_LOCKOUT_WINDOW_MS && existing.lockedUntil <= now);
+      const nextAttempts = expired ? 1 : existing.attempts + 1;
+      const firstAttemptAt = expired ? now : existing.firstAttemptAt;
+      const lockedUntil = nextAttempts >= AUTH_LOCKOUT_MAX_ATTEMPTS ? now + AUTH_LOCKOUT_DURATION_MS : 0;
+      authLockouts.set(key, { attempts: nextAttempts, firstAttemptAt, lockedUntil });
+      if (nextAttempts > maxAttempts) maxAttempts = nextAttempts;
+      if (lockedUntil > now) {
+        locked = true;
+        retryAfterSeconds = Math.max(retryAfterSeconds, Math.ceil((lockedUntil - now) / 1000));
+      }
+    }
+
+    return { locked, attempts: maxAttempts, retryAfterSeconds };
+  }
+
+  function clearServerFailedLogin(keys: string[]) {
+    for (const key of keys) {
+      authLockouts.delete(key);
+    }
+  }
+
   // New-browser staff login resolution endpoint: verifies staff password server-side before returning the staff profile
   // Keeps /staffUsers protected by isStaff() in firestore.rules while allowing brand-new browsers to log in
   app.post('/api/auth/resolve-staff', async (req, res) => {
     try {
-      const cleanIdentifier = String(req.body?.identifier || '').trim().toLowerCase();
-      const cleanPassword = String(req.body?.password || '').trim();
+      const now = Date.now();
+      const clientIp = getClientIp(req);
+
+      // 0a. Per-IP sliding window rate limit (mitigates DoS & password spraying)
+      const rateLimit = checkIpRateLimit(clientIp, now);
+      if (!rateLimit.allowed) {
+        res.setHeader('Retry-After', String(rateLimit.retryAfterSeconds));
+        return res.status(429).json({
+          success: false,
+          locked: true,
+          retryAfterSeconds: rateLimit.retryAfterSeconds,
+          error: `Too many login requests. Please wait ${rateLimit.retryAfterSeconds} seconds before trying again.`,
+        });
+      }
+
+      const cleanIdentifier = String(req.body?.identifier || '').trim().toLowerCase().slice(0, 128);
+      const cleanPassword = String(req.body?.password || '').trim().slice(0, 256);
       if (!cleanIdentifier || !cleanPassword) {
         return res.status(400).json({
           success: false,
           error: 'Username and password are required.',
+        });
+      }
+
+      // 0b. Server-side per-account & IP+account failed-attempt lockout
+      const lockoutKeys = [`id:${cleanIdentifier}`, `ip_id:${clientIp}:${cleanIdentifier}`];
+      const existingLock = getActiveServerLockout(lockoutKeys, now);
+      if (existingLock.locked) {
+        res.setHeader('Retry-After', String(existingLock.retryAfterSeconds));
+        const mins = Math.ceil(existingLock.retryAfterSeconds / 60);
+        return res.status(429).json({
+          success: false,
+          locked: true,
+          retryAfterSeconds: existingLock.retryAfterSeconds,
+          error: `Account temporarily locked due to too many failed attempts. Please wait ${mins} minute(s) (${existingLock.retryAfterSeconds}s).`,
         });
       }
 
@@ -298,27 +524,42 @@ async function startServer() {
       });
 
       if (!matchedStaff) {
+        const failState = recordServerFailedLogin(lockoutKeys, Date.now());
+        if (failState.locked) {
+          res.setHeader('Retry-After', String(failState.retryAfterSeconds));
+          return res.status(429).json({
+            success: false,
+            locked: true,
+            retryAfterSeconds: failState.retryAfterSeconds,
+            error: `Too many failed attempts (${AUTH_LOCKOUT_MAX_ATTEMPTS}/${AUTH_LOCKOUT_MAX_ATTEMPTS}). Account locked for 5 minutes.`,
+          });
+        }
         return res.status(401).json({
           success: false,
           error: 'Invalid username or password.',
         });
       }
 
-      // 1. Verify password against stored PBKDF2 / legacy hash / bootstrap credential
+      // 1. Verify password asynchronously using libuv threadpool + constant-time timingSafeEqual
       let isPasswordValid = false;
+      let needsServerPbkdf2Upgrade = false;
       if (
         typeof matchedStaff.credentialHash === 'string' &&
         matchedStaff.credentialHash.startsWith('pbkdf2_') &&
         typeof matchedStaff.credentialSalt === 'string' &&
         matchedStaff.credentialSalt.length >= 16
       ) {
-        const iterations = Number(matchedStaff.credentialIterations) || 310000;
+        const rawIterations = Number(matchedStaff.credentialIterations) || 310000;
+        const iterations = Math.min(Math.max(Math.floor(rawIterations), 10_000), 600_000);
         const cleanSaltHex = matchedStaff.credentialSalt.replace(/[^0-9a-fA-F]/g, '');
         const saltBuffer = Buffer.from(cleanSaltHex, 'hex');
-        const derivedHex = crypto
-          .pbkdf2Sync(cleanPassword, saltBuffer, iterations, 32, 'sha256')
-          .toString('hex');
-        isPasswordValid = `pbkdf2_${derivedHex}` === matchedStaff.credentialHash;
+        const derivedHex = (
+          await pbkdf2Async(cleanPassword, saltBuffer, iterations, 32, 'sha256')
+        ).toString('hex');
+        isPasswordValid = timingSafeCompareStrings(`pbkdf2_${derivedHex}`, matchedStaff.credentialHash);
+        if (isPasswordValid && (matchedStaff.pin || matchedStaff.password)) {
+          needsServerPbkdf2Upgrade = true;
+        }
       } else if (
         typeof matchedStaff.credentialHash === 'string' &&
         matchedStaff.credentialHash.startsWith('sha_')
@@ -334,14 +575,18 @@ async function startServer() {
         h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
         h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
         const legacyHash = `sha_${(h2 >>> 0).toString(16).padStart(8, '0')}${(h1 >>> 0).toString(16).padStart(8, '0')}`;
-        isPasswordValid = legacyHash === matchedStaff.credentialHash;
+        isPasswordValid = timingSafeCompareStrings(legacyHash, matchedStaff.credentialHash);
+        if (isPasswordValid) needsServerPbkdf2Upgrade = true;
       } else if (!matchedStaff.credentialHash) {
-        isPasswordValid =
-          Boolean(matchedStaff.password && String(matchedStaff.password) === cleanPassword) ||
-          Boolean(matchedStaff.pin && String(matchedStaff.pin) === cleanPassword);
+        const matchesPassword =
+          Boolean(matchedStaff.password) && timingSafeCompareStrings(String(matchedStaff.password), cleanPassword);
+        const matchesPin =
+          Boolean(matchedStaff.pin) && timingSafeCompareStrings(String(matchedStaff.pin), cleanPassword);
+        isPasswordValid = matchesPassword || matchesPin;
+        if (isPasswordValid) needsServerPbkdf2Upgrade = true;
       }
 
-      // Compute candidate emails and Firebase Auth passwords for this staff member
+      // Compute candidate emails and Firebase Auth passwords for this staff member (async PBKDF2)
       const cleanUsernameSlug = String(matchedStaff.username || matchedStaff.id || 'staff')
         .trim()
         .toLowerCase()
@@ -356,9 +601,9 @@ async function startServer() {
         `fb_auth_v2_${matchedStaff.id || matchedStaff.username}`,
         'utf8'
       ).subarray(0, 16);
-      const derivedStrongHex = crypto
-        .pbkdf2Sync(`${matchedStaff.id}:${cleanPassword}`, fixedSaltBytes, 10000, 32, 'sha256')
-        .toString('hex');
+      const derivedStrongHex = (
+        await pbkdf2Async(`${matchedStaff.id}:${cleanPassword}`, fixedSaltBytes, 10000, 32, 'sha256')
+      ).toString('hex');
       const strongPassword = `Pos#${derivedStrongHex.slice(0, 24)}!9`;
       const legacyPassword =
         cleanPassword.length >= 6 ? cleanPassword : `${cleanPassword}123456`.slice(0, 12);
@@ -434,10 +679,47 @@ async function startServer() {
       }
 
       if (!isPasswordValid) {
+        const failState = recordServerFailedLogin(lockoutKeys, Date.now());
+        if (failState.locked) {
+          res.setHeader('Retry-After', String(failState.retryAfterSeconds));
+          return res.status(429).json({
+            success: false,
+            locked: true,
+            retryAfterSeconds: failState.retryAfterSeconds,
+            error: `Too many failed attempts (${AUTH_LOCKOUT_MAX_ATTEMPTS}/${AUTH_LOCKOUT_MAX_ATTEMPTS}). Account locked for 5 minutes.`,
+          });
+        }
         return res.status(401).json({
           success: false,
           error: 'Invalid username or password.',
         });
+      }
+
+      // Clear server-side lockout counters upon successful authentication
+      clearServerFailedLogin(lockoutKeys);
+
+      // 2b. Upgrade legacy/plaintext credential to salted PBKDF2 directly on the server (never leak hashes to response)
+      if (needsServerPbkdf2Upgrade) {
+        try {
+          const newSalt = crypto.randomBytes(16);
+          const newDerivedHex = (
+            await pbkdf2Async(cleanPassword, newSalt, 310000, 32, 'sha256')
+          ).toString('hex');
+          await setDoc(
+            doc(db, 'staffUsers', String(matchedStaff.id)),
+            {
+              credentialHash: `pbkdf2_${newDerivedHex}`,
+              credentialSalt: newSalt.toString('hex'),
+              credentialIterations: 310000,
+              pin: deleteField(),
+              password: deleteField(),
+              updatedAt: new Date().toISOString(),
+            },
+            { merge: true }
+          );
+        } catch {
+          // Non-fatal
+        }
       }
 
       // 3. Ensure /staffAccess/{firebaseUid} is provisioned by the Owner server session so Cashier/Manager/Inventory_Staff pass isStaff() in firestore.rules
@@ -471,9 +753,13 @@ async function startServer() {
         }
       }
 
+      // S2: Strictly strip all credential secrets, hashes, salts, and iteration counts from HTTP response
       const sanitizedStaff = { ...matchedStaff };
       delete sanitizedStaff.pin;
       delete sanitizedStaff.password;
+      delete sanitizedStaff.credentialHash;
+      delete sanitizedStaff.credentialSalt;
+      delete sanitizedStaff.credentialIterations;
 
       return res.json({
         success: true,
@@ -647,8 +933,9 @@ async function startServer() {
   let serverStateSnapshot: Record<string, any> | null = null;
   let lastServerStateTimestamp = 0;
   // Per-IP sliding-window rate limiter on /api/* endpoints to prevent brute-force & abuse (H13)
+  const API_RATE_BUCKETS_MAX_ENTRIES = 10_000;
   const apiRateBuckets = new Map<string, { count: number; resetAt: number }>();
-  setInterval(() => {
+  const apiRateSweepTimer = setInterval(() => {
     const now = Date.now();
     for (const [key, bucket] of apiRateBuckets.entries()) {
       if (now > bucket.resetAt) {
@@ -656,6 +943,9 @@ async function startServer() {
       }
     }
   }, 60_000);
+  if (typeof (apiRateSweepTimer as any).unref === 'function') {
+    (apiRateSweepTimer as any).unref();
+  }
 
   app.use('/api', (req, res, next) => {
     const ip = req.ip || req.socket?.remoteAddress || 'local';
@@ -670,6 +960,10 @@ async function startServer() {
 
     const current = apiRateBuckets.get(bucketKey);
     if (!current || now > current.resetAt) {
+      if (!current && apiRateBuckets.size >= API_RATE_BUCKETS_MAX_ENTRIES) {
+        const oldestKey = apiRateBuckets.keys().next().value;
+        if (oldestKey !== undefined) apiRateBuckets.delete(oldestKey);
+      }
       apiRateBuckets.set(bucketKey, { count: 1, resetAt: now + windowMs });
     } else {
       current.count += 1;
@@ -967,7 +1261,7 @@ If the image is blurry, poorly lit, or does not show a phone box/label, set conf
         try {
           const ai = getGenAI();
           const response = await ai.models.generateContent({
-            model: 'gemini-3.8-flash',
+            model: GEMINI_TEXT_DEFAULT,
             contents: {
               parts: [
                 {
@@ -1005,7 +1299,7 @@ If the image is blurry, poorly lit, or does not show a phone box/label, set conf
 
           if (response.text) {
             parsedData = JSON.parse(response.text.trim());
-            engineUsed = 'Gemini 3.7 Vision';
+            engineUsed = 'Gemini 4 Hydrogen Vision';
           }
         } catch (geminiError: any) {
           console.warn('Gemini vision extraction failed, falling back to OpenAI Vision:', geminiError?.message || geminiError);
@@ -1017,7 +1311,7 @@ If the image is blurry, poorly lit, or does not show a phone box/label, set conf
         try {
           const openai = getOpenAI();
           const aiResponse = await openai.chat.completions.create({
-            model: 'gpt-4o-mini',
+            model: OPENAI_CHAT_DEFAULT,
             response_format: { type: 'json_object' },
             messages: [
               {
@@ -1143,17 +1437,9 @@ If the image is blurry, poorly lit, or does not show a phone box/label, set conf
       const requestedModel = typeof model === 'string' ? model.trim() : '';
       const settingsModel = (context?.settings as any)?.secrets?.chatAssistantModel;
       const serverEnvModel = process.env.CHAT_ASSISTANT_MODEL;
-      const candidateModel = requestedModel || settingsModel || serverEnvModel || 'gpt-5.6-luna';
+      const candidateModel = requestedModel || settingsModel || serverEnvModel || DEFAULT_COPILOT_MODEL;
 
-      // Accept any valid model string
-      let activeModel =
-        typeof candidateModel === 'string' && /^[a-zA-Z0-9_.-]+$/.test(candidateModel)
-          ? candidateModel
-          : 'gpt-5.6-luna';
-
-      if (activeModel === 'gemini-3.5-flash') {
-        activeModel = 'gemini-3.8-flash';
-      }
+      let activeModel = normalizeAiChatModel(candidateModel, DEFAULT_COPILOT_MODEL);
 
       // Check admin authorization: verify exclusively against server ADMIN_AUDIT_KEY or verified Firebase ID token role (R1 & R2 — never trust req.body.userRole)
       const hasAuditKeyHeader = Boolean(
@@ -1212,7 +1498,7 @@ If the image is blurry, poorly lit, or does not show a phone box/label, set conf
       if (!targetOpenAiKey && process.env.GEMINI_API_KEY) {
         const geminiKey = process.env.GEMINI_API_KEY;
         const ai = getGenAI();
-        const geminiTargetModel = 'gemini-3.8-flash';
+        const geminiTargetModel = isGeminiModel(activeModel) ? activeModel : GEMINI_TEXT_DEFAULT;
 
         // Prepare store context for Gemini
         let storeContextText = `\n\n[STORE REAL-TIME INVENTORY & OPERATIONAL CONTEXT]\n`;
@@ -1357,7 +1643,7 @@ If the image is blurry, poorly lit, or does not show a phone box/label, set conf
       }
 
       // Step 1: Initial call with OpenAI Tool Declarations using selected model
-      const openAiExecutionModel = activeModel.toLowerCase().startsWith('gemini') ? 'gpt-5.6-luna' : activeModel;
+      const openAiExecutionModel = isGeminiModel(activeModel) ? OPENAI_CHAT_DEFAULT : activeModel;
       const response = await executeOpenAiChatCompletionWithTools(openai, {
         model: openAiExecutionModel,
         messages: formattedMessages,
@@ -1570,9 +1856,8 @@ If the image is blurry, poorly lit, or does not show a phone box/label, set conf
         return res.status(400).json({ success: false, error: 'Product details are required for ad copywriting.' });
       }
 
-      // Dynamic model selection with fallback default
-      const requestedModel = (typeof model === 'string' && model.trim()) ? model.trim() : 'gpt-4o-mini';
-      let activeModel = requestedModel;
+      // Dynamic model selection with fallback default & legacy alias normalization
+      let activeModel = normalizeMarketingTextModel(model, DEFAULT_MARKETING_TEXT_MODEL);
 
       const storeName = settings?.shopName || 'Golden Star Mobile';
       const currency = settings?.currencySymbol || 'MMK';
@@ -1806,10 +2091,10 @@ Write directly in engaging bilingual (Burmese & English) or fluent English suite
           });
         } catch (openAiErr: any) {
           console.warn(`[Social Marketing] OpenAI Responses API failed with model ${activeModel} (${openAiErr?.message || openAiErr}). Attempting default fallback...`);
-          // If a specific high-tier model like gpt-5 fails or lacks access, retry with standard gpt-4o-mini
-          if (activeModel !== 'gpt-4o-mini') {
+          // If a specific model fails or lacks access, retry with standard gpt-4o-mini
+          if (activeModel !== OPENAI_CHAT_DEFAULT) {
             try {
-              activeModel = 'gpt-4o-mini';
+              activeModel = OPENAI_CHAT_DEFAULT;
               generatedCopy = await executeOpenAiResponseAgenticLoop({
                 client: openai,
                 model: activeModel,
@@ -1820,7 +2105,7 @@ Write directly in engaging bilingual (Burmese & English) or fluent English suite
                 maxTokens: 1500,
               });
             } catch (retryErr: any) {
-              console.warn('[Social Marketing] Fallback to gpt-4o-mini failed:', retryErr?.message || retryErr);
+              console.warn(`[Social Marketing] Fallback to ${OPENAI_CHAT_DEFAULT} failed:`, retryErr?.message || retryErr);
             }
           }
         }
@@ -1905,7 +2190,7 @@ Output a JSON response with:
 3. "commercialPrompt": a single-paragraph photorealistic commercial advertisement photography prompt (max 65 words) featuring this exact product on an ultra-luxury obsidian pedestal with subtle dramatic rim lighting, soft reflections, 8k resolution.`;
 
         const resp = await ai.models.generateContent({
-          model: 'gemini-3.8-flash',
+          model: GEMINI_TEXT_DEFAULT,
           contents: {
             parts: [
               { inlineData: { mimeType, data: cleanBase64 } },
@@ -1946,9 +2231,8 @@ Output a JSON response with:
         return res.status(400).json({ success: false, error: 'Product details required for AI image generation.' });
       }
 
-      // Dynamic image model selection with fallback default
-      const requestedModel = (typeof model === 'string' && model.trim()) ? model.trim() : 'gemini-3.1-flash-image-preview';
-      let activeImageModel = requestedModel;
+      // Dynamic image model selection with fallback default & legacy alias normalization
+      let activeImageModel = normalizeGeminiImageModel(model, DEFAULT_MARKETING_IMAGE_MODEL);
 
       const targetOpenAiKey = process.env.OPENAI_API_KEY;
       let openai: OpenAI | null = null;
@@ -1978,7 +2262,7 @@ Output a JSON response with:
           try {
             const ai = getGenAI();
             const enrichRes = await ai.models.generateContent({
-              model: 'gemini-3.8-flash',
+              model: GEMINI_TEXT_DEFAULT,
               contents: {
                 parts: [
                   { inlineData: { mimeType: refMimeType, data: cleanRefBase64 } },
@@ -1998,17 +2282,16 @@ Output a JSON response with:
       let source: string = 'curated_studio';
       let engine: string = 'Commercial Studio';
 
-      // Tier 0: Google Gemini Image Generation & Editing (gemini-3.1-flash-image-preview / gemini-3.1-flash-image)
-      if (activeImageModel.includes('gemini') || activeImageModel === 'gemini-3.1-flash-image-preview') {
+      // Tier 0: Google Gemini Image Generation & Editing
+      if (isGeminiModel(activeImageModel)) {
         const geminiKey = process.env.GEMINI_API_KEY;
         if (geminiKey) {
           try {
             const ai = getGenAI();
             const candidateModels = [
               activeImageModel,
-              'gemini-3.1-flash-image-preview',
-              'gemini-3.1-flash-image',
-              'gemini-3.1-flash-lite-image',
+              GEMINI_IMAGE_DEFAULT,
+              GEMINI_IMAGE_PRO,
             ];
             const uniqueModels = Array.from(new Set(candidateModels));
 
@@ -2067,10 +2350,10 @@ Output a JSON response with:
 
       // Tier 1 & 2: OpenAI DALL-E Generation (Honors selected model: dall-e-3 or dall-e-2)
       if (!generatedImageUrl && openai && activeImageModel !== 'flux-turbo') {
-        if (activeImageModel === 'dall-e-2') {
+        if (activeImageModel === OPENAI_IMAGE_FAST) {
           try {
             const imgRes2 = await openai.images.generate({
-              model: 'dall-e-2',
+              model: OPENAI_IMAGE_FAST,
               prompt: effectivePrompt.slice(0, 950),
               n: 1,
               size: '1024x1024',
@@ -2087,7 +2370,7 @@ Output a JSON response with:
           // Default or explicit dall-e-3
           try {
             const imgRes = await openai.images.generate({
-              model: 'dall-e-3',
+              model: OPENAI_IMAGE_DEFAULT,
               prompt: effectivePrompt,
               n: 1,
               size: '1024x1024',
@@ -2105,7 +2388,7 @@ Output a JSON response with:
             // Fallback to DALL-E 2
             try {
               const imgRes2 = await openai.images.generate({
-                model: 'dall-e-2',
+                model: OPENAI_IMAGE_FAST,
                 prompt: effectivePrompt.slice(0, 950),
                 n: 1,
                 size: '1024x1024',
@@ -2114,7 +2397,7 @@ Output a JSON response with:
                 generatedImageUrl = imgRes2.data[0].url;
                 source = 'ai_generated';
                 engine = 'DALL-E 2';
-                activeImageModel = 'dall-e-2';
+                activeImageModel = OPENAI_IMAGE_FAST;
               }
             } catch (dalle2Err: any) {
               console.log(`[SocialMarketing] DALL-E 2 fallback failed (${dalle2Err?.message || 'skipped'}).`);
@@ -2177,7 +2460,7 @@ Output a JSON response with:
     }
   });
 
-  // Step 2.5: Media Management - AI Image Editing with Text Prompts (gemini-3.1-flash-image-preview)
+  // Step 2.5: Media Management - AI Image Editing with Text Prompts (Gemini Image)
   app.post('/api/social-marketing/edit-image', requireRole('Owner', 'Manager'), async (req, res) => {
     try {
       const { image, prompt, model, product } = req.body;
@@ -2214,11 +2497,11 @@ Output a JSON response with:
       }
 
       const ai = getGenAI();
+      const normalizedImageModel = normalizeGeminiImageModel(model, GEMINI_IMAGE_DEFAULT);
       const candidateModels = [
-        model || 'gemini-3.1-flash-image-preview',
-        'gemini-3.1-flash-image-preview',
-        'gemini-3.1-flash-image',
-        'gemini-3.1-flash-lite-image',
+        isGeminiModel(normalizedImageModel) ? normalizedImageModel : GEMINI_IMAGE_DEFAULT,
+        GEMINI_IMAGE_DEFAULT,
+        GEMINI_IMAGE_PRO,
       ];
       const uniqueModels = Array.from(new Set(candidateModels.filter(Boolean)));
 
@@ -2315,7 +2598,7 @@ const VERIFIED_MYANMAR_STORE_PAGES: Record<string, string> = {
   'star mobile': 'https://www.facebook.com/StarMobileMyanmar',
 };
 
-// Google Search Grounded Specs & Live Myanmar Market Price (gemini-3.5-flash with googleSearch tool)
+// Google Search Grounded Specs & Live Myanmar Market Price (Gemini with googleSearch tool)
   app.post('/api/products/search-grounded-specs', async (req, res) => {
     try {
       const { query, brand, model, sourceFocus } = req.body;
@@ -2446,7 +2729,7 @@ Format your output as valid JSON within a \`\`\`json ... \`\`\` code block:
 \`\`\`
 Ensure all pricing values are valid numbers (MMK).`;
 
-      const candidateModels = ['gemini-3.8-flash'];
+      const candidateModels = [GEMINI_TEXT_DEFAULT, GEMINI_TEXT_LITE];
       let lastErr: any = null;
       let finalResult: any = null;
       let groundingMeta: any = null;
@@ -2572,7 +2855,7 @@ Ensure all pricing values are valid numbers (MMK).`;
       const candidatesTokens = usageMetadata?.candidatesTokenCount || 0;
       const totalTokens = usageMetadata?.totalTokenCount || (promptTokens + candidatesTokens);
 
-      // Gemini 3.8 Flash pricing: $0.10 / 1M input tokens, $0.40 / 1M output tokens
+      // Gemini 4 Hydrogen pricing estimate: $0.10 / 1M input tokens, $0.40 / 1M output tokens
       const tokenCostUsd = ((promptTokens * 0.10) / 1_000_000) + ((candidatesTokens * 0.40) / 1_000_000);
       // Google Search Grounding: $35 per 1,000 queries = $0.035 per search query (on paid tier; free up to 1,500/day on AI Studio free tier)
       const searchQueriesCount = groundingMeta?.webSearchQueries?.length || 1;
@@ -2647,7 +2930,7 @@ Output your findings in JSON format inside a \`\`\`json ... \`\`\` block:
 \`\`\`
 Ensure all numbers are integers without commas.`;
 
-      const candidateModels = ['gemini-3.8-flash'];
+      const candidateModels = [GEMINI_TEXT_DEFAULT, GEMINI_TEXT_LITE];
       let lastErr: any = null;
       let analysisResult: any = null;
       let groundingMeta: any = null;
@@ -2721,8 +3004,21 @@ Ensure all numbers are integers without commas.`;
         return res.status(400).json({ success: false, error: 'Post caption/text cannot be empty.' });
       }
 
-      const activePageId = customPageId || settings?.socialMediaConfig?.pageId || process.env.FB_PAGE_ID;
-      const activeToken = customToken || settings?.socialMediaConfig?.pageAccessToken || process.env.FB_PAGE_ACCESS_TOKEN;
+      const ownerVault =
+        !process.env.FB_PAGE_ACCESS_TOKEN || !process.env.FB_PAGE_ID
+          ? await fetchOwnerSecretsVault()
+          : undefined;
+      const activePageId =
+        customPageId ||
+        settings?.socialMediaConfig?.pageId ||
+        ownerVault?.fbPageId ||
+        process.env.FB_PAGE_ID;
+      // Only honor explicit draft token from Owner; Managers and standard publishes use server .env or Owner Vault
+      const callerRole = String((req as any).user?.role || '');
+      const activeToken =
+        (callerRole === 'Owner' ? customToken : undefined) ||
+        process.env.FB_PAGE_ACCESS_TOKEN ||
+        ownerVault?.fbPageAccessToken;
       const pageName = settings?.socialMediaConfig?.pageName || settings?.shopName || 'Facebook Business Page';
 
       const now = new Date();
@@ -2832,17 +3128,24 @@ Ensure all numbers are integers without commas.`;
     }
   });
 
-  // Dedicated endpoint: Test Facebook Page credentials (Owner/Manager only)
+  // Dedicated endpoint: Test Facebook Page credentials (Owner/Manager only; token resolved server-side from .env or Owner vault)
   app.post('/api/facebook/test-connection', requireRole('Owner', 'Manager'), async (req, res) => {
     try {
       const { pageId, pageAccessToken } = req.body;
-      const targetPageId = pageId || process.env.FB_PAGE_ID;
-      const targetToken = pageAccessToken || process.env.FB_PAGE_ACCESS_TOKEN;
+      const callerRole = String((req as any).user?.role || '');
+      const ownerVault = await fetchOwnerSecretsVault(true);
+      const targetPageId = pageId || ownerVault?.fbPageId || process.env.FB_PAGE_ID;
+      const targetToken =
+        (callerRole === 'Owner' && typeof pageAccessToken === 'string' && pageAccessToken.trim()
+          ? pageAccessToken.trim()
+          : undefined) ||
+        ownerVault?.fbPageAccessToken ||
+        process.env.FB_PAGE_ACCESS_TOKEN;
 
       if (!targetPageId || !targetToken) {
         return res.status(400).json({
           success: false,
-          error: 'Facebook Page ID and Page Access Token are required to test the connection.',
+          error: 'Facebook Page ID and Page Access Token are required (configure token in Owner Secrets Vault or FB_PAGE_ACCESS_TOKEN).',
         });
       }
 
@@ -2860,14 +3163,24 @@ Ensure all numbers are integers without commas.`;
     }
   });
 
-  // Status check for server-level Facebook environment credentials
-  app.get('/api/facebook/status', requireRole('Owner', 'Manager'), (req, res) => {
-    const hasEnvPageId = Boolean(process.env.FB_PAGE_ID);
-    const hasEnvToken = Boolean(process.env.FB_PAGE_ACCESS_TOKEN);
+  // Status check for server-level Facebook credentials (.env or Owner vault)
+  app.get('/api/facebook/status', requireRole('Owner', 'Manager'), async (_req, res) => {
+    const ownerVault = await fetchOwnerSecretsVault();
+    const resolvedPageId = process.env.FB_PAGE_ID || ownerVault?.fbPageId || '';
+    const hasToken = Boolean(process.env.FB_PAGE_ACCESS_TOKEN || ownerVault?.fbPageAccessToken);
     res.json({
-      configuredInEnv: hasEnvPageId && hasEnvToken,
-      pageId: process.env.FB_PAGE_ID ? `${process.env.FB_PAGE_ID.substring(0, 4)}...` : null,
+      configuredInEnv: Boolean(process.env.FB_PAGE_ID && process.env.FB_PAGE_ACCESS_TOKEN),
+      configuredInVault: Boolean(ownerVault?.fbPageAccessToken),
+      configured: Boolean(resolvedPageId && hasToken),
+      pageId: resolvedPageId ? `${resolvedPageId.substring(0, 4)}...` : null,
     });
+  });
+
+  // Invalidate server-side settings & Owner vault TTL caches immediately after Owner saves Secrets Vault
+  app.post('/api/secrets/invalidate-cache', requireRole('Owner'), (_req, res) => {
+    invalidateOwnerSecretsCache();
+    invalidateGlobalSettingsCache();
+    res.json({ success: true });
   });
 
   // Status check for server-level environment secrets & masked previews (Owner only)
@@ -2904,7 +3217,8 @@ Ensure all numbers are integers without commas.`;
       if (!targetKey) {
         return res.status(400).json({ success: false, error: 'No OPENAI_API_KEY configured in server environment (.env).' });
       }
-      const testModel = model || 'gpt-4o-mini';
+      const normalizedCandidate = normalizeAiChatModel(model, OPENAI_CHAT_DEFAULT);
+      const testModel = isGeminiModel(normalizedCandidate) ? OPENAI_CHAT_DEFAULT : normalizedCandidate;
       const client = new OpenAI({ apiKey: targetKey });
       const startTime = Date.now();
       const response = await client.chat.completions.create({
@@ -2944,14 +3258,14 @@ Ensure all numbers are integers without commas.`;
       });
       const startTime = Date.now();
       const result = await client.models.generateContent({
-        model: 'gemini-flash-latest',
+        model: GEMINI_TEXT_DEFAULT,
         contents: 'ping',
       });
       const latencyMs = Date.now() - startTime;
       return res.json({
         success: true,
         latencyMs,
-        model: 'gemini-flash-latest',
+        model: GEMINI_TEXT_DEFAULT,
         message: 'Google Gemini API key validated successfully from server environment!',
       });
     } catch (err: any) {
@@ -2966,9 +3280,10 @@ Ensure all numbers are integers without commas.`;
   app.post('/api/secrets/test-telegram', requireRole('Owner'), async (req, res) => {
     try {
       const { botToken, chatId, model } = req.body;
-      const targetToken = botToken || process.env.TELEGRAM_BOT_TOKEN;
-      const rawTargetChat = chatId || process.env.TELEGRAM_CHAT_ID || process.env.TELEGRAM_ALLOWED_CHAT_IDS;
-      const configuredModel = model || process.env.TELEGRAM_AI_MODEL || 'gpt-4o-mini';
+      const ownerVault = !botToken || !chatId ? await fetchOwnerSecretsVault(true) : undefined;
+      const targetToken = botToken || ownerVault?.telegramBotToken || process.env.TELEGRAM_BOT_TOKEN;
+      const rawTargetChat = chatId || ownerVault?.telegramChatId || process.env.TELEGRAM_CHAT_ID || process.env.TELEGRAM_ALLOWED_CHAT_IDS;
+      const configuredModel = normalizeAiChatModel(model || process.env.TELEGRAM_AI_MODEL, DEFAULT_TELEGRAM_MODEL);
 
       if (!targetToken || !rawTargetChat) {
         return res.status(400).json({
@@ -3034,13 +3349,43 @@ Ensure all numbers are integers without commas.`;
     }
   });
 
-  // Test Webhook ping endpoint (Owner only)
+  // Test Webhook ping endpoint (Owner only, with SSRF host/scheme validation)
   app.post('/api/secrets/test-webhook', requireRole('Owner'), async (req, res) => {
     try {
       const { url, secret } = req.body;
-      if (!url) {
+      if (!url || typeof url !== 'string') {
         return res.status(400).json({ success: false, error: 'Webhook URL is required.' });
       }
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(url.trim());
+      } catch {
+        return res.status(400).json({ success: false, error: 'Invalid webhook URL format.' });
+      }
+      if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+        return res.status(400).json({ success: false, error: 'Webhook URL must use http:// or https://.' });
+      }
+      const hostname = parsedUrl.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+      const isPrivateOrLocalHost =
+        hostname === 'localhost' ||
+        hostname === '0.0.0.0' ||
+        hostname === '::1' ||
+        hostname.endsWith('.local') ||
+        hostname.endsWith('.internal') ||
+        /^127\./.test(hostname) ||
+        /^10\./.test(hostname) ||
+        /^192\.168\./.test(hostname) ||
+        /^169\.254\./.test(hostname) ||
+        /^172\.(1[6-9]|2\d|3[0-1])\./.test(hostname) ||
+        /^f[cd][0-9a-f]{2}:/i.test(hostname) ||
+        /^fe80:/i.test(hostname);
+      if (isPrivateOrLocalHost) {
+        return res.status(400).json({
+          success: false,
+          error: 'Webhook URL cannot target localhost, private network, or metadata addresses.',
+        });
+      }
+
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
         'User-Agent': 'MobileShop-POS-Webhook/1.0',
@@ -3049,7 +3394,7 @@ Ensure all numbers are integers without commas.`;
         headers['Authorization'] = `Bearer ${secret}`;
         headers['X-Webhook-Secret'] = secret;
       }
-      const response = await fetch(url, {
+      const response = await fetch(parsedUrl.toString(), {
         method: 'POST',
         headers,
         body: JSON.stringify({
