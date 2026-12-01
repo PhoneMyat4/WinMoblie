@@ -9,6 +9,7 @@ import {
   formatVariantSpecsSummary,
   extractNormalizedRam,
   extractNormalizedRom,
+  normalizeVariantText,
   StructuredSkuSpecs
 } from '../../utils/variantUtils';
 import { BoxScannerModal } from './BoxScannerModal';
@@ -68,7 +69,7 @@ export const extractCleanModelName = (rawNameOrModel: string | undefined, brandN
   if (!rawNameOrModel || !rawNameOrModel.trim()) return '';
   const trimmed = rawNameOrModel.trim();
   if (!brandName || !brandName.trim()) return trimmed;
-  const brandPattern = new RegExp(`^${brandName.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*`, 'i');
+  const brandPattern = new RegExp(`^${brandName.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s+`, 'i');
   return trimmed.replace(brandPattern, '').trim() || trimmed;
 };
 
@@ -152,6 +153,7 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
   const [copiedAddedLog, setCopiedAddedLog] = useState<boolean>(false);
   const formScrollRef = useRef<HTMLFormElement>(null);
   const loadedFromExistingRef = useRef<string | null>(null);
+  const lastSyncedVariantIdRef = useRef<string | null>(null);
   const [isBoxScannerOpen, setIsBoxScannerOpen] = useState<boolean>(false);
   const [isFormulaCalculatorOpen, setIsFormulaCalculatorOpen] = useState<boolean>(false);
   const [autoCalcNotice, setAutoCalcNotice] = useState<string | null>(null);
@@ -615,9 +617,13 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
   const currentFormSpecs = useMemo(() => {
     const cleanModel = extractCleanModelName(model || name, brand);
     const trimmedBrand = brand.trim();
-    const fullProductName = trimmedBrand && !cleanModel.toLowerCase().startsWith(trimmedBrand.toLowerCase())
-      ? `${trimmedBrand} ${cleanModel}`
-      : (cleanModel || name);
+    const lowerClean = cleanModel.toLowerCase();
+    const lowerBrand = trimmedBrand.toLowerCase();
+    const fullProductName = !cleanModel
+      ? ''
+      : trimmedBrand && lowerClean !== lowerBrand && !lowerClean.startsWith(lowerBrand + ' ')
+        ? `${trimmedBrand} ${cleanModel}`
+        : cleanModel;
 
     return {
       name: fullProductName,
@@ -636,6 +642,7 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
   // Dynamic EXACT Variant Match in catalog
   const matchedExactVariant = useMemo(() => {
     if (editingProduct) return null;
+    if (!currentFormSpecs.name || !currentFormSpecs.name.trim()) return null;
     return findExactVariantMatch(products, currentFormSpecs);
   }, [products, currentFormSpecs, editingProduct]);
 
@@ -739,6 +746,29 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
     }
   }, [editingProduct, matchedExactVariant, catalogProductPool, sku, barcode, category, subCategory, brand, model, name, childCategory, ram, rom, color]);
 
+  // When typing or changing fields causes the form to match an existing registered product,
+  // sync its SKU/Barcode and pre-fill prices if still 0 so restocking doesn't overwrite with 0 or stale codes.
+  useEffect(() => {
+    if (editingProduct) return;
+    if (!matchedExactVariant) {
+      lastSyncedVariantIdRef.current = null;
+      return;
+    }
+    if (lastSyncedVariantIdRef.current === matchedExactVariant.id) return;
+    lastSyncedVariantIdRef.current = matchedExactVariant.id;
+    loadedFromExistingRef.current = matchedExactVariant.id;
+
+    setIsSkuAutoSync(false);
+    if (matchedExactVariant.sku) setSku(matchedExactVariant.sku);
+    if (matchedExactVariant.barcode) setBarcode(matchedExactVariant.barcode);
+    if (costPrice === 0 && (matchedExactVariant.costPrice || 0) > 0) {
+      setCostPrice(matchedExactVariant.costPrice);
+    }
+    if (sellingPrice === 0 && (matchedExactVariant.sellingPrice || 0) > 0) {
+      setSellingPrice(matchedExactVariant.sellingPrice);
+    }
+  }, [editingProduct, matchedExactVariant, costPrice, sellingPrice]);
+
   const showSessionLogPanel = Boolean(keepOpenOnAdd && !editingProduct);
 
   const sessionTotalUnits = useMemo(
@@ -798,6 +828,7 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
 
     const nextPool = [...catalogProductPool, savedProduct];
     loadedFromExistingRef.current = null;
+    lastSyncedVariantIdRef.current = null;
     setName('');
     setModel('');
     setChildCategory('');
@@ -826,6 +857,7 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
   // Reset all item-specific fields (pricing, stock, SKU, barcode, specs, IMEIs, photo, description)
   const resetItemDetails = (pool: Product[] = catalogProductPool) => {
     loadedFromExistingRef.current = null;
+    lastSyncedVariantIdRef.current = null;
     setCostPrice(0);
     setSellingPrice(0);
     setStock(1);
@@ -855,9 +887,12 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
     const cleanModel = extractCleanModelName(model || name, brand);
     if (!cleanModel) return [];
     const trimmedBrand = brand.trim();
-    const fullProductName = trimmedBrand && !cleanModel.toLowerCase().startsWith(trimmedBrand.toLowerCase())
-      ? `${trimmedBrand} ${cleanModel}`
-      : (cleanModel || name);
+    const lowerClean = cleanModel.toLowerCase();
+    const lowerBrand = trimmedBrand.toLowerCase();
+    const fullProductName =
+      trimmedBrand && lowerClean !== lowerBrand && !lowerClean.startsWith(lowerBrand + ' ')
+        ? `${trimmedBrand} ${cleanModel}`
+        : cleanModel;
 
     return findSisterVariants(products, fullProductName, brand, editingProduct?.id);
   }, [products, name, model, brand, editingProduct]);
@@ -929,6 +964,48 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
   // Handler: Level 4 Model Select
   const handleModelSelect = (selectedModelName: string) => {
     const cleanModel = extractCleanModelName(selectedModelName, brand) || selectedModelName.trim();
+    const targetNormModel = normalizeVariantText(cleanModel);
+    const targetNormBrand = normalizeVariantText(brand);
+    const targetNormSub = normalizeVariantText(subCategory);
+    const targetNormChild = normalizeVariantText(childCategory);
+
+    // Find matching existing inventory items for this model in the selected category
+    if (!editingProduct) {
+      const modelCandidates = products.filter((p) => {
+        if (canonicalCategory(p.category) !== category) return false;
+        const pBrand = normalizeVariantText(p.brand);
+        if (targetNormBrand && pBrand !== targetNormBrand) return false;
+        const pClean = extractCleanModelName(p.model || p.name, brand || p.brand);
+        return normalizeVariantText(pClean) === targetNormModel;
+      });
+
+      let narrowed = modelCandidates;
+      if (targetNormSub) {
+        const subMatches = narrowed.filter((p) => normalizeVariantText(p.subCategory) === targetNormSub);
+        if (subMatches.length > 0) narrowed = subMatches;
+      }
+      if (!isPhone && targetNormChild) {
+        const childMatches = narrowed.filter(
+          (p) => normalizeVariantText(p.childCategory || p.variant) === targetNormChild
+        );
+        if (childMatches.length > 0) narrowed = childMatches;
+      }
+
+      if (narrowed.length === 1) {
+        handleSelectSisterVariant(narrowed[0]);
+        return;
+      }
+
+      if (modelCandidates.length > 0 && !targetNormBrand) {
+        const uniqueBrands = Array.from(
+          new Set(modelCandidates.map((p) => p.brand?.trim()).filter(Boolean))
+        );
+        if (uniqueBrands.length === 1) {
+          setBrand(uniqueBrands[0]!);
+        }
+      }
+    }
+
     setModel(cleanModel);
     setName(cleanModel);
 
@@ -1000,12 +1077,14 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
   // Populate form with an existing registered variant (for restocking or cloning)
   const handleSelectSisterVariant = (v: Product) => {
     loadedFromExistingRef.current = v.id;
+    lastSyncedVariantIdRef.current = v.id;
     const targetBrand = v.brand || '';
     const cleanModel = extractCleanModelName(v.model || v.name, targetBrand) || v.name;
+    const isVariantPhone = isPhoneCategory(v.category);
     setName(cleanModel);
     setModel(cleanModel);
     setBrand(targetBrand);
-    setCategory(v.category);
+    setCategory(canonicalCategory(v.category));
     setSubCategory(v.subCategory || '');
     setChildCategory(v.childCategory || v.variant || '');
     setCondition(v.condition || 'brand_new');
@@ -1024,13 +1103,14 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
     setIsSkuAutoSync(false);
     setSku(v.sku);
     setBarcode(v.barcode);
-    setStock(v.stock);
     setFormError(null);
     setImeiError(null);
-    if (v.imeiPairs && v.imeiPairs.length > 0) {
+    if (isVariantPhone && v.imeiPairs && v.imeiPairs.length > 0) {
       setImeiPairs(v.imeiPairs);
+      setStock(v.imeiPairs.length);
     } else {
       setImeiPairs([]);
+      setStock(1);
     }
   };
 
@@ -1166,9 +1246,13 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
 
     const cleanModel = extractCleanModelName(model || name, brand);
     const trimmedBrand = brand.trim();
-    const fullProductName = trimmedBrand && !cleanModel.toLowerCase().startsWith(trimmedBrand.toLowerCase())
-      ? `${trimmedBrand} ${cleanModel}`
-      : (cleanModel || name);
+    const lowerClean = cleanModel.toLowerCase();
+    const lowerBrand = trimmedBrand.toLowerCase();
+    const fullProductName = !cleanModel
+      ? name.trim()
+      : trimmedBrand && lowerClean !== lowerBrand && !lowerClean.startsWith(lowerBrand + ' ')
+        ? `${trimmedBrand} ${cleanModel}`
+        : cleanModel;
 
     const formattedStorage = isPhone
       ? (ram && ram !== '-' ? `${ram} / ${rom}` : rom)
@@ -2098,7 +2182,7 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
                           : 'bg-white border border-slate-300 text-slate-700 hover:border-indigo-400 hover:bg-indigo-50/50'
                       }`}
                     >
-                      <span>{formatVariantSpecsSummary(sv) || sv.name}</span>
+                      <span>{formatVariantSpecsSummary(sv) || sv.childCategory || sv.variant || sv.subCategory || sv.name}</span>
                       <span className={`text-[10px] font-mono px-1 py-0.2 rounded ${
                         isThisExactVariant ? 'bg-indigo-800 text-indigo-100' : 'bg-slate-100 text-slate-600'
                       }`}>
@@ -2714,7 +2798,9 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
                     ? 'Use Adjust Stock / Purchase Receive'
                     : isPhone && imeiPairs.length > 0
                       ? 'Locked to IMEI count'
-                      : 'Available units'}
+                      : matchedExactVariant
+                        ? `Qty to add (current stock: ${matchedExactVariant.stock})`
+                        : 'Available units'}
                 </span>
               </div>
 

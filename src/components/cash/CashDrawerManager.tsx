@@ -51,10 +51,10 @@ export const CashDrawerManager: React.FC<CashDrawerManagerProps> = ({
   const [shiftHistory, setShiftHistory] = useState<CashDrawerRecord[]>(() => StorageService.getCashDrawerShifts());
   const [isClosingModalOpen, setIsClosingModalOpen] = useState<boolean>(false);
   const [isOpenShiftModalOpen, setIsOpenShiftModalOpen] = useState<boolean>(false);
-  const [actualCashCounted, setActualCashCounted] = useState<number>(cashDrawer.expectedInDrawer || 0);
+  const [actualCashCountedText, setActualCashCountedText] = useState<string>(String(Math.round(cashDrawer.expectedInDrawer || 0)));
   const [closingNotes, setClosingNotes] = useState<string>('');
-  const [openingFloatInput, setOpeningFloatInput] = useState<number>(
-    cashDrawer.actualCounted ?? cashDrawer.expectedInDrawer ?? 0
+  const [openingFloatText, setOpeningFloatText] = useState<string>(
+    String(Math.round(cashDrawer.actualCounted ?? cashDrawer.expectedInDrawer ?? 0))
   );
   const [localBanner, setLocalBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
@@ -68,10 +68,15 @@ export const CashDrawerManager: React.FC<CashDrawerManagerProps> = ({
   const totalCashOut = cashDrawer.totalCashOut ?? outManualTotal;
   const expectedInDrawer = cashDrawer.expectedInDrawer ?? (openingFloat + totalCashIn - totalCashOut);
 
+  const parsedActualCash = actualCashCountedText.trim() === '' ? NaN : Number(actualCashCountedText);
+  const actualCashCounted = Number.isFinite(parsedActualCash) && parsedActualCash >= 0 ? Math.round(parsedActualCash) : 0;
+  const parsedOpeningFloat = openingFloatText.trim() === '' ? NaN : Number(openingFloatText);
+  const openingFloatInput = Number.isFinite(parsedOpeningFloat) && parsedOpeningFloat >= 0 ? Math.round(parsedOpeningFloat) : 0;
+
   // Keep reconciliation counted default synced with live drawer expected total
   useEffect(() => {
-    setActualCashCounted(expectedInDrawer);
-    setOpeningFloatInput(cashDrawer.actualCounted ?? expectedInDrawer);
+    setActualCashCountedText(String(Math.round(expectedInDrawer || 0)));
+    setOpeningFloatText(String(Math.round(cashDrawer.actualCounted ?? expectedInDrawer ?? 0)));
   }, [expectedInDrawer, cashDrawer.id, cashDrawer.actualCounted]);
 
   // Refresh shift history when storage updates
@@ -278,6 +283,10 @@ export const CashDrawerManager: React.FC<CashDrawerManagerProps> = ({
       setIsClosingModalOpen(false);
       return;
     }
+    if (actualCashCountedText.trim() === '' || !Number.isFinite(parsedActualCash) || parsedActualCash < 0) {
+      setLocalBanner({ type: 'error', text: 'Please enter a valid Physical Cash Counted amount (0 or greater).' });
+      return;
+    }
     const res = onCloseShift(actualCashCounted, closingNotes);
     if (res && res.success === false) {
       setLocalBanner({ type: 'error', text: res.error || 'Failed to close shift.' });
@@ -305,6 +314,10 @@ export const CashDrawerManager: React.FC<CashDrawerManagerProps> = ({
   const handleConfirmOpenNewShift = (e: React.FormEvent) => {
     e.preventDefault();
     if (!onOpenNewShift) return;
+    if (openingFloatText.trim() === '' || !Number.isFinite(parsedOpeningFloat) || parsedOpeningFloat < 0) {
+      setLocalBanner({ type: 'error', text: 'Please enter a valid Starting Cash Float (0 or greater).' });
+      return;
+    }
     const res = onOpenNewShift(openingFloatInput);
     if (!res.success) {
       setLocalBanner({ type: 'error', text: res.error || 'Unable to open new shift.' });
@@ -441,7 +454,7 @@ export const CashDrawerManager: React.FC<CashDrawerManagerProps> = ({
             <button
               type="button"
               onClick={() => {
-                setOpeningFloatInput(cashDrawer.actualCounted ?? expectedInDrawer);
+                setOpeningFloatText(String(Math.round(cashDrawer.actualCounted ?? expectedInDrawer ?? 0)));
                 setIsOpenShiftModalOpen(true);
               }}
               className="inline-flex items-center gap-1.5 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl shadow-xs shrink-0 cursor-pointer"
@@ -588,7 +601,7 @@ export const CashDrawerManager: React.FC<CashDrawerManagerProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      setOpeningFloatInput(cashDrawer.actualCounted ?? expectedInDrawer);
+                      setOpeningFloatText(String(Math.round(cashDrawer.actualCounted ?? expectedInDrawer ?? 0)));
                       setIsOpenShiftModalOpen(true);
                     }}
                     className="inline-flex items-center gap-1.5 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl shadow-xs transition-colors cursor-pointer"
@@ -602,7 +615,7 @@ export const CashDrawerManager: React.FC<CashDrawerManagerProps> = ({
                   type="button"
                   disabled={!canManageCashDrawer}
                   onClick={() => {
-                    setActualCashCounted(expectedInDrawer);
+                    setActualCashCountedText(String(Math.round(expectedInDrawer || 0)));
                     setIsClosingModalOpen(true);
                   }}
                   className="inline-flex items-center gap-1.5 px-4 py-2 bg-slate-900 hover:bg-slate-800 disabled:opacity-45 disabled:cursor-not-allowed text-white text-xs font-bold rounded-xl shadow-xs transition-colors cursor-pointer"
@@ -802,10 +815,10 @@ export const CashDrawerManager: React.FC<CashDrawerManagerProps> = ({
                   step="1"
                   required
                   placeholder="0"
-                  value={actualCashCounted === 0 ? '' : actualCashCounted}
+                  value={actualCashCountedText}
                   onFocus={(e) => e.target.select()}
                   onClick={(e) => e.currentTarget.select()}
-                  onChange={(e) => setActualCashCounted(e.target.value === '' ? 0 : parseFloat(e.target.value) || 0)}
+                  onChange={(e) => setActualCashCountedText(e.target.value)}
                   className="w-full px-3 py-2 border border-slate-300 rounded-lg text-lg font-bold text-slate-900 font-mono"
                 />
               </div>
@@ -885,10 +898,11 @@ export const CashDrawerManager: React.FC<CashDrawerManagerProps> = ({
                   min="0"
                   step="1"
                   required
-                  value={openingFloatInput === 0 ? '' : openingFloatInput}
+                  placeholder="0"
+                  value={openingFloatText}
                   onFocus={(e) => e.target.select()}
                   onClick={(e) => e.currentTarget.select()}
-                  onChange={(e) => setOpeningFloatInput(Math.max(0, parseFloat(e.target.value) || 0))}
+                  onChange={(e) => setOpeningFloatText(e.target.value)}
                   className="w-full px-3 py-2 border border-slate-300 rounded-lg text-lg font-black text-emerald-700 font-mono"
                 />
                 <p className="text-[11px] text-slate-400 mt-1">

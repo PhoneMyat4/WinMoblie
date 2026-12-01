@@ -63,6 +63,15 @@ export const extractNormalizedColor = (color?: string): string => {
   return normalizeVariantText(color);
 };
 
+const stripBrandPrefixSafely = (text: string, brand: string): string => {
+  if (!brand || !text) return text;
+  if (text.startsWith(brand + ' ')) {
+    const stripped = text.slice(brand.length).trim();
+    if (stripped) return stripped;
+  }
+  return text;
+};
+
 /**
  * Generates a unique, deterministic composite key representing a product variant.
  * Two items match IF AND ONLY IF this composite key is identical.
@@ -70,11 +79,9 @@ export const extractNormalizedColor = (color?: string): string => {
 export const getProductVariantKey = (item: VariantSpecifications): string => {
   if (!item) return '';
   const brand = normalizeVariantText(item.brand);
-  // Strip brand prefix if present in name to allow "Xiaomi n 16" and "n 16" (with brand Xiaomi) to match
-  let rawName = normalizeVariantText(item.name);
-  if (brand && rawName.startsWith(brand)) {
-    rawName = rawName.slice(brand.length).trim();
-  }
+  // Strip brand prefix only when followed by space and non-empty remainder
+  // (prevents "C17" / "c17" collapsing to "" or "Mi" stripping "Mini Fan" to "ni Fan")
+  const rawName = stripBrandPrefixSafely(normalizeVariantText(item.name), brand);
   const name = rawName;
   const category = canonicalCategory(item.category);
   const condition = item.condition || 'brand_new';
@@ -93,11 +100,9 @@ export const getProductVariantKey = (item: VariantSpecifications): string => {
   const color = extractNormalizedColor(item.color);
 
   // If child category is empty / unspecified:
-  // - It must never match any product with an assigned child category.
-  // - To prevent unintended merging of distinct products where child category was omitted,
-  //   each product retains its own unique identifier via item.id (if present).
-  // - If item.id is missing (e.g. prospective/unsaved form), use '__empty_unassigned__'
-  //   so it cannot collide with existing persisted products.
+  // - It must never auto-merge distinct products during startup deduplication/import (`deduplicateProducts` / `isSameProductVariant`),
+  //   so each product retains its own unique identifier via item.id (if present).
+  // - If item.id is missing (e.g. prospective/unsaved form), use '__empty_unassigned__'.
   const childKey = childCat ? childCat : (item.id ? `__empty_${item.id}__` : '__empty_unassigned__');
   return `item|brand:${brand}|name:${name}|cat:${category}|sub:${subCat}|child:${childKey}|cond:${condition}|color:${color}`;
 };
@@ -138,12 +143,36 @@ export const findExactVariantMatch = (
 ): Product | undefined => {
   if (!specs.name || !specs.name.trim()) return undefined;
 
-  // For non-phone items: if specs has empty child category, it should never match an existing product
-  // because an unassigned child category cannot be definitively matched to any existing variant
+  // For non-phone items when Child Category / Variant is empty:
+  // Match an existing non-phone product that ALSO has an empty Child Category / Variant
+  // and identical Category + Subcategory + Brand + Name + Condition + Color.
+  // (Never matches products that DO have a defined Child Category / Variant.)
   if (!isPhoneCategory(specs.category)) {
     const specsChild = normalizeVariantText(specs.childCategory || specs.variant);
     if (!specsChild) {
-      return undefined;
+      const targetCat = canonicalCategory(specs.category);
+      const targetSub = normalizeVariantText(specs.subCategory);
+      const targetBrand = normalizeVariantText(specs.brand);
+      const targetName = stripBrandPrefixSafely(normalizeVariantText(specs.name), targetBrand);
+      const targetCond = specs.condition || 'brand_new';
+      const targetColor = extractNormalizedColor(specs.color);
+
+      if (!targetName) return undefined;
+
+      return products.find((p) => {
+        if (excludeId && p.id === excludeId) return false;
+        if (canonicalCategory(p.category) !== targetCat) return false;
+        const pChild = normalizeVariantText(p.childCategory || p.variant);
+        if (pChild) return false;
+        if (normalizeVariantText(p.subCategory) !== targetSub) return false;
+        const pBrand = normalizeVariantText(p.brand);
+        if (pBrand !== targetBrand) return false;
+        const pName = stripBrandPrefixSafely(normalizeVariantText(p.name || p.model), pBrand);
+        if (pName !== targetName) return false;
+        if ((p.condition || 'brand_new') !== targetCond) return false;
+        if (targetColor && extractNormalizedColor(p.color) !== targetColor) return false;
+        return true;
+      });
     }
   }
 
@@ -164,22 +193,16 @@ export const findSisterVariants = (
   brand?: string,
   excludeId?: string
 ): Product[] => {
-  let normName = normalizeVariantText(name);
   const normBrand = normalizeVariantText(brand);
-  if (normBrand && normName.startsWith(normBrand)) {
-    normName = normName.slice(normBrand.length).trim();
-  }
+  const normName = stripBrandPrefixSafely(normalizeVariantText(name), normBrand);
   if (!normName) return [];
 
   return products.filter((p) => {
     if (excludeId && p.id === excludeId) return false;
-    let pName = normalizeVariantText(p.name);
     const pBrand = normalizeVariantText(p.brand);
-    if (pBrand && pName.startsWith(pBrand)) {
-      pName = pName.slice(pBrand.length).trim();
-    }
+    const pName = stripBrandPrefixSafely(normalizeVariantText(p.name || p.model), pBrand);
     const nameMatches = pName === normName;
-    const brandMatches = !normBrand || !p.brand || normalizeVariantText(p.brand) === normBrand;
+    const brandMatches = !normBrand || !p.brand || pBrand === normBrand;
     return nameMatches && brandMatches;
   });
 };

@@ -1237,6 +1237,8 @@ export default function App() {
               onAddNewCustomer={handleSaveCustomer}
               currentStaffUser={currentActiveUser}
               rolePermissions={rolePermissions}
+              cashDrawerStatus={cashDrawer.status}
+              onOpenCashDrawer={() => setActiveTab('cash_drawer')}
               onProductUpdated={(updated) => {
                 setProducts(StorageService.getProducts());
               }}

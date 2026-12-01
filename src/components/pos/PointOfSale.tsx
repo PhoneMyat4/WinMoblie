@@ -46,7 +46,8 @@ import {
   Package,
   PauseCircle,
   PlayCircle,
-  Clock
+  Clock,
+  Lock
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { 
@@ -101,6 +102,8 @@ interface PointOfSaleProps {
   onAddNewCustomer: (customer: Customer) => void;
   currentStaffUser?: StaffUser | null;
   rolePermissions?: Record<string, any>;
+  cashDrawerStatus?: 'open' | 'closed';
+  onOpenCashDrawer?: () => void;
   onProductUpdated?: (updatedProduct: Product) => void;
 }
 
@@ -114,9 +117,13 @@ export const PointOfSale: React.FC<PointOfSaleProps> = ({
   onAddNewCustomer,
   currentStaffUser,
   rolePermissions,
+  cashDrawerStatus,
+  onOpenCashDrawer,
   onProductUpdated,
 }) => {
   const { t, isBurmese } = useLanguage();
+  const isDrawerClosed = (cashDrawerStatus ?? StorageService.getCashDrawer().status) === 'closed';
+  const canAccessCashDrawer = checkUserPermission(currentStaffUser, 'canManageCashDrawer', rolePermissions as any);
 
   // Pre-Orders State
   const [preOrders, setPreOrders] = useState<PreOrder[]>(() => StorageService.getPreOrders());
@@ -1331,6 +1338,15 @@ export const PointOfSale: React.FC<PointOfSaleProps> = ({
   // Pre-checkout cart validation before opening PaymentModal
   const handleOpenPaymentModal = () => {
     setCheckoutError(null);
+    if ((cashDrawerStatus ?? StorageService.getCashDrawer().status) === 'closed') {
+      if (scannerSoundEnabled) playErrorBeep();
+      setCheckoutError(
+        isBurmese
+          ? 'Cash Drawer (Shift) ပိတ်ထားပါသဖြင့် POS အရောင်းပြုလုပ်၍မရပါ။ Cash Drawer ထဲတွင် Shift အသစ် အရင်ဖွင့်ပါ။'
+          : 'Cash drawer shift is closed. Please open a new shift in Cash Drawer before making a POS sale.'
+      );
+      return;
+    }
     if (cart.length === 0) return;
 
     const seenImeis = new Set<string>();
@@ -1435,6 +1451,16 @@ export const PointOfSale: React.FC<PointOfSaleProps> = ({
     pointsEarned: number;
     pointsRedeemed: number;
   }) => {
+    if ((cashDrawerStatus ?? StorageService.getCashDrawer().status) === 'closed') {
+      if (scannerSoundEnabled) playErrorBeep();
+      setIsPaymentModalOpen(false);
+      setCheckoutError(
+        isBurmese
+          ? 'Cash Drawer (Shift) ပိတ်ထားပါသဖြင့် POS အရောင်းပြုလုပ်၍မရပါ။ Cash Drawer ထဲတွင် Shift အသစ် အရင်ဖွင့်ပါ။'
+          : 'Cash drawer shift is closed. Please open a new shift in Cash Drawer before making a POS sale.'
+      );
+      return;
+    }
     if (isCheckingOut) return;
     setIsCheckingOut(true);
 
@@ -2267,6 +2293,37 @@ export const PointOfSale: React.FC<PointOfSaleProps> = ({
           </div>
         )}
       </div>
+
+      {/* Closed Cash Drawer / Shift Blocker Banner */}
+      {isDrawerClosed && (
+        <div className="mb-4 p-3.5 bg-rose-50 border border-rose-200 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs shadow-2xs">
+          <div className="flex items-start gap-2.5 text-rose-900">
+            <Lock className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-black">
+                {isBurmese
+                  ? 'Cash Drawer Shift ပိတ်ထားပါသည် — POS အရောင်းပိတ်ထားပါသည်'
+                  : 'Cash Drawer Shift Closed — POS Sales Disabled'}
+              </p>
+              <p className="text-rose-800 mt-0.5">
+                {isBurmese
+                  ? 'အရောင်းစတင်ပြုလုပ်ရန် Cash Drawer ထဲတွင် Shift အသစ် (Opening Float) အရင်ဖွင့်ပေးပါ။'
+                  : 'Open a new register shift in Cash Drawer with your starting float before processing any POS sales.'}
+              </p>
+            </div>
+          </div>
+          {onOpenCashDrawer && canAccessCashDrawer && (
+            <button
+              type="button"
+              onClick={onOpenCashDrawer}
+              className="inline-flex items-center gap-1.5 px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-xl shadow-xs shrink-0 cursor-pointer transition-colors"
+            >
+              <Lock className="w-3.5 h-3.5" />
+              <span>{isBurmese ? 'Cash Drawer ဖွင့်မည်' : 'Open Cash Drawer'}</span>
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Mobile Catalog vs Cart Toggle (Visible on screens < lg) */}
       <div className="lg:hidden flex items-center bg-slate-200/80 p-1 rounded-2xl shadow-2xs mb-3 w-full">
@@ -3659,19 +3716,43 @@ export const PointOfSale: React.FC<PointOfSaleProps> = ({
               </div>
             )}
 
+            {isDrawerClosed && (
+              <div className="mt-2 p-2.5 bg-rose-50 border border-rose-200 rounded-xl text-[11px] font-bold text-rose-800 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <Lock className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                  <span>
+                    {isBurmese
+                      ? 'Shift ပိတ်ထားပါသည် (Cash Drawer အရင်ဖွင့်ပါ)'
+                      : 'Shift closed — open Cash Drawer to sell'}
+                  </span>
+                </div>
+                {onOpenCashDrawer && canAccessCashDrawer && (
+                  <button
+                    type="button"
+                    onClick={onOpenCashDrawer}
+                    className="px-2 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-[10px] font-bold shrink-0 cursor-pointer"
+                  >
+                    {isBurmese ? 'ဖွင့်မည်' : 'Open Shift'}
+                  </button>
+                )}
+              </div>
+            )}
+
             {/* Checkout Action Button */}
             <button
               id="pos-checkout-btn"
               type="button"
-              disabled={cart.length === 0}
+              disabled={cart.length === 0 || isDrawerClosed}
               onClick={handleOpenPaymentModal}
-              className="w-full mt-3 py-3 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-black text-sm rounded-xl shadow-md hover:shadow-lg transition-all flex items-center justify-center gap-2 cursor-pointer"
+              className="w-full mt-3 py-3 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-black text-sm rounded-xl shadow-md hover:shadow-lg transition-all flex items-center justify-center gap-2 cursor-pointer"
             >
-              <CreditCard className="w-5 h-5" />
+              {isDrawerClosed ? <Lock className="w-5 h-5" /> : <CreditCard className="w-5 h-5" />}
               <span>
-                {isBurmese 
-                  ? `ငွေချေမည် ${formatCurrency(grandTotal, settings.currencySymbol)}` 
-                  : `Charge ${formatCurrency(grandTotal, settings.currencySymbol)}`}
+                {isDrawerClosed
+                  ? (isBurmese ? 'Shift ပိတ်ထားသည် — ငွေချေမရပါ' : 'Shift Closed — Open Drawer to Sell')
+                  : isBurmese
+                    ? `ငွေချေမည် ${formatCurrency(grandTotal, settings.currencySymbol)}`
+                    : `Charge ${formatCurrency(grandTotal, settings.currencySymbol)}`}
               </span>
             </button>
           </div>
@@ -3681,7 +3762,7 @@ export const PointOfSale: React.FC<PointOfSaleProps> = ({
       </div>
 
       {/* Payment Modal */}
-      {isPaymentModalOpen && (
+      {isPaymentModalOpen && !isDrawerClosed && (
         <PaymentModal
           subtotal={subtotal}
           discount={totalDiscount}
