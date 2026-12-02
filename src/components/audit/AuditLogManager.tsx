@@ -1659,15 +1659,22 @@ export const AuditLogManager: React.FC<AuditLogManagerProps> = ({
                   <span>3. Auto-Purging &amp; TTL Setup Instructions</span>
                 </div>
                 <p className="text-slate-700 leading-relaxed">
-                  Every log entry includes an <code className="px-1 py-0.5 bg-white rounded border border-sky-200 text-sky-900 font-mono">expireAt</code> field set to exactly 180 days from creation. To enable Firestore automated backend TTL deletion, configure the policy via Google Cloud CLI:
+                  Every log entry includes an <code className="px-1 py-0.5 bg-white rounded border border-sky-200 text-sky-900 font-mono">expireAt</code> native Firestore <code className="px-1 py-0.5 bg-white rounded border border-sky-200 text-sky-900 font-mono">Timestamp</code> set to 180 days from creation. To enable Firestore automated backend TTL deletion on both <code className="font-mono">auditLogs</code> and <code className="font-mono">activityLogs</code>, configure the policy via Google Cloud CLI:
                 </p>
-                <div className="bg-slate-900 text-sky-300 p-3 rounded-xl font-mono text-[11px] overflow-x-auto select-all">
-                  gcloud firestore fields ttls update expireAt \<br />
-                  &nbsp;&nbsp;--collection-group=activityLogs \<br />
-                  &nbsp;&nbsp;--enable-ttl
+                <div className="bg-slate-900 text-sky-300 p-3 rounded-xl font-mono text-[11px] overflow-x-auto select-all space-y-2">
+                  <div>
+                    gcloud firestore fields ttls update expireAt \<br />
+                    &nbsp;&nbsp;--collection-group=auditLogs \<br />
+                    &nbsp;&nbsp;--enable-ttl
+                  </div>
+                  <div>
+                    gcloud firestore fields ttls update expireAt \<br />
+                    &nbsp;&nbsp;--collection-group=activityLogs \<br />
+                    &nbsp;&nbsp;--enable-ttl
+                  </div>
                 </div>
                 <p className="text-[11px] text-slate-500">
-                  Alternatively, in the Firebase Console: Navigate to <strong>Firestore Database</strong> &gt; <strong>Data</strong> &gt; Click the three dots on <code className="font-mono">activityLogs</code> &gt; select <strong>Manage TTL</strong> &gt; Enter field name: <code className="font-mono font-bold text-slate-800">expireAt</code>.
+                  Alternatively, in the Firebase Console: Navigate to <strong>Firestore Database</strong> &gt; <strong>Time-to-live (TTL)</strong> &gt; <strong>Create Policy</strong> for both <code className="font-mono">auditLogs</code> and <code className="font-mono">activityLogs</code> with Timestamp field: <code className="font-mono font-bold text-slate-800">expireAt</code>.
                 </p>
               </div>
             </div>

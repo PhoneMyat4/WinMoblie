@@ -15,7 +15,8 @@ import {
   query, 
   where,
   orderBy,
-  limit, 
+  limit,
+  Timestamp,
   Unsubscribe 
 } from 'firebase/firestore';
 import { db } from '../lib/firebase';
@@ -103,6 +104,82 @@ function sanitizeForFirestore<T>(data: T): any {
   return JSON.parse(JSON.stringify(data, (key, value) => {
     return value === undefined ? null : value;
   }));
+}
+
+const AUDIT_LOG_TTL_MS = 180 * 24 * 60 * 60 * 1000; // 180 days
+
+/**
+ * Converts an expireAt value (ISO string, Date, Firestore Timestamp, or serialized { seconds, nanoseconds })
+ * into a native Firestore Timestamp so Firestore's backend TTL policy can auto-delete expired logs.
+ */
+function toFirestoreExpireAtTimestamp(rawExpireAt?: unknown): Timestamp {
+  if (rawExpireAt instanceof Timestamp) {
+    return rawExpireAt;
+  }
+  if (rawExpireAt && typeof (rawExpireAt as any).toDate === 'function') {
+    try {
+      const d = (rawExpireAt as any).toDate();
+      if (d instanceof Date && !Number.isNaN(d.getTime())) {
+        return Timestamp.fromDate(d);
+      }
+    } catch {
+      // fall through
+    }
+  }
+  if (rawExpireAt && typeof rawExpireAt === 'object' && typeof (rawExpireAt as any).seconds === 'number') {
+    const sec = Number((rawExpireAt as any).seconds);
+    const nsec = Number((rawExpireAt as any).nanoseconds || 0);
+    if (Number.isFinite(sec)) {
+      return new Timestamp(sec, Number.isFinite(nsec) ? nsec : 0);
+    }
+  }
+  if (typeof rawExpireAt === 'string' && rawExpireAt.trim()) {
+    const parsed = new Date(rawExpireAt);
+    if (!Number.isNaN(parsed.getTime())) {
+      return Timestamp.fromDate(parsed);
+    }
+  }
+  if (rawExpireAt instanceof Date && !Number.isNaN(rawExpireAt.getTime())) {
+    return Timestamp.fromDate(rawExpireAt);
+  }
+  return Timestamp.fromDate(new Date(Date.now() + AUDIT_LOG_TTL_MS));
+}
+
+/**
+ * Sanitizes an audit/activity log document for Firestore while preserving `expireAt`
+ * as a native Firestore Timestamp (applied AFTER JSON sanitization so JSON.stringify never strips its prototype).
+ */
+function sanitizeAuditLogForFirestore<T extends Record<string, any>>(data: T): Record<string, any> {
+  const { expireAt, ...rest } = data;
+  return {
+    ...sanitizeForFirestore(rest),
+    expireAt: toFirestoreExpireAtTimestamp(expireAt),
+  };
+}
+
+/**
+ * Normalizes an audit log read from Firestore so `expireAt` is always a clean ISO string
+ * in localStorage and React UI state (compatible with both native Timestamp and legacy string values).
+ */
+function normalizeAuditLogFromFirestore(raw: any, docId: string): AuditLogEntry {
+  const rawExpire = raw?.expireAt;
+  let normalizedExpireAt: string | undefined;
+  if (typeof rawExpire === 'string') {
+    normalizedExpireAt = rawExpire;
+  } else if (rawExpire && typeof rawExpire.toDate === 'function') {
+    try {
+      normalizedExpireAt = rawExpire.toDate().toISOString();
+    } catch {
+      normalizedExpireAt = undefined;
+    }
+  } else if (rawExpire && typeof rawExpire === 'object' && typeof rawExpire.seconds === 'number') {
+    normalizedExpireAt = new Date(rawExpire.seconds * 1000).toISOString();
+  }
+  return {
+    ...raw,
+    id: raw?.id || docId,
+    ...(normalizedExpireAt ? { expireAt: normalizedExpireAt } : {}),
+  } as AuditLogEntry;
 }
 
 export class FirestoreSyncService {
@@ -1470,11 +1547,12 @@ export class FirestoreSyncService {
           const mockAuditLogsToDelete: string[] = [];
 
           snap.forEach(d => {
-            const data = d.data() as AuditLogEntry;
+            const rawData = d.data();
+            const data = rawData ? normalizeAuditLogFromFirestore(rawData, d.id) : undefined;
             if (data && (isMockAuditLog(data) || isMockAuditLog({ id: d.id, ...data }))) {
               mockAuditLogsToDelete.push(d.id);
             } else if (data && !removedIds.has(d.id) && !removedIds.has(data.id)) {
-              remoteLogs.push({ ...data, id: data.id || d.id });
+              remoteLogs.push(data);
             }
           });
 
@@ -2562,7 +2640,7 @@ export class FirestoreSyncService {
           // --- WRITES: Atomic Audit Log ---
           const auditId = `audit-sale-${finalizedSale.id}`;
           const auditRef = doc(db, 'auditLogs', auditId);
-          transaction.set(auditRef, sanitizeForFirestore({
+          transaction.set(auditRef, sanitizeAuditLogForFirestore({
             id: auditId,
             timestamp: new Date().toISOString(),
             staffId: finalizedSale.soldById || finalizedSale.soldBy || 'cashier',
@@ -2579,7 +2657,6 @@ export class FirestoreSyncService {
               amount: Math.round(finalizedSale.grandTotal),
               paymentMethod: finalizedSale.paymentMethod,
             },
-            expireAt: new Date(Date.now() + 180 * 24 * 60 * 60 * 1000).toISOString(),
           }));
         });
 
@@ -3292,7 +3369,7 @@ export class FirestoreSyncService {
         // 8. Write Append-Only Audit Log
         const auditId = `audit-ref-${refundRecord.id}`;
         const auditRef = doc(db, 'auditLogs', auditId);
-        transaction.set(auditRef, sanitizeForFirestore({
+        transaction.set(auditRef, sanitizeAuditLogForFirestore({
           id: auditId,
           timestamp: nowIso,
           staffId: params.staffName || 'admin',
@@ -3309,7 +3386,6 @@ export class FirestoreSyncService {
             paymentMethod: params.refundMethod,
             reason: params.reason,
           },
-          expireAt: new Date(Date.now() + 180 * 24 * 60 * 60 * 1000).toISOString(),
         }));
       });
 
@@ -3517,7 +3593,7 @@ export class FirestoreSyncService {
           const auditId = `audit-dmg-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
           transaction.set(
             doc(db, 'auditLogs', auditId),
-            sanitizeForFirestore({
+            sanitizeAuditLogForFirestore({
               id: auditId,
               timestamp: nowIso,
               staffId: params.staffName || 'manager',
@@ -3701,7 +3777,7 @@ export class FirestoreSyncService {
         const auditId = `audit-trf-req-${transfer.id}-${Date.now()}`;
         transaction.set(
           doc(db, 'auditLogs', auditId),
-          sanitizeForFirestore({
+          sanitizeAuditLogForFirestore({
             id: auditId,
             timestamp: nowIso,
             staffId: transfer.requestedBy?.staffId || 'staff',
@@ -3716,7 +3792,6 @@ export class FirestoreSyncService {
               targetName: committedTransfer.transferNumber,
               quantityChange: committedTransfer.totalRequestedQty,
             },
-            expireAt: new Date(Date.now() + 180 * 24 * 60 * 60 * 1000).toISOString(),
             syncedAt: nowIso,
           })
         );
@@ -3804,7 +3879,7 @@ export class FirestoreSyncService {
         const auditId = `audit-trf-app-${transferId}-${Date.now()}`;
         transaction.set(
           doc(db, 'auditLogs', auditId),
-          sanitizeForFirestore({
+          sanitizeAuditLogForFirestore({
             id: auditId,
             timestamp: nowIso,
             staffId: staff.staffId || 'staff',
@@ -3818,7 +3893,6 @@ export class FirestoreSyncService {
               targetId: updated.id,
               targetName: updated.transferNumber,
             },
-            expireAt: new Date(Date.now() + 180 * 24 * 60 * 60 * 1000).toISOString(),
             syncedAt: nowIso,
           })
         );
@@ -4148,7 +4222,7 @@ export class FirestoreSyncService {
         const auditId = `audit-trf-disp-${transferId}-${Date.now()}`;
         transaction.set(
           doc(db, 'auditLogs', auditId),
-          sanitizeForFirestore({
+          sanitizeAuditLogForFirestore({
             id: auditId,
             timestamp: nowIso,
             staffId: staff.staffId || 'staff',
@@ -4163,7 +4237,6 @@ export class FirestoreSyncService {
               targetName: updatedTransfer.transferNumber,
               quantityChange: -totalDispatchedQty,
             },
-            expireAt: new Date(Date.now() + 180 * 24 * 60 * 60 * 1000).toISOString(),
             syncedAt: nowIso,
           })
         );
@@ -4650,7 +4723,7 @@ export class FirestoreSyncService {
         const auditId = `audit-trf-recv-${transferId}-${Date.now()}`;
         transaction.set(
           doc(db, 'auditLogs', auditId),
-          sanitizeForFirestore({
+          sanitizeAuditLogForFirestore({
             id: auditId,
             timestamp: nowIso,
             staffId: staff.staffId || 'staff',
@@ -4667,7 +4740,6 @@ export class FirestoreSyncService {
               targetName: updatedTransfer.transferNumber,
               quantityChange: totalReceivedQty,
             },
-            expireAt: new Date(Date.now() + 180 * 24 * 60 * 60 * 1000).toISOString(),
             syncedAt: nowIso,
           })
         );
@@ -4828,7 +4900,7 @@ export class FirestoreSyncService {
         const auditId = `audit-trf-rej-${transferId}-${Date.now()}`;
         transaction.set(
           doc(db, 'auditLogs', auditId),
-          sanitizeForFirestore({
+          sanitizeAuditLogForFirestore({
             id: auditId,
             timestamp: nowIso,
             staffId: staff.staffId || 'staff',
@@ -4843,7 +4915,6 @@ export class FirestoreSyncService {
               targetName: updatedTransfer.transferNumber,
               reason: updatedTransfer.rejectionReason,
             },
-            expireAt: new Date(Date.now() + 180 * 24 * 60 * 60 * 1000).toISOString(),
             syncedAt: nowIso,
           })
         );
@@ -5671,7 +5742,7 @@ export class FirestoreSyncService {
         const auditId = `audit-po-receive-${workingPurchase.id}-${Date.now()}`;
         transaction.set(
           doc(db, 'auditLogs', auditId),
-          sanitizeForFirestore({
+          sanitizeAuditLogForFirestore({
             id: auditId,
             timestamp: nowIso,
             staffId: workingPurchase.receivedBy || 'staff',
@@ -5690,7 +5761,6 @@ export class FirestoreSyncService {
               quantityChange: totalUnits,
               locationId: receivingLocId,
             },
-            expireAt: new Date(Date.now() + 180 * 24 * 60 * 60 * 1000).toISOString(),
             syncedAt: nowIso,
           })
         );
@@ -6121,7 +6191,7 @@ export class FirestoreSyncService {
         const auditId = `audit-po-revert-${purchaseId}-${Date.now()}`;
         transaction.set(
           doc(db, 'auditLogs', auditId),
-          sanitizeForFirestore({
+          sanitizeAuditLogForFirestore({
             id: auditId,
             timestamp: nowIso,
             staffId: staffName || 'staff',
@@ -6139,7 +6209,6 @@ export class FirestoreSyncService {
               quantityChange: shouldRollbackInventory ? -totalRolledQty : 0,
               newValue: targetStatus,
             },
-            expireAt: new Date(Date.now() + 180 * 24 * 60 * 60 * 1000).toISOString(),
             syncedAt: nowIso,
           })
         );
@@ -7148,7 +7217,7 @@ export class FirestoreSyncService {
         const auditId = `audit-conflict-accept-${sale.id}-${Date.now()}`;
         tx.set(
           doc(db, 'auditLogs', auditId),
-          sanitizeForFirestore({
+          sanitizeAuditLogForFirestore({
             id: auditId,
             timestamp: nowIso,
             staffId: resolvedBy,
@@ -7450,7 +7519,7 @@ export class FirestoreSyncService {
         const auditId = `audit-conflict-void-${sale.id}-${Date.now()}`;
         tx.set(
           doc(db, 'auditLogs', auditId),
-          sanitizeForFirestore({
+          sanitizeAuditLogForFirestore({
             id: auditId,
             timestamp: nowIso,
             staffId: resolvedBy,
@@ -8848,7 +8917,7 @@ export class FirestoreSyncService {
         }
 
         const auditId = `audit-cr-${repayment.id}`;
-        tx.set(doc(db, 'auditLogs', auditId), sanitizeForFirestore({
+        tx.set(doc(db, 'auditLogs', auditId), sanitizeAuditLogForFirestore({
           id: auditId,
           timestamp: nowIso,
           staffId: repayment.collectedById || repayment.collectedBy || 'cashier',
@@ -9513,9 +9582,8 @@ export class FirestoreSyncService {
     }
 
     try {
-      const sanitized = sanitizeForFirestore({
+      const sanitized = sanitizeAuditLogForFirestore({
         ...entry,
-        expireAt: entry.expireAt || new Date(Date.now() + 180 * 24 * 60 * 60 * 1000).toISOString(),
         syncedAt: new Date().toISOString()
       });
 
@@ -9579,9 +9647,8 @@ export class FirestoreSyncService {
 
         for (const log of chunk) {
           if (!log?.id) continue;
-          const sanitized = sanitizeForFirestore({
+          const sanitized = sanitizeAuditLogForFirestore({
             ...log,
-            expireAt: log.expireAt || new Date(Date.now() + 180 * 24 * 60 * 60 * 1000).toISOString(),
             syncedAt: new Date().toISOString()
           });
           const actRef = doc(db, 'activityLogs', log.id);
@@ -9639,9 +9706,8 @@ export class FirestoreSyncService {
         const batch = writeBatch(db);
         for (const item of chunk) {
           if (!item?.id) continue;
-          const sanitized = sanitizeForFirestore({
+          const sanitized = sanitizeAuditLogForFirestore({
             ...item,
-            expireAt: item.expireAt || new Date(Date.now() + 180 * 24 * 60 * 60 * 1000).toISOString(),
             syncedAt: new Date().toISOString()
           });
           const actRef = doc(db, 'activityLogs', item.id);
@@ -9958,11 +10024,10 @@ export class FirestoreSyncService {
 
       await this.batchWriteCollection('staffUsers', staffUsers, u => u.id);
 
-      // Seed initialization log in auditLogs and activityLogs
+      // Seed initialization log in auditLogs and activityLogs (with native Firestore Timestamp expireAt for TTL)
       const auditLog = StorageService.getAuditLogs();
       if (auditLog.length > 0) {
-        await this.batchWriteCollection('auditLogs', auditLog, al => al.id);
-        await this.batchWriteCollection('activityLogs', auditLog, al => al.id);
+        await this.syncAuditLogs(auditLog);
       }
 
       this.isProcessingRemoteSnapshot = false;
@@ -10116,7 +10181,12 @@ export class FirestoreSyncService {
       await pullCollection<PersonalSavingsGoal>('personalGoals', items => StorageService.savePersonalSavingsGoals(items, false));
       await pullCollection<PersonalDebtIOU>('personalDebts', items => StorageService.savePersonalDebts(items, false));
       await pullCollection<FacebookAdPostRecord>('facebookPosts', items => StorageService.saveFacebookPosts(items, false));
-      await pullCollection<AuditLogEntry>('auditLogs', items => StorageService.saveAuditLogs(items, false));
+      await pullCollection<AuditLogEntry>('auditLogs', items =>
+        StorageService.saveAuditLogs(
+          items.map(item => normalizeAuditLogFromFirestore(item, item.id)),
+          false
+        )
+      );
 
       await pullCollection<StoreLocation>('locations', items => {
         const deletedIds = new Set(StorageService.getDeletedLocationIds());

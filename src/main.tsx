@@ -14,12 +14,19 @@ if (typeof window !== 'undefined') {
           arg.includes('BloomFilterError') ||
           arg.includes('Invalid hash count: 0') ||
           arg.includes('Applying bloom filter failed') ||
+          arg.includes('Detected an update time that is in the future') ||
           arg.includes('MultiFormatReader: non-ReaderException') ||
           arg.includes('Could not create a Canvas element') ||
           arg.includes('No MultiFormat Readers were able to detect the code')
         );
       }
-      if (arg && typeof arg === 'object' && ((arg as any).name === 'BloomFilterError' || (arg as any).message?.includes('Invalid hash count'))) {
+      if (
+        arg &&
+        typeof arg === 'object' &&
+        ((arg as any).name === 'BloomFilterError' ||
+          (arg as any).message?.includes('Invalid hash count') ||
+          (arg as any).message?.includes('Detected an update time that is in the future'))
+      ) {
         return true;
       }
       return false;

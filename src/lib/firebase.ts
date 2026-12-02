@@ -18,20 +18,35 @@ try {
   // ignore
 }
 
-// Silence internal BloomFilter errors emitted by @firebase/firestore watch change aggregator
-if (typeof console !== 'undefined') {
+// Silence benign internal @firebase/firestore SDK noise (e.g. BloomFilter fallback
+// and 1ms cross-tab IndexedDB lease clock skew in persistentMultipleTabManager).
+// Note: @firebase/logger passes the timestamp/tag in args[0] and the message in args[1].
+if (typeof console !== 'undefined' && !(console as any).__winmobileFirestoreFilterApplied) {
+  (console as any).__winmobileFirestoreFilterApplied = true;
+  const isBenignFirestoreSdkNoise = (args: any[]): boolean =>
+    args.some((arg) => {
+      const text =
+        typeof arg === 'string'
+          ? arg
+          : arg && typeof arg === 'object' && typeof arg.message === 'string'
+            ? arg.message
+            : '';
+      if (!text) return false;
+      return (
+        text.includes('BloomFilter') ||
+        text.includes('BloomFilterError') ||
+        text.includes('Detected an update time that is in the future')
+      );
+    });
+
   const origError = console.error;
   console.error = (...args: any[]) => {
-    if (args.length > 0 && typeof args[0] === 'string' && (args[0].includes('BloomFilter') || args[0].includes('BloomFilterError'))) {
-      return;
-    }
+    if (isBenignFirestoreSdkNoise(args)) return;
     origError.apply(console, args);
   };
   const origWarn = console.warn;
   console.warn = (...args: any[]) => {
-    if (args.length > 0 && typeof args[0] === 'string' && (args[0].includes('BloomFilter') || args[0].includes('BloomFilterError'))) {
-      return;
-    }
+    if (isBenignFirestoreSdkNoise(args)) return;
     origWarn.apply(console, args);
   };
 }

@@ -340,9 +340,11 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
     const brandSet = new Set<string>();
 
     // 1. Catalog products: STRICTLY from registered products in inventory matching this category & subcategory
+    const targetSub = itemSubCategory.trim().toLowerCase();
     products.forEach((p) => {
       if (canonicalCategory(p.category) === canonicalCategory(itemCategory)) {
-        if (!itemSubCategory || !p.subCategory || p.subCategory.trim().toLowerCase() === itemSubCategory.trim().toLowerCase()) {
+        const pSub = (p.subCategory || '').trim().toLowerCase();
+        if (!targetSub || pSub === targetSub) {
           if (p.brand && p.brand.trim()) {
             brandSet.add(p.brand.trim());
           }
@@ -364,16 +366,17 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
     return Array.from(brandSet).sort((a, b) => a.localeCompare(b));
   }, [itemCategory, itemSubCategory, products]);
 
-  // Existing catalog products strictly isolated to current brand under parent Category
+  // Existing catalog products strictly isolated to current category, subcategory, and brand
   const existingBrandProducts = useMemo(() => {
     const cleanBrand = itemBrand ? itemBrand.trim().toLowerCase() : '';
+    const targetSub = itemSubCategory ? itemSubCategory.trim().toLowerCase() : '';
     return products.filter((p) => {
       // Level 1: Category MUST match (Parent Category above all)
       if (canonicalCategory(p.category) !== canonicalCategory(itemCategory)) {
         return false;
       }
-      // Level 2: If Subcategory is specified, match subcategory or products registered without a subcategory
-      if (itemSubCategory && p.subCategory && p.subCategory.trim().toLowerCase() !== itemSubCategory.trim().toLowerCase()) {
+      // Level 2: If Subcategory is specified, strictly match subcategory
+      if (targetSub && (p.subCategory || '').trim().toLowerCase() !== targetSub) {
         return false;
       }
       // Level 3: If Brand is specified, strictly match brand
@@ -421,14 +424,16 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
     return availableModels.filter(m => m.toLowerCase().includes(q));
   }, [availableModels, itemName]);
 
-  // Available Colors strictly isolated to current category, brand, and model
+  // Available Colors strictly isolated to current category, subcategory, brand, and model
   const availableColors = useMemo(() => {
     const colorSet = new Set<string>();
+    const targetSub = itemSubCategory.trim().toLowerCase();
     const taxColors = getColorsForModel(itemCategory, itemBrand, itemModel || itemName);
     taxColors.forEach(c => colorSet.add(c));
 
     products.forEach((p) => {
       if (canonicalCategory(p.category) === itemCategory) {
+        if (targetSub && (p.subCategory || '').trim().toLowerCase() !== targetSub) return;
         if (itemBrand && p.brand && p.brand.toLowerCase() === itemBrand.toLowerCase()) {
           const matchModel = (p.model || p.name || '').toLowerCase();
           const target = (itemModel || itemName || '').toLowerCase();
@@ -440,22 +445,24 @@ export const PurchasesManager: React.FC<PurchasesManagerProps> = ({
     });
 
     return Array.from(colorSet).sort((a, b) => a.localeCompare(b));
-  }, [itemCategory, itemBrand, itemModel, itemName, products]);
+  }, [itemCategory, itemSubCategory, itemBrand, itemModel, itemName, products]);
 
-  // Registered product names filtered strictly by category
+  // Registered product names filtered strictly by category, subcategory, and brand
   const registeredProductNames = useMemo(() => {
     const nameSet = new Set<string>();
+    const targetSub = itemSubCategory.trim().toLowerCase();
     availableModels.forEach(m => nameSet.add(m));
 
     products.forEach((p) => {
       if (canonicalCategory(p.category) === itemCategory) {
+        if (targetSub && (p.subCategory || '').trim().toLowerCase() !== targetSub) return;
         if (!itemBrand || (p.brand && p.brand.toLowerCase() === itemBrand.toLowerCase())) {
           if (p.name && p.name.trim()) nameSet.add(p.name.trim());
         }
       }
     });
     return Array.from(nameSet).sort((a, b) => a.localeCompare(b));
-  }, [availableModels, products, itemCategory, itemBrand]);
+  }, [availableModels, products, itemCategory, itemSubCategory, itemBrand]);
 
   // Combined pool of catalog products + current draft PO items for collision-free code generation
   const purchaseCodePool = useMemo<Product[]>(

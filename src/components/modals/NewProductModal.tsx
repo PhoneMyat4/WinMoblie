@@ -442,9 +442,11 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
   // Available Child Categories / Variants for selected category & subcategory from registered products
   const availableChildCategories = useMemo(() => {
     const childSet = new Set<string>();
+    const targetSub = subCategory.trim().toLowerCase();
     products.forEach(p => {
       if (canonicalCategory(p.category) === category) {
-        if (!subCategory || !p.subCategory || p.subCategory.trim().toLowerCase() === subCategory.trim().toLowerCase()) {
+        const pSub = (p.subCategory || '').trim().toLowerCase();
+        if (!targetSub || pSub === targetSub) {
           const val = p.childCategory || p.variant;
           if (val && val.trim()) {
             childSet.add(val.trim());
@@ -458,12 +460,14 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
   // Available Brands for current category, subcategory, and child category / variant
   const availableBrands = useMemo(() => {
     const brandSet = new Set<string>();
+    const targetSub = subCategory.trim().toLowerCase();
     const targetChild = childCategory.trim().toLowerCase();
 
     // From products matching this category, optional subcategory, and optional childCategory
     products.forEach((p) => {
       if (canonicalCategory(p.category) === category) {
-        if (!subCategory || !p.subCategory || p.subCategory.trim().toLowerCase() === subCategory.trim().toLowerCase()) {
+        const pSub = (p.subCategory || '').trim().toLowerCase();
+        if (!targetSub || pSub === targetSub) {
           const pChild = (p.childCategory || p.variant || '').trim().toLowerCase();
           if (!targetChild || pChild === targetChild) {
             if (p.brand && p.brand.trim()) brandSet.add(p.brand.trim());
@@ -473,10 +477,11 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
     });
 
     // If no brands found for this specific child category yet, check across subcategory
-    if (brandSet.size === 0) {
+    if (brandSet.size === 0 && targetChild) {
       products.forEach((p) => {
         if (canonicalCategory(p.category) === category) {
-          if (!subCategory || !p.subCategory || p.subCategory.trim().toLowerCase() === subCategory.trim().toLowerCase()) {
+          const pSub = (p.subCategory || '').trim().toLowerCase();
+          if (!targetSub || pSub === targetSub) {
             if (p.brand && p.brand.trim()) brandSet.add(p.brand.trim());
           }
         }
@@ -504,38 +509,43 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
     return Array.from(brandSet).sort((a, b) => a.localeCompare(b));
   }, [category, subCategory, childCategory, products, includeGlobalCatalog]);
 
-  // Available Models for current category, subcategory, childCategory, and brand
+  // Available Models strictly filtered by current category, subcategory, childCategory, and brand
   const availableModels = useMemo(() => {
     const modelSet = new Set<string>();
+    const targetSub = subCategory.trim().toLowerCase();
     const targetChild = childCategory.trim().toLowerCase();
+    const targetBrand = brand.trim().toLowerCase();
 
-    // From registered products matching this category, brand, and optional child category
+    // From registered products matching this category, subcategory, brand, and optional child category
     products.forEach((p) => {
-      if (canonicalCategory(p.category) === category) {
-        if (!brand || !p.brand || p.brand.trim().toLowerCase() === brand.trim().toLowerCase()) {
-          const pChild = (p.childCategory || p.variant || '').trim().toLowerCase();
-          if (!targetChild || pChild === targetChild) {
-            const raw = (p.model && p.model.trim()) || (p.name && p.name.trim()) || '';
-            if (raw) {
-              const clean = extractCleanModelName(raw, brand || p.brand);
-              if (clean) modelSet.add(clean);
-            }
-          }
-        }
+      if (canonicalCategory(p.category) !== category) return;
+      const pSub = (p.subCategory || '').trim().toLowerCase();
+      if (targetSub && pSub !== targetSub) return;
+      const pBrand = (p.brand || '').trim().toLowerCase();
+      if (targetBrand && pBrand !== targetBrand) return;
+      const pChild = (p.childCategory || p.variant || '').trim().toLowerCase();
+      if (targetChild && pChild !== targetChild) return;
+
+      const raw = (p.model && p.model.trim()) || (p.name && p.name.trim()) || '';
+      if (raw) {
+        const clean = extractCleanModelName(raw, brand || p.brand);
+        if (clean) modelSet.add(clean);
       }
     });
 
-    // Fallback to all models for this brand/category if none match the childCategory yet
-    if (modelSet.size === 0) {
+    // Fallback to models within the SAME subcategory & brand if a childCategory has no models yet
+    if (modelSet.size === 0 && targetChild) {
       products.forEach((p) => {
-        if (canonicalCategory(p.category) === category) {
-          if (!brand || !p.brand || p.brand.trim().toLowerCase() === brand.trim().toLowerCase()) {
-            const raw = (p.model && p.model.trim()) || (p.name && p.name.trim()) || '';
-            if (raw) {
-              const clean = extractCleanModelName(raw, brand || p.brand);
-              if (clean) modelSet.add(clean);
-            }
-          }
+        if (canonicalCategory(p.category) !== category) return;
+        const pSub = (p.subCategory || '').trim().toLowerCase();
+        if (targetSub && pSub !== targetSub) return;
+        const pBrand = (p.brand || '').trim().toLowerCase();
+        if (targetBrand && pBrand !== targetBrand) return;
+
+        const raw = (p.model && p.model.trim()) || (p.name && p.name.trim()) || '';
+        if (raw) {
+          const clean = extractCleanModelName(raw, brand || p.brand);
+          if (clean) modelSet.add(clean);
         }
       });
     }
@@ -547,7 +557,7 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
         const clean = extractCleanModelName(m.name, brand);
         if (clean) modelSet.add(clean);
       });
-      if (modelSet.size === 0) {
+      if (modelSet.size === 0 && !targetSub) {
         getModelsForBrand(category, brand).forEach(m => {
           const clean = extractCleanModelName(m.name, brand);
           if (clean) modelSet.add(clean);
@@ -572,13 +582,16 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
     });
   }, [availableModels, name, brand]);
 
-  // Available Colors strictly isolated to current category, brand, and model
+  // Available Colors strictly isolated to current category, subcategory, brand, and model
   const availableColors = useMemo(() => {
     const colorSet = new Set<string>();
+    const targetSub = subCategory.trim().toLowerCase();
 
     // From registered products
     products.forEach((p) => {
       if (canonicalCategory(p.category) === category) {
+        const pSub = (p.subCategory || '').trim().toLowerCase();
+        if (targetSub && pSub !== targetSub) return;
         if (brand && p.brand && p.brand.toLowerCase() === brand.toLowerCase()) {
           const matchModel = (p.model || p.name || '').toLowerCase();
           const target = (model || name || '').toLowerCase();
@@ -596,22 +609,25 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
     }
 
     return Array.from(colorSet).sort((a, b) => a.localeCompare(b));
-  }, [category, brand, model, name, products, includeGlobalCatalog]);
+  }, [category, subCategory, brand, model, name, products, includeGlobalCatalog]);
 
-  // Registered product names filtered strictly by category
+  // Registered product names filtered strictly by category, subcategory, and brand
   const registeredProductNames = useMemo(() => {
     const nameSet = new Set<string>();
+    const targetSub = subCategory.trim().toLowerCase();
     availableModels.forEach(m => nameSet.add(m));
 
     products.forEach((p) => {
       if (canonicalCategory(p.category) === category) {
+        const pSub = (p.subCategory || '').trim().toLowerCase();
+        if (targetSub && pSub !== targetSub) return;
         if (!brand || (p.brand && p.brand.toLowerCase() === brand.toLowerCase())) {
           if (p.name && p.name.trim()) nameSet.add(p.name.trim());
         }
       }
     });
     return Array.from(nameSet).sort((a, b) => a.localeCompare(b));
-  }, [availableModels, products, category, brand]);
+  }, [availableModels, products, category, subCategory, brand]);
 
   // Current Form Specifications for Variant Comparison
   const currentFormSpecs = useMemo(() => {
@@ -882,7 +898,7 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
     setBarcode(StorageService.generateUniqueBarcode(pool));
   };
 
-  // Other Sister Variants sharing the same model title/brand
+  // Other Sister Variants sharing the same model title/brand (scoped to selected category & subcategory)
   const sisterVariants = useMemo(() => {
     const cleanModel = extractCleanModelName(model || name, brand);
     if (!cleanModel) return [];
@@ -894,8 +910,13 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
         ? `${trimmedBrand} ${cleanModel}`
         : cleanModel;
 
-    return findSisterVariants(products, fullProductName, brand, editingProduct?.id);
-  }, [products, name, model, brand, editingProduct]);
+    const targetNormSub = normalizeVariantText(subCategory);
+    return findSisterVariants(products, fullProductName, brand, editingProduct?.id).filter((p) => {
+      if (canonicalCategory(p.category) !== category) return false;
+      if (targetNormSub && normalizeVariantText(p.subCategory) !== targetNormSub) return false;
+      return true;
+    });
+  }, [products, name, model, brand, category, subCategory, editingProduct]);
 
   // Category Change Handler: resets fields when switching to another category
   const handleCategoryChange = (newCat: ProductCategory) => {
@@ -969,10 +990,11 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
     const targetNormSub = normalizeVariantText(subCategory);
     const targetNormChild = normalizeVariantText(childCategory);
 
-    // Find matching existing inventory items for this model in the selected category
+    // Find matching existing inventory items for this model in the selected category & subcategory
     if (!editingProduct) {
       const modelCandidates = products.filter((p) => {
         if (canonicalCategory(p.category) !== category) return false;
+        if (targetNormSub && normalizeVariantText(p.subCategory) !== targetNormSub) return false;
         const pBrand = normalizeVariantText(p.brand);
         if (targetNormBrand && pBrand !== targetNormBrand) return false;
         const pClean = extractCleanModelName(p.model || p.name, brand || p.brand);
@@ -980,10 +1002,6 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
       });
 
       let narrowed = modelCandidates;
-      if (targetNormSub) {
-        const subMatches = narrowed.filter((p) => normalizeVariantText(p.subCategory) === targetNormSub);
-        if (subMatches.length > 0) narrowed = subMatches;
-      }
       if (!isPhone && targetNormChild) {
         const childMatches = narrowed.filter(
           (p) => normalizeVariantText(p.childCategory || p.variant) === targetNormChild
@@ -2125,14 +2143,23 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({
                   </button>
                 )}
 
-                {/* Filtered suggestions matching only selected category and brand */}
+                {/* Filtered suggestions matching selected category, subcategory, child category, and brand */}
                 {isModelDropdownOpen && filteredModelSuggestions.length > 0 && (
                   <div
                     ref={modelDropdownRef}
                     className="absolute left-0 right-0 top-full mt-1.5 bg-white border border-slate-200 rounded-xl shadow-xl max-h-56 overflow-y-auto z-50 p-1 divide-y divide-slate-100"
                   >
                     <div className="px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-400 bg-slate-50/80 rounded-md flex items-center justify-between mb-1">
-                      <span>{brand ? `${brand} Models in Inventory` : 'Registered Models in Inventory'} ({filteredModelSuggestions.length})</span>
+                      <span>
+                        {brand && subCategory
+                          ? `${brand} • ${subCategory} Models in Inventory`
+                          : brand
+                            ? `${brand} Models in Inventory`
+                            : subCategory
+                              ? `${subCategory} Models in Inventory`
+                              : 'Registered Models in Inventory'}{' '}
+                        ({filteredModelSuggestions.length})
+                      </span>
                       <span className="text-[9px] text-slate-400 font-normal">Click to select</span>
                     </div>
                     {filteredModelSuggestions.map((m) => (
